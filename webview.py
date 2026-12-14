@@ -400,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.edit_draft()
             if u.path == "/api/draft/new":
                 return self.new_draft()
+            if u.path == "/api/draft/delete":
+                return self.delete_draft()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -465,6 +467,22 @@ class Handler(BaseHTTPRequestHandler):
         with DRAFT_LOCK:
             name = inkmate.draft_new(a, f, num, str(d.get("mode", "")))
         self.reply(200, {"ok": True, "draft": name})
+
+    def delete_draft(self):
+        """Delete button of the draft view: removes one draft from drafts/ (never sends, never touches anything else).
+        Same checks as /api/draft/edit; 409 if the draft changed since the version the browser shows."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        base = str(d.get("base", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", base):
+            return self.reply(400, {"error": "missing base sha256"})
+        with DRAFT_LOCK:  # never while an edit or a send of a draft is running
+            inkmate.draft_delete(d.get("draft"), base)
+        self.reply(200, {"ok": True})
 
     def approve_and_send(self):
         """D1: the browser sends the SHA-256 it was shown; the server sends only if the draft is identical."""

@@ -45,7 +45,6 @@
   @keyframes rise { to { transform:translateY(calc(-100vh - 200px)); } }
   @keyframes sway { from { transform:translateX(-22px) rotate(-9deg); } to { transform:translateX(22px) rotate(9deg); } }
   body.paused #bg * { animation-play-state:paused; }
-  body.still #bg .env { display:none; }
   @media (prefers-reduced-motion: reduce) { #bg .env { display:none; } }
 
   /* ---------- top bar ---------- */
@@ -169,6 +168,9 @@
   .abtn svg { color:var(--accent); }
   .abtn:hover { border-color:var(--accent); color:var(--accent); background:var(--soft); }
   .abtn:disabled { opacity:.55; cursor:progress; }
+  .abtn.del { height:24px; padding:0 9px; font-size:11px; }
+  .abtn.del svg { color:var(--bad); }
+  .abtn.del:hover { border-color:var(--bad); color:var(--bad); background:rgba(217,45,58,.07); }
   .ref { margin-top:10px; font-size:11px; color:var(--muted); }
   .ref code { background:var(--soft); color:var(--accent); padding:2px 8px; border-radius:6px; cursor:pointer;
               font:11px ui-monospace,SFMono-Regular,Menlo,monospace; }
@@ -281,7 +283,6 @@
   <input id="pick" type="file" multiple hidden>
   <button id="syncnow" class="ibtn" data-icon="sync" title="Download new mail now (read-only)">Sync</button>
   <button id="bell" class="ibtn icon" data-icon="bell" title="Desktop notification on new mail"></button>
-  <button id="bgtoggle" class="ibtn icon" data-icon="sparkle" title="Background animation on/off"></button>
   <button id="claude" class="ibtn primary" data-icon="terminal" title="Claude terminal" hidden>Claude</button>
 </header>
 <div id="app" class="side">
@@ -330,7 +331,6 @@ const ICONS = {
   sync: ["M23 4v6h-6", "M1 20v-6h6", "M3.51 9a9 9 0 0 1 14.85-3.36L23 10", "M1 14l4.64 4.36A9 9 0 0 0 20.49 15"],
   upload: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M17 8l-5-5-5 5", "M12 3v12"],
   bell: ["M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9", "M13.73 21a2 2 0 0 1-3.46 0"],
-  sparkle: ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z", "M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7z"],
   terminal: ["M4 17l6-6-6-6", "M12 19h8"],
   side: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M15 3v18"],
   bottom: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 15h18"],
@@ -339,6 +339,7 @@ const ICONS = {
   reply: ["M9 17 4 12l5-5", "M20 18v-2a4 4 0 0 0-4-4H4"],
   replyall: ["M7 17 2 12l5-5", "M12 17l-5-5 5-5", "M22 18v-2a4 4 0 0 0-4-4H7"],
   forward: ["M15 17l5-5-5-5", "M4 18v-2a4 4 0 0 1 4-4h12"],
+  trash: ["M3 6h18", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6", "M10 11v6", "M14 11v6"],
 };
 function icon(name, size = 16, sw = 1.8) {
   const t = document.createElement("template");
@@ -393,12 +394,6 @@ function buildBg() {
     bg.append(e);
   }
 }
-function bgState() {
-  const off = localStorage.getItem("bg") === "off";
-  document.body.classList.toggle("still", off);
-  $("bgtoggle").classList.toggle("off", off);
-}
-$("bgtoggle").onclick = () => { localStorage.setItem("bg", localStorage.getItem("bg") === "off" ? "on" : "off"); bgState(); };
 document.addEventListener("visibilitychange", () => document.body.classList.toggle("paused", document.hidden));
 
 /* ---------- layout: sizes, terminal position, splitters ---------- */
@@ -744,7 +739,8 @@ function showDraft(m, key) {
   const code = el("code", { title: "Click to copy", onclick: () => { navigator.clipboard?.writeText(ref); toast("Copied: " + ref); } }, ref);
   rd.replaceChildren(
     el("div", { class: "dform" }, ...f("d-to", "To"), ...f("d-cc", "Cc"), ...f("d-subject", "Subject", "subj")),
-    el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name"), el("span", { id: "dstate", class: "saved" }, "Saved")),
+    el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name"), el("span", { id: "dstate", class: "saved" }, "Saved"),
+      el("button", { class: "abtn del", title: "Delete this draft (nothing is sent)", onclick: ev => deleteDraft(ev.currentTarget) }, icon("trash", 13), "Delete")),
     el("div", { class: "dmain" },
       el("div", { class: "dedit" },
         el("textarea", { id: "d-text", class: "dtext", spellcheck: "true", placeholder: "Message text. The signature and the quoted mail are added automatically." }),
@@ -811,6 +807,30 @@ async function openMsg(item) {
     src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
 }
 
+/* Delete button of a draft: asks, then removes the file (never sends). If Claude changed it meanwhile, asks again. */
+async function deleteDraft(btn) {
+  if (!D) return;
+  const key = D.key;
+  if (!confirm(`Delete the draft "${D.check?.subject || key}"? This cannot be undone.`)) return;
+  btn.disabled = true;
+  clearTimeout(D.timer);
+  while (D?.saving) await new Promise(r => setTimeout(r, 50));  // let a running save finish, then delete that version
+  if (D?.key !== key) return;
+  let base = S.shown;
+  for (;;) {
+    try {
+      await api("/api/draft/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft: key, base }) });
+      break;
+    } catch (e) {
+      if (e.status === 409 && e.data?.stale && confirm("Claude changed this draft after you opened it. Delete it anyway?")) { base = e.data.sha256; continue; }
+      if (e.status === 404) break;  // already gone
+      btn.disabled = false; if (e.status !== 409) toast("Not deleted: " + e.message, 5000); return;
+    }
+  }
+  if (S.sel === key) { S.sel = null; S.shown = null; D = null; emptyReader("Draft deleted."); }
+  toast("Draft deleted"); S.version = null; poll();
+}
+
 /* Reply / Reply all / Forward: the server creates the draft (never sends); then it opens in the draft editor */
 async function startDraft(btn, req) {
   btn.disabled = true;
@@ -872,7 +892,8 @@ document.addEventListener("keydown", e => {
 });
 
 addEventListener("beforeunload", e => { if (D?.dirty) { e.preventDefault(); e.returnValue = ""; } });
-buildBg(); bgState(); dispatchEvent(new Event("resize")); bellState();
+localStorage.removeItem("bg");  // the old on/off switch is gone
+buildBg(); dispatchEvent(new Event("resize")); bellState();
 poll();
 setInterval(poll, 5000);
 setInterval(renderSync, 1000);

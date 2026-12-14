@@ -935,6 +935,18 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
+def draft_delete(name, base_sha):
+    """Delete one draft (the .eml and its .args.json / .preview.html) from drafts/. Refuses (DraftStale) if the file no
+    longer hashes to base_sha, so a version the user has not seen (e.g. Claude's update) is never deleted unseen."""
+    target = draft_file(name)
+    cur = hashlib.sha256(target.read_bytes()).hexdigest()
+    if cur != base_sha:
+        raise DraftStale(cur)
+    target.unlink()  # the .eml first: from here on it is no longer a draft
+    for suffix in (".args.json", ".preview.html"):
+        target.with_suffix(suffix).unlink(missing_ok=True)
+
+
 def draft_new(account_id, folder, num, mode):
     """Start a reply / reply-all / forward of one downloaded mail as a new draft (viewer's buttons). Same builder as
     `draft --reply/--forward`; plain text, the body starts empty for the user (or Claude) to write. Never sends. Returns the name."""

@@ -60,6 +60,8 @@ docker compose up -d claude
   (remove one, or add one from `files/`), the rendered mail below, and a bar fixed at the bottom with the sending account in
   large type, From/To/Cc/Subject, the attachments and **Approve & send** (hashes are under "Details"). Send is disabled while a
   save is pending. The server re-hashes the draft and sends only if it is identical to what you saw.
+- **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked
+  again; it never sends.
 - Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude
   for HTML when you want a styled mail. A draft keeps its format when you edit it.
 - The body field is plain text. In a draft with HTML: blank line = new paragraph, `**bold**`, lines starting with `- ` =

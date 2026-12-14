@@ -392,7 +392,19 @@ class T(unittest.TestCase):
         self.assertEqual(new("no-such-key", "reply")[0], 404)
         self.assertEqual(new(keys[1], "reply", h={"Origin": "http://evil.test"})[0], 403)
         self.assertEqual(req("/api/draft/new", "POST", b"{}", {"Content-Type": "text/plain"})[0], 403)
-        self.assertEqual(len(SENT), n_sent)  # starting a draft never sends
+        # Delete button: only with the hash of the version shown; removes the draft and its sidecars; never sends
+        def delete(name, base, h=None):
+            return req("/api/draft/delete", "POST", json.dumps({"draft": name, "base": base}).encode(), {**JSON, **(h or {})})
+        c, fv = req(f"/api/msg?a=&f=Drafts&k={f['draft']}")
+        sha = fv["check"]["sha256"]
+        self.assertEqual(delete(f["draft"], "0" * 64)[0], 409)  # changed since shown -> refused
+        self.assertEqual(delete(f["draft"], sha, h={"Origin": "http://evil.test"})[0], 403)
+        self.assertEqual(delete("../config/x.eml", sha)[0], 400)
+        self.assertEqual(delete(f["draft"], sha)[0], 200)
+        stem = Path(TMP) / "drafts" / f["draft"][:-4]
+        self.assertFalse(any(stem.with_suffix(x).exists() for x in (".eml", ".args.json", ".preview.html")))
+        self.assertEqual(delete(f["draft"], sha)[0], 404)
+        self.assertEqual(len(SENT), n_sent)  # starting or deleting a draft never sends
 
     def test_marks_to_html(self):
         h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")
