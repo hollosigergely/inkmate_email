@@ -40,6 +40,9 @@ add("alpha", "Plain", "Bob <bob@example.org>", n=1)
 add("alpha", "Files", "Carol <carol@example.org>", [("../../evil.txt", b"evil"), ("Árvíztűrő tükörfúrógép.pdf", b"%PDF"),
                                                     ("../../evil.txt", b"two")], n=2)
 add("beta", "Beta", "Dave <dave@example.org>", n=1)
+add("beta", "Views", "Erin <erin@example.org>", [("doc.pdf", b"%PDF-1.4 x"), ("pic.png", b"\x89PNG\r\n\x1a\n x"),
+    ("photo.jpg", b"\xff\xd8\xff\xe0 x"), ("fake.pdf", b"<html><script>alert(1)</script>"),
+    ("vector.png", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")], n=2)
 
 SENT = []
 
@@ -405,6 +408,35 @@ class T(unittest.TestCase):
         self.assertFalse(any(stem.with_suffix(x).exists() for x in (".eml", ".args.json", ".preview.html")))
         self.assertEqual(delete(f["draft"], sha)[0], 404)
         self.assertEqual(len(SENT), n_sent)  # starting or deleting a draft never sends
+
+    def test_attachment_open_in_tab(self):  # PDFs and images open in a tab; judged by their bytes, not name or type
+        port = 8044
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+
+        def get(path):
+            try:
+                with urllib.request.urlopen(B + path) as x: return x.status, x.headers, x.read()
+            except urllib.error.HTTPError as e: return e.code, e.headers, e.read()
+        key = next(m["key"] for m in json.loads(get("/api/list?a=beta&f=INBOX")[2]) if m["subject"] == "Views")
+        atts = json.loads(get(f"/api/msg?a=beta&f=INBOX&k={key}")[2])["attachments"]
+        self.assertEqual({a["name"]: a["view"] for a in atts},
+                         {"doc.pdf": True, "pic.png": True, "photo.jpg": True, "fake.pdf": False, "vector.png": False})
+        want = {"doc.pdf": "application/pdf", "pic.png": "image/png", "photo.jpg": "image/jpeg"}
+        for a in atts:
+            c, h, body = get(f"/api/att?a=beta&f=INBOX&k={key}&i={a['i']}&view=1")
+            self.assertEqual(c, 200)
+            if a["name"] in want:
+                self.assertEqual(h["Content-Type"], want[a["name"]])
+                self.assertTrue(h["Content-Disposition"].startswith("inline"))
+                self.assertIn("default-src 'none'", h["Content-Security-Policy"])
+            else:  # disguised HTML/SVG: still only a download, never shown
+                self.assertEqual(h["Content-Type"], "application/octet-stream")
+                self.assertTrue(h["Content-Disposition"].startswith("attachment"))
+            self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+            c, h, _ = get(f"/api/att?a=beta&f=INBOX&k={key}&i={a['i']}")  # without view=1: always a download
+            self.assertEqual((h["Content-Type"], h["Content-Disposition"][:10]), ("application/octet-stream", "attachment"))
 
     def test_marks_to_html(self):
         h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")

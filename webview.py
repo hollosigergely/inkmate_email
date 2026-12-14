@@ -142,14 +142,30 @@ def listing(a, folder, q=""):
             if all(w in s["_text"] for w in words)]
 
 
+VIEWABLE = ((b"%PDF-", "application/pdf"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+            (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"))
+
+
+def viewable_type(data):
+    """The type an attachment may be shown as in a browser tab, judged ONLY by its first bytes (never by its name or
+    the type the sender declared): PDF, PNG, JPEG, GIF, WebP. Anything else (also SVG, HTML) -> None = download only."""
+    for magic, ctype in VIEWABLE:
+        if data.startswith(magic):
+            return ctype
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def message(a, folder, key):
     path, flags = find(a, folder, key)
     m = parse(path)
     num = next((s["num"] for s in numbered(a, folder) if s["key"] == key), 0)
     atts = []
     for i, part in enumerate(m.iter_attachments()):
+        data = part.get_payload(decode=True) or b""
         atts.append({"i": i, "name": part.get_filename() or f"attachment-{i + 1}",
-                     "type": part.get_content_type(), "size": len(part.get_payload(decode=True) or b"")})
+                     "type": part.get_content_type(), "size": len(data), "view": viewable_type(data) is not None})
     try:
         b = m.get_body(preferencelist=("html", "plain"))
     except Exception:
@@ -281,6 +297,8 @@ def write_current(a, folder, key):
 
 # ---------- HTTP ----------
 
+# an attachment opened in a tab (PDF / image only, see viewable_type): no scripts, no requests, no framing
+VIEW_CSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
             "img-src 'self' data:; frame-src 'self'; frame-ancestors 'none'; connect-src 'self'")
 
@@ -545,6 +563,11 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path == "/api/cid" and ctype.startswith("image/") and ctype != "image/svg+xml":
                     return self.reply(200, data, ctype)
                 name = part.get_filename() or "attachment"
+                vtype = viewable_type(data) if u.path == "/api/att" and q.get("view") == "1" else None
+                if vtype:  # open in a tab: the exact sniffed type, nosniff (reply), no scripts, no framing, no opener
+                    return self.reply(200, data, vtype, {
+                        "Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}",
+                        "Content-Security-Policy": VIEW_CSP, "Cross-Origin-Opener-Policy": "same-origin"})
                 return self.reply(200, data, "application/octet-stream", {
                     "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
         except (KeyError, IndexError, StopIteration, FileNotFoundError):

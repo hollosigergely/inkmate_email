@@ -187,6 +187,9 @@
   .atts a svg { color:var(--faint); }
   .atts a .sz { color:var(--faint); }
   .atts a:hover { border-color:var(--accent); color:var(--accent); }
+  .atts .att2 { display:inline-flex; }
+  .atts .att2 > a:first-child { border-top-right-radius:0; border-bottom-right-radius:0; }
+  .atts .att2 > a.dl { border-left:none; border-top-left-radius:0; border-bottom-left-radius:0; padding-left:7px; padding-right:7px; }
   #reader > iframe { flex:1; min-height:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
 
   /* ---------- draft editor + approval bar ---------- */
@@ -330,6 +333,7 @@ const ICONS = {
   search: ["M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "M21 21l-4.35-4.35"],
   sync: ["M23 4v6h-6", "M1 20v-6h6", "M3.51 9a9 9 0 0 1 14.85-3.36L23 10", "M1 14l4.64 4.36A9 9 0 0 0 20.49 15"],
   upload: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M17 8l-5-5-5 5", "M12 3v12"],
+  download: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"],
   bell: ["M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9", "M13.73 21a2 2 0 0 1-3.46 0"],
   terminal: ["M4 17l6-6-6-6", "M12 19h8"],
   side: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M15 3v18"],
@@ -800,9 +804,15 @@ async function openMsg(item) {
     rd.append(el("div", { class: "banner img" }, "Remote images are blocked (they can track that you opened the mail).",
       el("button", { onclick: () => { S.images.add(imgKey); openMsg(item); } }, "Load images")));
   if (m.attachments.length)
-    rd.append(el("div", { class: "atts" }, ...m.attachments.map(x =>
-      el("a", { href: `/api/att?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&i=${x.i}`, download: x.name },
-        icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size))))));
+    rd.append(el("div", { class: "atts" }, ...m.attachments.map(x => {
+      const url = `/api/att?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&i=${x.i}`;
+      if (!x.view)  // only real PDFs and images (checked by the server from the file's bytes) open in a tab
+        return el("a", { href: url, download: x.name, title: "Download" }, icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size)));
+      return el("span", { class: "att2" },
+        el("a", { href: url + "&view=1", target: "_blank", rel: "noopener noreferrer", title: "Open in a new tab" },
+          icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size))),
+        el("a", { class: "dl", href: url, download: x.name, title: "Download" }, icon("download", 13)));
+    })));
   rd.append(el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
     src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
 }

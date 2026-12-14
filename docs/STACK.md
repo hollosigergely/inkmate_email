@@ -54,6 +54,9 @@ docker compose up -d claude
 ## Daily use
 
 - Mail arrives in the viewer by itself (sync every 2 minutes). Click **Claude** for the terminal pane.
+- Attachments: a PDF or image (PNG, JPEG, GIF, WebP) opens in a new tab, with a ↓ next to it to download; anything else
+  downloads. What may open is decided from the file's own bytes, not its name, so a disguised HTML or SVG file only
+  downloads. The tab is served with no scripts allowed.
 - Tell Claude e.g. "reply to this one, thank them and attach files/offer.pdf" ("this one" = the mail open in the viewer,
   via `state/current.json`). Claude writes a draft; open it in **Drafts**. The page shows To, Cc, Subject and the body text
   as fields (always editable, autosaved about 1 s after you stop typing: "Saving… / Saved / Not saved"), attachments as chips
