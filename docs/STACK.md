@@ -7,7 +7,7 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 | does | sync (read-only IMAP), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
 | secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
-| data volumes | `inkmate-data-ro` (maildir, sent, files, state, **config**) and `inkmate-data-rw` (drafts, attachments): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
+| data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
 | ports | `127.0.0.1:8025` | none (the terminal is reached through the viewer's `/term/` proxy) |
 
 **Self-contained**: the code is baked into the images and nothing from this folder is mounted. Data *and account

@@ -15,7 +15,7 @@ as_user() { setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh
 mkdir -p /home/claude /claude-secrets
 fix_owner /home/claude /claude-secrets   # /data-ro is read-only here; /data-rw is prepared by the mail container
 as_user chmod 700 /claude-secrets
-as_user sh -c '[ -f /home/claude/.claude/settings.json ] || { mkdir -p /home/claude/.claude && cp /opt/claude-settings.json /home/claude/.claude/settings.json; }'
+as_user mkdir -p /home/claude/.claude   # permissions come from /etc/claude-code/managed-settings.json (image)
 
 drop() {
   exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \

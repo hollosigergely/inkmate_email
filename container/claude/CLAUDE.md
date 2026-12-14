@@ -9,7 +9,7 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 |---|---|---|
 | `Maildir/<account>/<folder>/` | read-only | downloaded mail (use `inkmate`, not raw files) |
 | `state/current.json` | read-only | the mail the user has open in the viewer ("this mail") |
-| `files/` | read-only | files the user uploaded for outgoing mail |
+| `files/` | read-write | the user's files for outgoing mail (uploaded in the viewer) and files you create or edit for them (e.g. a document to attach). Change or create files here when asked; never delete or overwrite the user's files unless they ask. |
 | `attachments/<account>/<folder>/<key>/` | read-write | attachments you unpacked from received mail |
 | `drafts/` | read-write | your drafts (`.eml` + `.preview.html`) |
 | `config/` | read-only | accounts and signatures (only the user changes them) |

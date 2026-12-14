@@ -7,10 +7,10 @@ COPY container/firewall.sh /opt/firewall.sh
 COPY container/entrypoint-mail.sh /entrypoint.sh
 COPY container/inkmate-wrapper.sh /usr/local/bin/inkmate
 RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/inkmate
-# data volumes: inkmate-data-ro (maildir sent files state config) and inkmate-data-rw (drafts attachments);
+# data volumes: inkmate-data-ro (maildir sent state config) and inkmate-data-rw (drafts attachments files);
 # /app/data/<name> are symlinks into them. Mount points are owned by the app user so fresh named volumes inherit it.
 RUN mkdir -p /data-ro /data-rw /secrets /app/data && chown 10001:10001 /data-ro /data-rw /secrets && chmod 700 /secrets \
-    && for l in Maildir:ro/maildir sent:ro/sent files:ro/files state:ro/state config:ro/config drafts:rw/drafts attachments:rw/attachments; do \
+    && for l in Maildir:ro/maildir sent:ro/sent files:rw/files state:ro/state config:ro/config drafts:rw/drafts attachments:rw/attachments; do \
          ln -s "/data-${l#*:}" "/app/data/${l%%:*}"; done
 COPY inkmate.py webview.py /app/
 COPY web /app/web

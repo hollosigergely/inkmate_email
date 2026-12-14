@@ -16,12 +16,14 @@ RUN arch=$(uname -m) \
 RUN groupadd -g 10001 app && useradd -u 10001 -g 10001 -M -d /home/claude -s /bin/bash app
 COPY container/firewall.sh /opt/firewall.sh
 COPY container/entrypoint-claude.sh /entrypoint.sh
-COPY container/claude-settings.json /opt/claude-settings.json
+# Claude Code's managed settings: read on every start, cannot be overridden from the home volume, so image updates
+# (e.g. the deny rules for send/sync/login) always apply
+COPY container/claude-settings.json /etc/claude-code/managed-settings.json
 COPY container/inkmate-wrapper.sh /usr/local/bin/inkmate
 RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/inkmate \
     && mkdir -p /app/data /data-ro /data-rw /home/claude /claude-secrets \
     && chown 10001:10001 /data-rw /home/claude /claude-secrets && chmod 700 /claude-secrets \
-    && for l in Maildir:ro/maildir sent:ro/sent files:ro/files state:ro/state config:ro/config drafts:rw/drafts attachments:rw/attachments; do \
+    && for l in Maildir:ro/maildir sent:ro/sent files:rw/files state:ro/state config:ro/config drafts:rw/drafts attachments:rw/attachments; do \
          ln -s "/data-${l#*:}" "/app/data/${l%%:*}"; done
 # code baked in (no secrets, no webview, no account config: that is read from the read-only data volume)
 COPY inkmate.py /app/

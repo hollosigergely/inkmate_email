@@ -9,9 +9,16 @@
       "Bash(inkmate check:*)",
       "Bash(pdftotext:*)",
       "Bash(pandoc:*)",
-      "Read(/app/data/**)"
+      "Read(/app/data/**)",
+      "Edit(/app/data/files/**)",
+      "Edit(/data-rw/files/**)"
     ],
-    "deny": ["Bash(inkmate send:*)", "Bash(inkmate sync:*)", "Bash(inkmate login:*)", "Bash(inkmate account add:*)",
-             "Bash(inkmate account remove:*)"]
+    "deny": [
+      "Bash(inkmate send:*)",
+      "Bash(inkmate sync:*)",
+      "Bash(inkmate login:*)",
+      "Bash(inkmate account add:*)",
+      "Bash(inkmate account remove:*)"
+    ]
   }
 }
