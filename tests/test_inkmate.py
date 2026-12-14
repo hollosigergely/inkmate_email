@@ -56,10 +56,10 @@ inkmate.smtp_open = lambda acct: FakeSMTP(acct)
 
 def run(*args):
     return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True,
-                          env={**os.environ, "INKMATE_ROOT": TMP})
+                          input="", env={**os.environ, "INKMATE_ROOT": TMP})
 
 
-def run_in(root, *args, stdin=None):
+def run_in(root, *args, stdin=""):  # always an explicit (empty) stdin: a prompt must never wait on the caller's terminal
     env = {**os.environ, "INKMATE_ROOT": str(root), "INKMATE_SECRETS_DIR": str(root / "secrets")}  # never the real keyring
     return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True, input=stdin, env=env)
 

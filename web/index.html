@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inkmate</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/icon-180.png">
 <style>
   :root {
     --bg1:#eef2f9; --bg2:#e5e9f3;
@@ -53,10 +56,9 @@
   /* ---------- top bar ---------- */
   header { position:relative; z-index:1; display:flex; align-items:center; gap:8px; height:58px; padding:0 4px; flex:none; }
   .brand { display:flex; align-items:center; gap:10px; font-weight:680; font-size:16.5px; letter-spacing:-.015em; margin-right:10px; }
-  .logo { width:32px; height:32px; border-radius:10px; display:grid; place-items:center; color:#fff;
-          background:linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow:0 6px 16px rgba(79,70,229,.32); }
+  .logo { width:32px; height:32px; border-radius:10px; display:block; box-shadow:0 6px 16px rgba(79,70,229,.32); }
   .search { position:relative; display:flex; align-items:center; color:var(--faint); }
-  .search svg { position:absolute; left:12px; pointer-events:none; }
+  .search svg { position:absolute; left:12px; top:50%; transform:translateY(-50%); z-index:1; pointer-events:none; }
   #search { width:min(460px, 34vw); padding:8px 14px 8px 36px; border-radius:999px; border:1px solid var(--line);
             background:var(--pane); color:var(--text); font:inherit; outline:none; backdrop-filter:blur(14px);
             transition:border-color .15s, box-shadow .15s; }
@@ -221,7 +223,7 @@
 <body>
 <div id="bg" aria-hidden="true"></div>
 <header>
-  <div class="brand"><span class="logo" data-icon="mail"></span>Inkmate</div>
+  <div class="brand"><img class="logo" src="/favicon.svg" alt="">Inkmate</div>
   <label class="search"><span data-icon="search"></span>
     <input id="search" type="search" placeholder="Search this folder   /" autocomplete="off"></label>
   <span class="spacer"></span>

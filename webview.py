@@ -21,6 +21,9 @@ import inkmate
 ROOT, CODE = inkmate.ROOT, inkmate.CODE
 DRAFTS = "Drafts"
 INDEX = CODE / "web" / "index.html"
+# icons served from web/ (fixed list, nothing else from the folder is reachable)
+STATIC = {"/favicon.svg": "image/svg+xml", "/favicon-32.png": "image/png", "/icon-180.png": "image/png",
+          "/icon-512.png": "image/png"}
 MAX_UPLOAD = inkmate.MAX_ATTACH
 REMOTE = re.compile(r"""(?:src|background)\s*=\s*["']?\s*(?:https?:)?//|url\(\s*["']?\s*(?:https?:)?//""", re.I)
 URL = re.compile(r"https?://[^\s<>&\"']+")
@@ -449,6 +452,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/":
                 return self.reply(200, INDEX.read_text(), "text/html",
                                   {"Content-Security-Policy": PAGE_CSP})
+            if u.path in STATIC:
+                return self.reply(200, (CODE / "web" / u.path[1:]).read_bytes(), STATIC[u.path],
+                                  {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
             if u.path == "/api/state":
                 return self.reply(200, state())
             if u.path == "/api/list":
