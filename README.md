@@ -34,6 +34,40 @@ docker compose run --rm claude set-token                  # after `claude setup-
 ```
 Open http://localhost:8025. Details, import/backup/restore and the security model: [docs/STACK.md](docs/STACK.md).
 
+### Use a folder of your own as `files/` (optional)
+
+Normally `files/` (uploads, files Claude writes, files to attach) lives in the `inkmate-data-rw` volume. You can mount a
+folder of this machine there instead, **read-write** for both containers: the viewer's Upload, Claude and you all read,
+create, change and delete files in it.
+
+1. Once per folder, give the containers' user (uid 10001) access with ACLs. Your files keep their owner; files the
+   containers create stay editable for you:
+   ```
+   setfacl -R -m u:10001:rwX,d:u:10001:rwX,d:u:$(id -u):rwX /path/to/folder
+   ```
+   (`setfacl` is in the `acl` package. Check with `getfacl /path/to/folder`. Files you copy in later get the access
+   automatically; after moving files in with `mv`, run the command again.)
+2. Start the stack with the extra compose file and the folder:
+   ```
+   INKMATE_FILES=/path/to/folder docker compose -f docker-compose.yml -f docker-compose.files.yml up -d
+   ```
+   The folder must exist (a wrong path is an error, not a new empty folder). Switching recreates both containers, so the
+   Claude terminal restarts; no image rebuild.
+   **Check the uid once** (it is 10001 with a normal Docker install): upload any file in the viewer, then run
+   `stat -c %u /path/to/folder/<that file>`. With rootless Docker, Docker's user-namespace remapping or Podman, container
+   uids are shifted on the host and this shows another number (e.g. `110000`): then repeat step 1 with that number in
+   place of `10001`, and delete the test file.
+3. To go back to the volume's own `files/`: `docker compose up -d` without the extra file. Nothing in the volume was
+   changed meanwhile; it was only hidden.
+
+Keep in mind:
+- **Claude sees and can change or delete everything in that folder.** Mount a project folder, never your home or a folder
+  with secrets.
+- Files there can be attached to mail, but as always only in a draft you approve.
+- `./stack-backup.sh` backs up the volumes, not your folder: back that up as you usually do.
+- Files the containers create belong to uid 10001 (or the shifted number from step 2) on your machine (shown as a number by `ls -l`); you can still read,
+  change and delete them thanks to the ACL from step 1.
+
 ## Tests
 
 ```

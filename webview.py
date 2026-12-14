@@ -442,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
         d.mkdir(exist_ok=True)
         name = inkmate.unique({p.name for p in d.iterdir()}, name)
         (d / name).write_bytes(data)
-        (d / name).chmod(0o644)
+        (d / name).chmod(0o664)  # group-writable: keeps a host folder's ACL (docker-compose.files.yml) writable for you
         self.reply(200, {"name": name, "size": len(data)})
 
     def edit_draft(self):

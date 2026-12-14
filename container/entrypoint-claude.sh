@@ -5,9 +5,12 @@
 #   anything else       run that command as the unprivileged user (e.g. bash, claude)
 set -eu
 HOST_UID=10001; HOST_GID=10001   # fixed unprivileged user that owns the data volumes
-# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner)
+# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner).
+# Never inside a mount point below the folder: a host folder mounted as files/ (docker-compose.files.yml) keeps its owner.
 fix_owner() { for d in "$@"; do [ -d "$d" ] || continue
-  [ -z "$(find "$d" ! -user "$HOST_UID" -print -quit 2>/dev/null)" ] || chown -R "$HOST_UID:$HOST_GID" "$d"; done; }
+  prune=""; for m in $(awk '{print $5}' /proc/self/mountinfo); do case "$m" in "$d"/*) prune="$prune -path $m -prune -o";; esac; done
+  # shellcheck disable=SC2086
+  find "$d" $prune ! -user "$HOST_UID" -exec chown -h "$HOST_UID:$HOST_GID" {} + 2>/dev/null || true; done; }
 FW_ALLOW="${FW_ALLOW:-api.anthropic.com:443 console.anthropic.com:443 claude.ai:443 statsig.anthropic.com:443 platform.claude.com:443}"
 export FW_ALLOW
 /opt/firewall.sh start

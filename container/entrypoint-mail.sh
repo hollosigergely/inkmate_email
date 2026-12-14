@@ -2,9 +2,12 @@
 # Mail container entry: firewall (root, NET_ADMIN) -> drop every privilege -> run inkmate as HOST_UID.
 set -eu
 HOST_UID=10001; HOST_GID=10001   # fixed unprivileged user that owns the data volumes
-# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner)
+# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner).
+# Never inside a mount point below the folder: a host folder mounted as files/ (docker-compose.files.yml) keeps its owner.
 fix_owner() { for d in "$@"; do [ -d "$d" ] || continue
-  [ -z "$(find "$d" ! -user "$HOST_UID" -print -quit 2>/dev/null)" ] || chown -R "$HOST_UID:$HOST_GID" "$d"; done; }
+  prune=""; for m in $(awk '{print $5}' /proc/self/mountinfo); do case "$m" in "$d"/*) prune="$prune -path $m -prune -o";; esac; done
+  # shellcheck disable=SC2086
+  find "$d" $prune ! -user "$HOST_UID" -exec chown -h "$HOST_UID:$HOST_GID" {} + 2>/dev/null || true; done; }
 # Outbound: the Claude terminal, FW_EXTRA, and the mail servers of the accounts in the data volume. The account list
 # is re-read at every firewall refresh, so `inkmate account add ...` needs no restart (takes effect within ~20 s).
 export INKMATE_ROOT=/app/data

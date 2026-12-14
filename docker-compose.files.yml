@@ -1,0 +1,16 @@
+# OPTIONAL: use a folder of this machine as files/ (instead of the files/ folder in the inkmate-data-rw volume).
+# Both containers mount it read-write: you, the viewer's Upload and Claude can all read, create, change and delete files in it.
+#   INKMATE_FILES=/path/to/folder docker compose -f docker-compose.yml -f docker-compose.files.yml up -d
+# The containers run as uid 10001: give it access once (ACLs, your files keep their owner); see README.md.
+# Mount a project folder, never your home: Claude sees everything in it. Leave this file out to go back to the volume.
+services:
+  mail:
+    volumes:
+      - &files
+        type: bind
+        source: ${INKMATE_FILES:?set INKMATE_FILES to the folder to use as files/}
+        target: /data-rw/files
+        bind: { create_host_path: false }   # a typo in the path fails instead of creating an empty folder
+  claude:
+    volumes:
+      - *files

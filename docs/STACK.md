@@ -78,6 +78,8 @@ docker compose up -d claude
   over Claude's. Typing is never lost when the list refreshes, and autosave does not move your cursor. Editing is
   `POST /api/draft/edit` (same Host/Origin/JSON checks as send; only files in `drafts/`); it never sends.
 - Upload files for outgoing mail with **Upload** or by dropping them on the page (they go to `files/`).
+- `files/` can be a folder of your own instead of the volume's (read-write, `docker-compose.files.yml`): see
+  [README.md](../README.md#use-a-folder-of-your-own-as-files-optional).
 
 ## Peek, stop, back up, fall back
 
