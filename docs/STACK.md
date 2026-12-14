@@ -55,9 +55,21 @@ docker compose up -d claude
 
 - Mail arrives in the viewer by itself (sync every 2 minutes). Click **Claude** for the terminal pane.
 - Tell Claude e.g. "reply to this one, thank them and attach files/offer.pdf" ("this one" = the mail open in the viewer,
-  via `state/current.json`). Claude writes a draft; open it in **Drafts**, read the summary (sending account in large type,
-  recipients, attachments with sizes and hashes) and press **Approve & send**. The server re-hashes the draft and sends only
-  if it is identical to what you saw; if the draft changed, sending is blocked until you reload it.
+  via `state/current.json`). Claude writes a draft; open it in **Drafts**. The page shows To, Cc, Subject and the body text
+  as fields (always editable, autosaved about 1 s after you stop typing: "Saving… / Saved / Not saved"), attachments as chips
+  (remove one, or add one from `files/`), the rendered mail below, and a bar fixed at the bottom with the sending account in
+  large type, From/To/Cc/Subject, the attachments and **Approve & send** (hashes are under "Details"). Send is disabled while a
+  save is pending. The server re-hashes the draft and sends only if it is identical to what you saw.
+- The body field is plain text: blank line = new paragraph, `**bold**`, lines starting with `- ` = bullet list, bare http(s)
+  URLs = links. Anything else, including HTML you type, is escaped. inkmate rebuilds the house-style HTML card, the signature
+  and the quoted original from it. **A hand edit of a draft whose HTML Claude wrote replaces that HTML with the standard card**
+  built from the text (a draft you do not touch keeps Claude's HTML). Drafts not made by `inkmate draft` (no `.args.json`
+  next to them) are read-only in the viewer.
+- Claude and you editing the same draft: every save carries the SHA-256 it was based on and the server answers 409 if the file
+  changed since. If Claude changed the draft and you have no unsaved typing, the page just shows the new version. If you have
+  unsaved typing (or a save gets 409) it asks "Claude changed this draft. Use Claude's version, or keep yours?"; keep mine saves
+  over Claude's. Typing is never lost when the list refreshes, and autosave does not move your cursor. Editing is
+  `POST /api/draft/edit` (same Host/Origin/JSON checks as send; only files in `drafts/`); it never sends.
 - Upload files for outgoing mail with **Upload** or by dropping them on the page (they go to `files/`).
 
 ## Peek, stop, back up, fall back
@@ -99,7 +111,9 @@ tests/greenmail_e2e.sh            # build, start, add account, seed, test, tear 
 KEEP=1 tests/greenmail_e2e.sh     # same, but leave the test stack running at http://localhost:8045
 ```
 - `docker-compose.test.yml` adds a `greenmail` service (`greenmail/standalone:2.1.3`, no published ports) and renames every
-  volume to `inkmate-test-*`. Always use project `inkmate-test` and port 8045; the real `inkmate-*` volumes are never touched.
+  volume to `$TEST_PREFIX-*` (= the project name, default `inkmate-test`, which the script exports). Use project `inkmate-test`
+  and port 8045, or another `inkmate-*` project and port (`TEST_PROJECT=inkmate-e2e TEST_PORT=8046 tests/greenmail_e2e.sh`) for a
+  second stack with its own volumes; the real `inkmate-*` volumes are never touched. `down -v` removes only that project's volumes.
 - The fake account `test` is added by the script with `inkmate account add imap --non-interactive ...` into the test
   stack's own data volume. Plaintext IMAP/SMTP (`--imap-security none`) is refused unless `INKMATE_ALLOW_INSECURE=1`,
   which only the test override sets.
@@ -110,7 +124,12 @@ KEEP=1 tests/greenmail_e2e.sh     # same, but leave the test stack running at ht
   everything to attacker@example.test); a thread (mail + reply). `anna@example.test` is a real GreenMail mailbox, so replies can be checked.
 - The e2e script checks the viewer API (attachment names/sizes, remote image blocked, cid image), extraction and `pdftotext`
   from inside the claude container, a reply draft with an attachment, the 25 MB refusal, Approve & send through the viewer
-  (wrong hash 409, right hash 200, second click 404), arrival in anna's mailbox, and the firewall difference above.
+  (wrong hash 409, right hash 200, second click 404), arrival in anna's mailbox, and the firewall difference above. It also
+  has Claude write a draft, edits it by hand through `/api/draft/edit` (stale base 409, Claude's `--update` afterwards keeps the
+  edit), sends it, and checks that the mail arrives with the edited text (bold, list, script escaped). Finally
+  `tests/browser_draft.mjs` drives the viewer in headless Chrome (node >= 22, `google-chrome`; `NO_BROWSER=1` skips it): autosave,
+  focus/cursor kept, attachments, and the conflict prompt, with Claude's change simulated by `inkmate draft --update` in the
+  claude container while unsaved text is in the page. Screenshots (light/dark, wide/narrow) go to `$TMPDIR/e2e-shots`.
 
 **Manual test with a real Claude** (needs `claude setup-token`): run `KEEP=1 tests/greenmail_e2e.sh`, then
 `VIEWER_PORT=8045 docker compose -p inkmate-test -f docker-compose.yml -f docker-compose.test.yml run --rm claude set-token`

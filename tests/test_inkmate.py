@@ -225,6 +225,130 @@ class T(unittest.TestCase):
         self.assertEqual(len(SENT), n + 1)
         self.assertEqual(send(chk["sha256"]), 404)  # one approval, one send
 
+    def test_draft_edit_endpoint(self):
+        port = 8042
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        JSON = {"Content-Type": "application/json"}
+
+        def req(path, method="GET", data=None, h=None):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+
+        def edit(name, base, h=None, **f):
+            body = {"draft": name, "base": base, "to": "bob@example.org", "cc": "", "subject": "Re: Plain",
+                    "text": "x", "attach": [], "drop": [], **f}
+            return req("/api/draft/edit", "POST", json.dumps(body).encode(), {**JSON, **(h or {})})
+
+        self.draft("--reply", "alpha", "INBOX", "1", "--text", "Claude text", "--html", "<p>Claude html</p>", "--name", "ed1")
+        path = R / "drafts" / "ed1.eml"
+        sha0 = hashlib.sha256(path.read_bytes()).hexdigest()
+        c, d = req("/api/msg?a=&f=Drafts&k=ed1.eml")
+        self.assertEqual((d["check"]["sha256"], d["edit"]["text"], d["edit"]["to"]), (sha0, "Claude text", "Bob <bob@example.org>"))
+        n_sent, n_drafts = len(SENT), sorted(p.name for p in (R / "drafts").iterdir())
+        text = ("Hello **Bob**,\n<script>alert(1)</script> & <b>raw</b>\nsee https://example.org/a?x=1&y=2.\n\n"
+                "- one\n- **two**\n\nBye")
+        c, d = edit("ed1.eml", sha0, to="Bob <bob@example.org>, carl@example.org", cc="dave@example.org", subject="Re: Plain (edited)", text=text)
+        self.assertEqual(c, 200, d)
+        self.assertEqual(sorted(p.name for p in (R / "drafts").iterdir()), n_drafts)  # same file, no new draft, no temp left
+        self.assertEqual(d["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        m = self.parse("ed1")
+        self.assertEqual((str(m["To"]), str(m["Cc"]), str(m["Subject"])),
+                         ("Bob <bob@example.org>, carl@example.org", "dave@example.org", "Re: Plain (edited)"))
+        self.assertEqual(m["In-Reply-To"], "<malpha1@example.test>")  # reply headers survive
+        html = m.get_body(("html",)).get_content()
+        self.assertIn("<strong>Bob</strong>", html)
+        self.assertIn("<li", html)
+        self.assertIn('<a href="https://example.org/a?x=1&amp;y=2"', html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("<b>raw", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("Claude html", html)  # a hand edit replaces the HTML Claude wrote with the standard card
+        self.assertIn("Alpha Tester", html)
+        plain = m.get_body(("plain",)).get_content()
+        self.assertIn("Hello **Bob**", plain)
+        self.assertIn("Alpha Tester", plain)
+        side = json.loads(path.with_suffix(".args.json").read_text())
+        self.assertEqual((side["text"], side["subject"], side["cc"]), (text, "Re: Plain (edited)", ["dave@example.org"]))
+        self.assertTrue(path.with_suffix(".preview.html").exists())
+        # claude's --update afterwards keeps the hand-edited recipients/subject
+        self.draft("--update", "drafts/ed1.eml", "--text", "Claude again")
+        m = self.parse("ed1")
+        self.assertEqual((str(m["Cc"]), str(m["Subject"])), ("dave@example.org", "Re: Plain (edited)"))
+        # stale base: the file changed since (Claude's update above), so the old hash is refused and nothing is written
+        before = path.read_bytes()
+        c, d = edit("ed1.eml", d["sha256"], text="late edit")
+        self.assertEqual((c, d.get("stale")), (409, True))
+        self.assertEqual(d["sha256"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(path.read_bytes(), before)
+        c, d = edit("ed1.eml", d["sha256"], text="with the new base")  # retry on the current hash works
+        self.assertEqual(c, 200)
+        # attachments: add from files/, remove again; paths outside the allowed folders are refused
+        (R / "files" / "note.txt").write_bytes(b"hello")
+        sha = d["sha256"]
+        c, d = edit("ed1.eml", sha, attach=["files/note.txt"])
+        self.assertEqual(c, 200, d)
+        self.assertEqual([p.get_filename() for p in self.parse("ed1").iter_attachments()], ["note.txt"])
+        self.assertEqual(d["edit"]["attach"][0]["name"], "note.txt")
+        self.assertEqual(d["check"]["attachments"][0]["name"], "note.txt")
+        c, d2 = edit("ed1.eml", d["sha256"], attach=["/etc/hostname"])
+        self.assertEqual(c, 400)
+        c, d2 = edit("ed1.eml", d["sha256"], attach=["files/../../etc/hostname"])
+        self.assertEqual(c, 400)
+        c, d = edit("ed1.eml", d["sha256"], attach=[])
+        self.assertEqual(c, 200)
+        self.assertEqual([p.get_filename() for p in self.parse("ed1").iter_attachments()], [], d)
+        # forwarded attachments can be dropped one by one
+        self.draft("--forward", "alpha", "INBOX", "2", "--to", "x@example.org", "--text", "FYI", "--name", "fw")
+        fp = R / "drafts" / "fw.eml"
+        c, d = req("/api/msg?a=&f=Drafts&k=fw.eml")
+        self.assertEqual(sorted(x["name"] for x in d["edit"]["forwarded"]), ["evil-2.txt", "evil.txt", "Árvíztűrő tükörfúrógép.pdf"])
+        c, d = edit("fw.eml", d["check"]["sha256"], to="x@example.org", subject="Fwd: Files", text="FYI", drop=["evil.txt"])
+        self.assertEqual(c, 200, d)
+        self.assertEqual(sorted(p.get_filename() for p in self.parse("fw").iter_attachments()), ["evil-2.txt", "Árvíztűrő tükörfúrógép.pdf"])
+        # validation
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(edit("ed1.eml", sha, subject="  ")[0], 400)
+        self.assertEqual(edit("ed1.eml", sha, text="  ")[0], 400)
+        self.assertEqual(edit("ed1.eml", sha, to="not-an-address")[0], 400)
+        self.assertEqual(edit("ed1.eml", "xyz")[0], 400)
+        # never outside drafts/: names with paths, dots, other extensions
+        outside = R / "outside.eml"
+        outside.write_bytes(b"From: alpha@example.test\nTo: a@b.c\nSubject: s\n\nb\n")
+        (R / "outside.args.json").write_text("{}")
+        for bad in ("../outside.eml", "../../etc/passwd", "sub/x.eml", "/etc/passwd", "..", ".hidden.eml", "ed1.eml/../../outside.eml",
+                    "x.txt", "ed1.args.json", "ed1.preview.html"):
+            c, _ = edit(bad, "0" * 64)
+            self.assertIn(c, (400, 404), bad)
+        self.assertEqual(outside.read_bytes(), b"From: alpha@example.test\nTo: a@b.c\nSubject: s\n\nb\n")
+        self.assertEqual(edit("nope.eml", "0" * 64)[0], 404)
+        os.symlink(outside, R / "drafts" / "link.eml")  # a symlink in drafts/ pointing out is refused too
+        self.assertIn(edit("link.eml", "0" * 64)[0], (400, 404))
+        (R / "drafts" / "link.eml").unlink()
+        # origin / content type
+        self.assertEqual(edit("ed1.eml", sha, h={"Origin": "http://evil.test"})[0], 403)
+        self.assertEqual(req("/api/draft/edit", "POST", b"{}", {"Content-Type": "text/plain"})[0], 403)
+        r = urllib.request.Request(B + "/api/draft/edit", data=b"{}", method="POST", headers=JSON)  # no Origin at all
+        with self.assertRaises(urllib.error.HTTPError) as cm: urllib.request.urlopen(r)
+        self.assertEqual(cm.exception.code, 403)
+        r = urllib.request.Request(B + "/api/draft/edit", data=b"{}", method="POST", headers={**JSON, "Host": "evil.test", "Origin": B})
+        with self.assertRaises(urllib.error.HTTPError) as cm: urllib.request.urlopen(r)
+        self.assertEqual(cm.exception.code, 403)
+        self.assertEqual(len(SENT), n_sent)  # editing never sends
+
+    def test_marks_to_html(self):
+        h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")
+        self.assertIn("<strong>b</strong> c<br>next line", h)
+        self.assertEqual(h.count("<li"), 2)
+        self.assertIn('<a href="http://u.test/p"', h)
+        self.assertIn("</a>).", h)
+        self.assertIn("**not bold **", h)
+        self.assertNotIn("<", inkmate.marks_to_html("<img src=x onerror=1>").replace("<p", "").replace("</p>", "").replace("<br>", ""))
+        self.assertNotIn("<a ", inkmate.marks_to_html("[x](javascript:alert(1))"))  # only bare http(s) URLs become links
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

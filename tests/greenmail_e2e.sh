@@ -3,10 +3,13 @@
 # (project "inkmate-test", own volumes, own port, fake account test@example.test on the greenmail container).
 #   tests/greenmail_e2e.sh            run everything, tear down with `down -v`
 #   KEEP=1 tests/greenmail_e2e.sh     leave the test stack running afterwards (for the manual Claude test)
+#   TEST_PROJECT=inkmate-e2e TEST_PORT=8046 tests/greenmail_e2e.sh   a second, independent test stack (own volumes)
+#   NO_BROWSER=1                      skip the headless-Chrome draft editor test (needs node >= 22 and google-chrome)
 set -uo pipefail
 cd "$(dirname "$0")/.."
-P=inkmate-test; PORT=${TEST_PORT:-8045}; export VIEWER_PORT=$PORT
+P=${TEST_PROJECT:-inkmate-test}; PORT=${TEST_PORT:-8045}; export VIEWER_PORT=$PORT TEST_PREFIX=$P
 [ "$P" != inkmate ] || { echo "refusing to run on the real project"; exit 2; }
+case "$P" in inkmate-*) ;; *) echo "test project names must start with inkmate-"; exit 2;; esac
 DC="docker compose -p $P -f docker-compose.yml -f docker-compose.test.yml"
 BASE="http://localhost:$PORT"
 fails=0
@@ -115,7 +118,7 @@ post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H 'C
 sleep 1
 echo "== arrival in GreenMail (anna's INBOX) and sync"
 cnt=$($DC exec -T -u 10001 mail python3 -c '
-import imaplib, email
+import imaplib, email, email.policy
 M=imaplib.IMAP4("greenmail",3143); M.login("anna","x"); M.select("INBOX")
 _,d=M.search(None,"SUBJECT","Projekt"); ids=d[0].split(); print(len(ids))
 raw=M.fetch(ids[-1],"(RFC822)")[1][0][1]; m=email.message_from_bytes(raw)
@@ -124,6 +127,51 @@ echo "$cnt" | sed 's/^/    /'
 if echo "$cnt" | head -1 | grep -q '^1$' && echo "$cnt" | grep -q 'seed8@example.test.*szerzodes.pdf'; then ok "reply arrived at anna@example.test with attachment and thread header"; else fail "reply did not arrive correctly"; fi
 check "draft moved to sent/" sh -c "$DC exec -T mail ls /app/data/sent | grep -q e2e-reply.eml"
 check "sync after sending still ok" $DC exec -T mail inkmate sync
+
+echo "== editing by hand (viewer endpoint) after Claude's draft, then send; GreenMail only"
+$CL inkmate draft --reply "test INBOX #$N_THREAD" --text "Claude szövege" --html "<p>Claude html</p>" --name e2e-edit >/dev/null
+ED=$(api "/api/msg?a=&f=Drafts&k=e2e-edit.eml"); export ED
+SHA0=$(echo "$ED" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
+edit() { curl -s -w '\n%{http_code}' -X POST -H "Origin: $BASE" -H 'Content-Type: application/json' -d "$1" "$BASE/api/draft/edit"; }
+EDITBODY() { python3 -c "
+import json,sys
+print(json.dumps({'draft':'e2e-edit.eml','base':sys.argv[1],'to':'anna@example.test','cc':'','subject':'Re: Projekt (kézzel szerkesztve)',
+ 'text':sys.argv[2],'attach':[],'drop':[]}))" "$1" "$2"; }
+TXT=$'Szia Anna!\n\nA **kézzel írt** változat <script>alert(1)</script>:\n- első\n- második\n\nhttps://example.test/terv'
+R1=$(edit "$(EDITBODY "$SHA0" "$TXT")"); [ "$(echo "$R1" | tail -1)" = 200 ] && ok "hand edit saved (200)" || fail "hand edit refused: $R1"
+SHA1=$(echo "$R1" | head -1 | python3 -c "import json,sys; print(json.load(sys.stdin)['sha256'])")
+[ "$(edit "$(EDITBODY "$SHA0" "stale")" | tail -1)" = 409 ] && ok "edit based on an old hash refused (409)" || fail "stale edit accepted"
+$CL inkmate check drafts/e2e-edit.eml | grep -q "Draft SHA-256: $SHA1" && ok "Claude's container sees the edited draft (same hash)" || fail "claude does not see the edit"
+$CL inkmate draft --update drafts/e2e-edit.eml --cc anna@example.test >/dev/null
+SHA2=$(api "/api/msg?a=&f=Drafts&k=e2e-edit.eml" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['edit']['text'].startswith('Szia Anna'), d['edit']['text']; assert d['check']['cc']=='anna@example.test'; print(d['check']['sha256'])") \
+  && ok "Claude's --update after the hand edit keeps the hand-edited text and subject" || fail "claude update lost the edit"
+post2() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H 'Content-Type: application/json' -d "{\"draft\":\"e2e-edit.eml\",\"sha256\":\"$1\"}" "$BASE/api/send"; }
+[ "$(post2 "$SHA1")" = 409 ] && ok "send with the pre-update hash refused (409)" || fail "stale send accepted"
+[ "$(post2 "$SHA2")" = 200 ] && ok "edited draft sent (200)" || fail "edited draft not sent"
+sleep 1
+out=$($DC exec -T -u 10001 mail python3 -c '
+import imaplib, email, email.policy
+M=imaplib.IMAP4("greenmail",3143); M.login("anna","x"); M.select("INBOX")
+_,d=M.search(None,"ALL"); ids=d[0].split()
+for i in reversed(ids):
+    m=email.message_from_bytes(M.fetch(i,"(RFC822)")[1][0][1], policy=email.policy.default)
+    if "szerkesztve" in str(m["Subject"]):
+        t=m.get_body(("plain",)).get_content(); h=m.get_body(("html",)).get_content()
+        print("FOUND", "kézzel írt" in t, "<strong>kézzel írt</strong>" in h, "<script" not in h, "&lt;script&gt;" in h, "<li" in h, "Claude html" not in h); break
+else: print("NOTFOUND")')
+echo "    $out"
+echo "$out" | grep -q "FOUND True True True True True True" && ok "mail arrived with the hand-edited text (bold, list, link, escaped script)" || fail "edited mail did not arrive correctly"
+
+if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v google-chrome >/dev/null; then
+  echo "== draft editor in headless Chrome (autosave, conflicts with Claude's updates)"
+  $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'
+  $CL inkmate draft --reply "test INBOX #$N_THREAD" --text "Claude v1" --html "<p>Claude v1</p>" --name e2e-browser >/dev/null
+  mkdir -p "${TMPDIR:-/tmp}/e2e-shots"
+  BASE=$BASE DRAFT=e2e-browser.eml SHOTS="${TMPDIR:-/tmp}/e2e-shots" \
+    CLAUDE_CMD="$DC exec -T -u 10001 claude inkmate draft --update drafts/e2e-browser.eml --text {TEXT} >/dev/null" \
+    node tests/browser_draft.mjs </dev/null | sed 's/^/  /'
+  [ "${PIPESTATUS[0]}" = 0 ] && ok "browser test passed" || fail "browser test failed"
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "E2E PASSED"; else echo "E2E FAILED ($fails)"; exit 1; fi

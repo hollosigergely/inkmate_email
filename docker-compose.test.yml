@@ -1,7 +1,8 @@
 # TEST STACK with a fake mail server. Always run it under its own project name and port; it renames every volume
-# (inkmate-test-*), so it can never touch the real inkmate-* volumes:
+# ($TEST_PREFIX-*, default inkmate-test-*), so it can never touch the real inkmate-* volumes. Use a different
+# TEST_PREFIX (= the project name) for a second test stack that must not share data with the first one:
 #   VIEWER_PORT=8045 docker compose -p inkmate-test -f docker-compose.yml -f docker-compose.test.yml up -d
-# (tests/greenmail_e2e.sh does this and tears it down with `down -v`.)
+# (tests/greenmail_e2e.sh does this and tears it down with `down -v`; TEST_PROJECT=... TEST_PORT=... pick another stack.)
 # The fake account `test` is added INSIDE the test stack's own data volume by the e2e script
 # (`inkmate account add imap ... --non-interactive`); nothing in the images or the repo configures it.
 # Plaintext IMAP/SMTP is allowed only because of INKMATE_ALLOW_INSECURE below.
@@ -28,8 +29,8 @@ services:
       INKMATE_ALLOW_INSECURE: "1"   # only so inkmate can parse the test account config; claude has no route to greenmail anyway
 
 volumes:
-  data-ro:        { name: inkmate-test-data-ro }
-  data-rw:        { name: inkmate-test-data-rw }
-  secrets:        { name: inkmate-test-secrets }
-  claude-home:    { name: inkmate-test-claude-home }
-  claude-secrets: { name: inkmate-test-claude-secrets }
+  data-ro:        { name: "${TEST_PREFIX:-inkmate-test}-data-ro" }
+  data-rw:        { name: "${TEST_PREFIX:-inkmate-test}-data-rw" }
+  secrets:        { name: "${TEST_PREFIX:-inkmate-test}-secrets" }
+  claude-home:    { name: "${TEST_PREFIX:-inkmate-test}-claude-home" }
+  claude-secrets: { name: "${TEST_PREFIX:-inkmate-test}-claude-secrets" }

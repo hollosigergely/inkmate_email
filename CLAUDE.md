@@ -46,12 +46,15 @@
   `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--all`, `--account`, `--name`:
   builds the `.eml` + `.preview.html` in `drafts/`.
 - `draft --update drafts/<file>.eml [changed options]`: change that draft in place (same file); when I ask to change a
-  draft, update it, never create a new one. The viewer reloads an open draft when it changes.
+  draft, update it, never create a new one. The viewer reloads an open draft when it changes. **I may have edited the
+  draft by hand in the viewer** (To, Cc, Subject, body text, attachments; autosaved into the same file), so
+  **re-read it first** (`check drafts/<file>.eml`, or show it) and build on what is there now, not on your last version.
+  Options you do not pass are kept, including my hand edits. `--drop-attach NAME` leaves a forwarded attachment out.
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. **Only after my approval (see top).**
-- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts with summary and **Approve & send**, upload,
-  Claude terminal pane). `scopes`: show an Outlook token's scopes.
+- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Subject/body/attachments with
+  autosave, rendered preview and an approval bar with **Approve & send**, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-import.sh`, `./stack-backup.sh`, `./stack-restore.sh`. See
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).
@@ -64,6 +67,10 @@
   header bar, white card, signature under a blue line with 📧 and 🌐 links) as multipart plain + HTML, both with the
   signature, inline styles, table layout, no images or external files. `<name>.preview.html` is saved next to the draft
   for me to check in a browser.
+- **Hand edits in the viewer.** The body field of a draft is plain text with simple marks (`**bold**`, lines starting
+  with `- ` as a list, bare URLs as links); inkmate turns it into the house-style HTML, everything else is escaped. A
+  hand edit of a draft whose HTML Claude wrote replaces that HTML with the standard card built from the text
+  (signature and quoted original are rebuilt as always). Editing never sends; only Approve & send does.
 - **Attachments are part of the draft I approve.** Name every attachment (file, size) when presenting a draft. Attach
   only files from `files/`, `attachments/`, `drafts/`. Total limit about 25 MB; above that suggest a cloud link.
   `--forward` carries the original's attachments. Never attach something I did not ask for.

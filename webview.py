@@ -28,6 +28,7 @@ MAX_UPLOAD = inkmate.MAX_ATTACH
 REMOTE = re.compile(r"""(?:src|background)\s*=\s*["']?\s*(?:https?:)?//|url\(\s*["']?\s*(?:https?:)?//""", re.I)
 URL = re.compile(r"https?://[^\s<>&\"']+")
 SEND_LOCK = threading.Lock()  # one send at a time: a double click cannot send twice
+DRAFT_LOCK = threading.Lock()  # an edit and a send of drafts never run at the same time
 
 _cache, _lock = {}, threading.Lock()
 
@@ -160,7 +161,9 @@ def message(a, folder, key):
            "attachments": atts, "html": is_html,
            "remote_images": bool(is_html and REMOTE.search(content(b)))}
     if folder == DRAFTS:
-        out["check"] = inkmate.check_data(path.read_bytes(), path.name)
+        data = path.read_bytes()
+        out["check"] = inkmate.check_data(data, path.name)
+        out["edit"] = inkmate.draft_view(path)
     return out
 
 
@@ -393,8 +396,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upload(q)
             if u.path == "/api/send":
                 return self.approve_and_send()
+            if u.path == "/api/draft/edit":
+                return self.edit_draft()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
+        except inkmate.DraftStale as e:
+            return self.reply(409, {"error": str(e), "stale": True, "sha256": e.sha})
+        except ValueError as e:  # bad input (also json errors)
+            return self.reply(400, {"error": str(e)})
         except (KeyError, StopIteration, FileNotFoundError):
             return self.reply(404, {"error": "not found"})
         except Exception as e:
@@ -414,6 +423,30 @@ class Handler(BaseHTTPRequestHandler):
         (d / name).chmod(0o644)
         self.reply(200, {"name": name, "size": len(data)})
 
+    def edit_draft(self):
+        """Autosave of the draft editor. Only rewrites a draft in drafts/ (same builder as `draft --update`); it can
+        never send. Needs the JSON content type and an Origin like /api/send. Refuses (409) if the draft changed on
+        disk since the version the browser based its edit on."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(1_000_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        base = str(d.get("base", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", base):
+            return self.reply(400, {"error": "missing base sha256"})
+        with DRAFT_LOCK:
+            try:
+                sha = inkmate.draft_edit(d.get("draft"), base, d.get("to", ""), d.get("cc", ""), d.get("subject", ""),
+                                         d.get("text", ""), d.get("attach", []), d.get("drop", []))
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            path = inkmate.draft_file(d["draft"])
+            out = {"ok": True, "sha256": sha, "check": inkmate.check_data(path.read_bytes(), path.name),
+                   "edit": inkmate.draft_view(path)}
+        self.reply(200, out)
+
     def approve_and_send(self):
         """D1: the browser sends the SHA-256 it was shown; the server sends only if the draft is identical."""
         if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
@@ -428,7 +461,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409, {"error": "another send is in progress"})
         try:
             try:
-                r = inkmate.send_draft(path, sha)
+                with DRAFT_LOCK:
+                    r = inkmate.send_draft(path, sha)
             except inkmate.SendRefused as e:
                 return self.reply(409, {"error": str(e)})
             except SystemExit as e:  # inkmate reports login/auth problems via sys.exit

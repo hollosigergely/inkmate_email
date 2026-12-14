@@ -222,3 +222,14 @@ old names (mailtool, mail-data-*, test project `mailtest`).
   two data volumes. Account config therefore lives in `inkmate-data-ro` (mail rw, Claude read-only), not in the images.
 - The mail container's firewall list now comes from `inkmate firewall-hosts` at every refresh, so a new account's hosts are allowed
   within ~20 s without a restart. The GreenMail test account is added with `account add imap --non-interactive` inside the test stack.
+
+### Follow-up: drafts editable in the viewer (2026-12-14)
+Drafts view: header fields (To, Cc, Subject), body text field, attachment chips (remove / add from `files/`), the rendered mail
+(sandboxed iframe), and the approval bar fixed at the bottom (hashes under "Details"). Autosave 1 s after typing via
+`POST /api/draft/edit` (Host/Origin/JSON checks like `/api/send`; drafts/ only; never sends), implemented by `inkmate.draft_edit`,
+which rebuilds the same file through `draft_cmd` like `draft --update` (sidecar updated, files written atomically, edit and send
+exclude each other with a lock). The body is plain text with simple marks (`marks_to_html`: `**bold**`, `- ` lists, bare URLs; all
+else escaped); a hand edit replaces Claude's HTML with the standard card. Each save carries the SHA-256 it was based on; 409 if the
+file changed. Browser: no unsaved typing -> show the new version; unsaved typing or 409 -> "Claude changed this draft. Use Claude's
+version, or keep yours?". New: `draft --drop-attach NAME`, sidecar keys `forwarded`/`drop`. Tests: unit (`test_draft_edit_endpoint`,
+`test_marks_to_html`), the GreenMail e2e (hand edit then send), and `tests/browser_draft.mjs` (headless Chrome over the DevTools protocol).

@@ -19,7 +19,7 @@ Data (mail, drafts, config) lives in ./data (or $INKMATE_ROOT). Secrets: host mo
 (secret-tool, service "inkmate"); with INKMATE_SECRETS_DIR set
 (container mode) they are files, mode 600, in that directory. They are never printed.
 """
-import argparse, base64, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
+import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
 import os, re, shutil, smtplib, ssl, subprocess, sys, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
@@ -619,6 +619,60 @@ def text_to_html(text):
     return "\n    ".join('<p style="margin:0 0 14px 0;">' + escape(p).replace("\n", "<br>") + "</p>" for p in paras)
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_LI = '<li style="margin:0 0 4px 0;">'
+
+
+def _inline_marks(s, color):
+    """One line of text with the simple marks: **bold** and bare http(s) links. Everything else is escaped."""
+    parts, pos = [], 0
+    for m in _URL_RE.finditer(s):
+        url, trail = m.group(0), ""
+        while url and url[-1] in ".,;:!?)]}":
+            url, trail = url[:-1], url[-1] + trail
+        parts += [("t", s[pos:m.start()]), ("u", url), ("t", trail)]
+        pos = m.end()
+    parts.append(("t", s[pos:]))
+    out = []
+    for kind, val in parts:
+        if kind == "u":
+            out.append(f'<a href="{escape(val)}" style="color:{color};">{escape(val)}</a>')
+        else:
+            out.append(re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<strong>\1</strong>", escape(val, quote=False)))
+    return "".join(out)
+
+
+def marks_to_html(text, color="#1d4f91"):
+    """The body field of the viewer -> HTML fragment for the house-style card. Plain text with: blank line = new
+    paragraph, **bold**, lines starting with "- " = bullet list, bare http(s) URLs = links. Everything else
+    (including any HTML the user types) is escaped, so no raw HTML can get in."""
+    blocks, para, items = [], [], []
+
+    def flush():
+        if para:
+            blocks.append('<p style="margin:0 0 14px 0;">' + "<br>".join(_inline_marks(l, color) for l in para) + "</p>")
+            para.clear()
+        if items:
+            blocks.append('<ul style="margin:0 0 14px 0;padding-left:22px;">'
+                          + "".join(f"{_LI}{_inline_marks(l, color)}</li>" for l in items) + "</ul>")
+            items.clear()
+
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.rstrip()
+        if not line.strip():
+            flush()
+        elif line.startswith("- "):
+            if para:
+                flush()
+            items.append(line[2:].strip())
+        else:
+            if items:
+                flush()
+            para.append(line)
+    flush()
+    return "\n    ".join(blocks)
+
+
 def read_arg(value, file):
     if file:
         return Path(file).read_text()
@@ -629,7 +683,7 @@ def recipients(msg):
     return [a for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc", "Bcc") for v in msg.get_all(h, [])]) if a]
 
 
-DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "subject", "text", "html", "title", "attach", "account")
+DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "subject", "text", "html", "title", "attach", "account", "drop")
 
 
 def draft_update_args(args):
@@ -655,10 +709,19 @@ def draft_update_args(args):
     return args
 
 
+def write_atomic(path, data):
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
 def draft_cmd(args):
     if args.update:
         args = draft_update_args(args)
     src = None
+    explicit = getattr(args, "explicit_rcpt", False)  # the viewer's editor: To/Cc are exactly what the user typed
+    drop = {n for n in (getattr(args, "drop", None) or [])}
+    forwarded, fnames = [], set()
     ref_arg = args.reply or args.forward
     if ref_arg:
         s_acct, s_folder, s_num = parse_ref(ref_arg, args.account)
@@ -687,9 +750,9 @@ def draft_cmd(args):
         when = str(src["Date"] or "")
         orig_text = body_of(src)
         if args.reply:
-            if not to:
+            if not to and not explicit:
                 to = [orig_from]
-            if args.all:
+            if args.all and not explicit:
                 mine = {a.address.lower() for a in accounts().values()}
                 for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc") for v in src.get_all(h, [])]):
                     if a and a.lower() not in mine and a.lower() not in [x.lower() for x in to + cc]:
@@ -710,8 +773,11 @@ def draft_cmd(args):
             quote_html = (f'---------- Forwarded message ----------<br>{escape(hdrs).replace(chr(10), "<br>")}<br><br>'
                           f'{escape(orig_text).replace(chr(10), "<br>")}')
             for p in src.iter_attachments():
-                attach_parts.append((safe_name(p.get_filename(), "attachment"), p.get_content_type(),
-                                     p.get_payload(decode=True) or b""))
+                n = unique(fnames, safe_name(p.get_filename(), "attachment"))  # same names the mail will get
+                if n in drop:
+                    continue
+                forwarded.append(n)
+                attach_parts.append((n, p.get_content_type(), p.get_payload(decode=True) or b""))
     if not subject:
         sys.exit("--subject is required for a new message")
     for path in args.attach or []:
@@ -747,21 +813,119 @@ def draft_cmd(args):
     target = drafts / f"{name}.eml"
     if target.exists() and not args.force:
         sys.exit(f"{target} exists; choose another --name or use --force")
-    target.write_bytes(msg.as_bytes())
     # the options this draft was built from, so `draft --update` can change one thing and keep the rest
-    stored = {k: getattr(args, k) for k in DRAFT_KEYS}
+    stored = {k: getattr(args, k, None) for k in DRAFT_KEYS}
     stored["text"], stored["html"] = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
-    target.with_suffix(".args.json").write_text(json.dumps(stored, ensure_ascii=False, indent=1))
+    stored["forwarded"] = forwarded
+    # sidecar first, the .eml (whose hash is what gets approved) last; both replaced atomically
+    write_atomic(target.with_suffix(".args.json"), json.dumps(stored, ensure_ascii=False, indent=1).encode())
+    write_atomic(target, msg.as_bytes())
     atts = "".join(f"<li>{escape(n)} ({len(b)} bytes)</li>" for n, _, b in attach_parts)
     head = (f'<div style="font:13px system-ui;background:#fffbe6;border:1px solid #e6d98c;padding:8px 12px;margin:0 0 8px">'
             f'<b>Draft preview (not sent)</b> &middot; from {escape(acct.from_header())} &middot; to '
             f'{escape(", ".join(to) or "(nobody yet)")} &middot; {escape(subject)}'
             f'{"<ul>" + atts + "</ul>" if atts else ""}</div>')
-    (drafts / f"{name}.preview.html").write_text(
-        head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>'))
+    write_atomic(drafts / f"{name}.preview.html", (
+        head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>')).encode())
     print(f"Draft {'updated' if args.update else 'written'}: {target}")
     print(f"Preview:       {drafts / (name + '.preview.html')}")
     print(f"Next: ./inkmate.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
+
+
+# ---------- editing a draft (the viewer's editor; same code path as `draft --update`) ----------
+
+class DraftStale(Exception):
+    """The draft file changed since the editor loaded it (e.g. Claude ran `draft --update`)."""
+    def __init__(self, sha):
+        super().__init__("The draft changed on disk since you opened it")
+        self.sha = sha
+
+
+DRAFT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.eml")
+ADDR_OK = re.compile(r"[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+")
+
+
+def draft_file(name):
+    """drafts/NAME.eml as a Path. Only a plain file name inside drafts/ is accepted (never a path)."""
+    if not isinstance(name, str) or not DRAFT_NAME.fullmatch(name):
+        raise ValueError("bad draft name")
+    d = (ROOT / "drafts").resolve()
+    p = d / name
+    if p.resolve().parent != d:
+        raise ValueError("bad draft name")
+    if not p.is_file():
+        raise FileNotFoundError(name)
+    return p
+
+
+def addr_list(value, what):
+    out = []
+    for n, a in email.utils.getaddresses([str(value or "").replace("\n", " ")]):
+        if not a:
+            continue
+        if not ADDR_OK.fullmatch(a):
+            raise ValueError(f"{what}: {a!r} is not an email address")
+        out.append(email.utils.formataddr((n, a)) if n else a)
+    return out
+
+
+def draft_view(path):
+    """What the viewer's editor needs: the editable fields of a draft made by `draft` (sidecar present)."""
+    side = path.with_suffix(".args.json")
+    if not side.is_file():
+        return {"editable": False, "reason": f"{path.name} was not made by `inkmate draft`; it can only be sent or "
+                "rebuilt by Claude"}
+    old = json.loads(side.read_text())
+    msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
+    sizes = {p.get_filename(): len(p.get_payload(decode=True) or b"") for p in msg.iter_attachments()}
+    text = old.get("text") or html_to_text(old.get("html") or "")
+    files = []
+    for ap in old.get("attach") or []:
+        n = safe_name(Path(ap).name)
+        files.append({"path": ap, "name": n, "size": sizes.get(n)})
+    return {"editable": True, "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""),
+            "subject": str(msg["Subject"] or ""), "text": text, "attach": files,
+            "forwarded": [{"name": n, "size": sizes.get(n)} for n in old.get("forwarded") or []],
+            "drop": list(old.get("drop") or [])}
+
+
+def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
+    """Rewrite a draft from the editor's fields. Same file, same builder as `draft --update`; the sidecar is updated
+    too. Refuses (DraftStale) if the file no longer hashes to base_sha. Never sends. The body is the plain text with
+    simple marks; the HTML is rebuilt from it (a hand edit replaces HTML that Claude wrote with the standard card)."""
+    target = draft_file(name)
+    cur = hashlib.sha256(target.read_bytes()).hexdigest()
+    if cur != base_sha:
+        raise DraftStale(cur)
+    side = target.with_suffix(".args.json")
+    if not side.is_file():
+        raise ValueError("this draft was not made by `inkmate draft`; it cannot be edited here")
+    old = json.loads(side.read_text())
+    msg = email.message_from_bytes(target.read_bytes(), policy=policy.default)
+    acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
+    if acct is None:
+        raise ValueError("the draft's From is not a configured account")
+    subject = " ".join(str(subject or "").split())
+    if not subject:
+        raise ValueError("the subject is empty")
+    text = str(text or "").replace("\r\n", "\n")
+    if not text.strip():
+        raise ValueError("the body is empty")
+    if len(text) > 200_000:
+        raise ValueError("the body is too long")
+    if not isinstance(attach, list) or not isinstance(drop, list) or not all(isinstance(x, str) for x in attach + drop):
+        raise ValueError("bad attachment list")
+    ns = argparse.Namespace(**{k: old.get(k) for k in DRAFT_KEYS})
+    ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), subject=subject, text=text,
+                       html=marks_to_html(text), attach=attach, drop=drop, account=acct.id, text_file=None,
+                       html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            draft_cmd(ns)
+    except SystemExit as e:  # draft_cmd reports problems (attachment missing/too big) by exiting with a message
+        raise ValueError(str(e.code))
+    return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
 # ---------- check / send ----------
@@ -1107,6 +1271,8 @@ def build_parser():
     s.add_argument("--html-file")
     s.add_argument("--title", help="text in the card's header bar (default: subject)")
     s.add_argument("--attach", action="append", metavar="PATH", help="file under files/, attachments/ or drafts/")
+    s.add_argument("--drop-attach", dest="drop", action="append", metavar="NAME",
+                   help="leave this attachment of the forwarded mail out (repeatable)")
     s.add_argument("--name", help="draft file name without .eml")
     s.add_argument("--update", metavar="DRAFT", help="change this existing draft in place (same file); only the "
                    "options given now change, the rest is kept from when it was made")

@@ -24,6 +24,11 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 - `draft --update drafts/<name>.eml [only what changes, e.g. --text-file F | --cc X | --attach files/y.pdf]`: change an
   existing draft **in place** (same file). Options not given are kept from when it was made; a new body replaces both
   text and HTML. **When the user asks to change a draft, always use `--update` on that draft, never write a new one.**
+  `--drop-attach NAME` leaves a forwarded attachment out.
+- **The user can edit a draft by hand in the viewer** (To, Cc, Subject, body text, attachments; autosaved into the same
+  file). **Before you change a draft, re-read it** (`inkmate check drafts/<name>.eml` and look at the text) and build on
+  what is there now, not on your last version; then use `--update` as above. Options you do not pass keep the user's edits.
+  If you send a new `--text`, it replaces the body: include what the user wants to keep.
 - `check drafts/<name>.eml`: the approval summary (sending account, recipients, attachments, hashes). Run it after every draft and show it.
 - "This mail" / "the open mail" means `state/current.json` (its `ref` field).
 
