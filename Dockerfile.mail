@@ -1,9 +1,20 @@
-# Mail container: sync (read-only IMAP), viewer, send. Holds the mail secrets (volume `secrets`).
+# Mail container: sync (read-only IMAP), viewer, send. Self-contained: code and config are baked in;
+# data lives in named volumes. Holds the mail secrets (volume `secrets`).
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends iptables && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends iptables && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 app && useradd -u 10001 -g 10001 -M -d /nonexistent -s /usr/sbin/nologin app
 COPY container/firewall.sh /opt/firewall.sh
 COPY container/entrypoint-mail.sh /entrypoint.sh
-RUN chmod 755 /opt/firewall.sh /entrypoint.sh
+COPY container/mailtool-wrapper.sh /usr/local/bin/mailtool
+RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/mailtool
+# data volumes: mail-data-ro (maildir sent files state) and mail-data-rw (drafts attachments); /app/<name> are symlinks.
+# Mount points are owned by the app user so fresh named volumes inherit it.
+RUN mkdir -p /data-ro /data-rw /secrets /app && chown 10001:10001 /data-ro /data-rw /secrets && chmod 700 /secrets \
+    && ln -s /data-ro/maildir /app/Maildir && ln -s /data-ro/sent /app/sent && ln -s /data-ro/files /app/files \
+    && ln -s /data-ro/state /app/state && ln -s /data-rw/drafts /app/drafts && ln -s /data-rw/attachments /app/attachments
+COPY mailtool.py webview.py /app/
+COPY web /app/web
+COPY config /app/config
 WORKDIR /app
 ENV MAILTOOL_SECRETS_DIR=/secrets
 ENTRYPOINT ["/entrypoint.sh"]

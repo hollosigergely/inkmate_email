@@ -1,3 +1,9 @@
-# Build context: only container/ is needed; never send mail data or secrets to the Docker daemon.
+# Allow-list: ONLY these reach an image. Mail data, drafts, secrets, backups never do.
 *
-!container/
+!mailtool.py
+!webview.py
+!web
+!config
+!container
+**/__pycache__
+**/*.bak*

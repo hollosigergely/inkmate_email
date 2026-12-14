@@ -1,7 +1,10 @@
 #!/bin/sh
 # Mail container entry: firewall (root, NET_ADMIN) -> drop every privilege -> run mailtool as HOST_UID.
 set -eu
-: "${HOST_UID:=1000}" "${HOST_GID:=1000}"
+HOST_UID=10001; HOST_GID=10001   # fixed unprivileged user that owns the data volumes
+# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner)
+fix_owner() { for d in "$@"; do [ -d "$d" ] || continue
+  [ -z "$(find "$d" ! -user "$HOST_UID" -print -quit 2>/dev/null)" ] || chown -R "$HOST_UID:$HOST_GID" "$d"; done; }
 # Only the mail servers of the configured accounts (+ their login endpoint) and the Claude terminal.
 FW_ALLOW=$(python3 - <<'PY'
 import json, glob
@@ -19,6 +22,11 @@ PY
 )
 export FW_ALLOW="$FW_ALLOW ${FW_EXTRA:-}"
 /opt/firewall.sh start
-mkdir -p /secrets && chown "$HOST_UID:$HOST_GID" /secrets && setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs chmod 700 /secrets
+AU="setpriv --reuid=$HOST_UID --regid=$HOST_GID --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
+# first start: top-level volume dirs -> uid 10001 (root has only CHOWN), then create the subfolders AS uid 10001
+chown "$HOST_UID:$HOST_GID" /data-ro /data-rw /secrets
+$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/files /data-ro/state /data-rw/drafts /data-rw/attachments /data-rw/.ttyd
+$AU chmod 700 /secrets /data-rw/.ttyd
+fix_owner /secrets /data-ro /data-rw
 exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \
   --no-new-privs env HOME=/tmp PYTHONDONTWRITEBYTECODE=1 python3 /app/mailtool.py "$@"

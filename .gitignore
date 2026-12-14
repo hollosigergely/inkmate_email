@@ -25,3 +25,4 @@ config.bak*/
 state/
 secrets/
 files/
+backups/

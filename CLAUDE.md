@@ -53,7 +53,10 @@
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. **Only after my approval (see top).**
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts with summary and **Approve & send**, upload,
   Claude terminal pane). `scopes`, `migrate`: housekeeping.
-- Docker: `docker compose up -d` (mail viewer + Claude terminal at http://localhost:8025). See [docs/STACK.md](docs/STACK.md).
+- Docker: `docker compose up -d` (mail viewer + Claude terminal at http://localhost:8025). Self-contained: code/config are baked into the images
+  (config change = `docker compose build`), data lives in named volumes (`mail-data-ro`: maildir/sent/files/state, read-only for Claude; `mail-data-rw`: drafts/attachments). `./stack-import.sh` (one-time copy of
+  host mail into the volumes), `./stack-backup.sh`, `./stack-restore.sh`; peek with `docker compose exec mail mailtool list`.
+  See [docs/STACK.md](docs/STACK.md). Host mode (`./mailtool.py ...` on `Maildir/` here) still works unchanged.
 
 ## Rules for Claude
 - Never print, read or look up tokens or passwords (`secret-tool lookup`, files in the `secrets` volume, env vars).

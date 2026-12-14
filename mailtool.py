@@ -816,9 +816,12 @@ def send_draft(path, expect_sha=None):
     sent.mkdir(exist_ok=True)
     (sent / path.name).write_bytes(msg.as_bytes())
     path.unlink()
-    pv = path.with_suffix(".preview.html")
-    if pv.exists():
-        pv.rename(sent / pv.name)
+    try:  # housekeeping only: the mail is already sent, so never report failure from here
+        pv = path.with_suffix(".preview.html")
+        if pv.exists():
+            shutil.move(str(pv), str(sent / pv.name))  # move, not rename: drafts/ and sent/ may be different volumes
+    except OSError as e:
+        print(f"note: could not move the preview file: {e}", file=sys.stderr)
     return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"])}
 
 

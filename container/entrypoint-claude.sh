@@ -4,13 +4,16 @@
 #   set-token           save the token from `claude setup-token` (hidden prompt) into /claude-secrets
 #   anything else       run that command as the unprivileged user (e.g. bash, claude)
 set -eu
-: "${HOST_UID:=1000}" "${HOST_GID:=1000}"
+HOST_UID=10001; HOST_GID=10001   # fixed unprivileged user that owns the data volumes
+# chown only what is not already ours (cheap on later starts; fresh volumes already inherit the image's owner)
+fix_owner() { for d in "$@"; do [ -d "$d" ] || continue
+  [ -z "$(find "$d" ! -user "$HOST_UID" -print -quit 2>/dev/null)" ] || chown -R "$HOST_UID:$HOST_GID" "$d"; done; }
 FW_ALLOW="${FW_ALLOW:-api.anthropic.com:443 console.anthropic.com:443 claude.ai:443 statsig.anthropic.com:443 platform.claude.com:443}"
 export FW_ALLOW
 /opt/firewall.sh start
 as_user() { setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$@"; }
-mkdir -p /home/claude /claude-secrets /run/ttyd
-chown "$HOST_UID:$HOST_GID" /home/claude /claude-secrets /run/ttyd
+mkdir -p /home/claude /claude-secrets
+fix_owner /home/claude /claude-secrets   # /data-ro is read-only here; /data-rw is prepared by the mail container
 as_user chmod 700 /claude-secrets
 as_user sh -c '[ -f /home/claude/.claude/settings.json ] || { mkdir -p /home/claude/.claude && cp /opt/claude-settings.json /home/claude/.claude/settings.json; }'
 
@@ -34,7 +37,7 @@ case "${1:-serve}" in
   serve)
     # random credential per start, shared (read-only) with the mail container which proxies /term/ for the viewer
     cred="viewer:$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')"
-    as_user sh -c 'umask 077; printf "%s" "$1" > /run/ttyd/cred' sh "$cred"
+    as_user sh -c 'umask 077; printf "%s" "$1" > /data-rw/.ttyd/cred' sh "$cred"
     cd /app
     drop ttyd -p 7681 -i 0.0.0.0 -W -b /term --check-origin -c "$cred" \
       tmux new-session -A -s claude -c /app claude ;;

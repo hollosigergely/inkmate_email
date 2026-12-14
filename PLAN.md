@@ -189,3 +189,18 @@ reachable from `claude`; `claude` cannot reach any mail host; `mail` reaches onl
 `/secrets`, uid 1000, empty capability set, read-only Maildir. Hash mismatch / wrong account / size limit / Hungarian and
 `../../evil.txt` filenames covered by the unit tests. Still to do by hand (needs the user's logins and a real Claude):
 injection test with a hostile mail and PDF, a 20 MB attachment round trip, a test mail from each real account.
+
+### Follow-up: self-contained stack (2026-12-14)
+No bind mounts: code, config, entrypoints and the Claude `CLAUDE.md` are baked into the images (`.dockerignore` is an
+allow-list; image contents checked: no Maildir/drafts/sent/state/secrets/backups). Data in named volumes (maildir, drafts, files,
+attachments, state, sent + secrets, claude-secrets, ttyd, claude-home) with the same access matrix as before. Fixed user uid/gid
+10001 replaces HOST_UID/HOST_GID; mount points are owned by it in the image (fresh volumes inherit) and the entrypoints re-check
+ownership at start. New: `stack-import.sh`, `stack-backup.sh`, `stack-restore.sh`, `mailtool` wrapper in the containers.
+Bug found and fixed: `send_draft` moved the preview file with `rename`, which fails across volumes (drafts -> sent) and reported
+an error after the mail had gone out; now `shutil.move` and best-effort. Consequence: changing config needs `docker compose build`.
+
+### Follow-up: volume layout (2026-12-14)
+Data volumes are now exactly `mail-data-ro` (maildir, sent, files, state; mail rw, claude read-only, so Claude may read sent/) and
+`mail-data-rw` (drafts, attachments; both rw), plus `secrets` (mail only), `claude-secrets` and `claude-home` (claude only). The `ttyd`
+volume is gone: the terminal credential is `mail-data-rw/.ttyd/cred` (mode 600). The mail entrypoint creates the subfolders; `claude`
+`depends_on` `mail` being healthy. Import/backup/restore operate on the two data volumes (secrets only with `--with-secrets`).
