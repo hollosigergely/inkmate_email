@@ -1,13 +1,13 @@
 #!/bin/sh
 # Restore a backup made by stack-backup.sh into the data volumes.
-#   ./stack-restore.sh backups/<file>.tar.gz [--force] [--project NAME]
+#   ./stack-restore.sh backups/<file>.tar.gz [--force] [--prefix NAME]
 # Refuses if any volume in the archive is not empty unless --force (then every volume in the archive is emptied first).
 # Stop the stack first:  docker compose stop
 set -eu
 cd "$(dirname "$0")"; . container/stack-lib.sh
-PROJECT=hte-mail; FORCE=0; FILE=""
+PREFIX=inkmate; FORCE=0; FILE=""
 while [ $# -gt 0 ]; do case "$1" in
-  --force) FORCE=1;; --project) PROJECT=$2; shift;; -*) echo "unknown option $1" >&2; exit 2;; *) FILE=$1;; esac; shift; done
+  --force) FORCE=1;; --prefix) PREFIX=$2; shift;; -*) echo "unknown option $1" >&2; exit 2;; *) FILE=$1;; esac; shift; done
 [ -f "$FILE" ] || { echo "usage: $0 backups/<file>.tar.gz [--force]" >&2; exit 2; }
 need_image
 FILE=$(cd "$(dirname "$FILE")" && pwd)/$(basename "$FILE")

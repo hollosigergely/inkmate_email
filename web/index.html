@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Mail</title>
+<title>Inkmate</title>
 <style>
   :root { --blue:#1d4f91; --line:#e3e6eb; --muted:#6b7280; --sel:#e8f0fb; --bg:#f5f6f8; }
   * { box-sizing:border-box; }
@@ -91,7 +91,7 @@
 </head>
 <body>
 <header>
-  <h1>✉ Mail</h1>
+  <h1>✉ Inkmate</h1>
   <input id="search" type="search" placeholder="Search this folder  ( / )" autocomplete="off">
   <span class="spacer"></span>
   <span id="sync">…</span>
@@ -109,7 +109,7 @@
 </main>
 <div id="drop">Drop files to upload to files/</div>
 <dialog id="dlg"></dialog>
-<div id="offline">Viewer server is not reachable. Is the viewer (<b>docker compose up</b> or <b>./mailtool.py serve</b>) running?</div>
+<div id="offline">Viewer server is not reachable. Is the viewer (<b>docker compose up</b> or <b>./inkmate.py serve</b>) running?</div>
 <script>
 "use strict";
 // S.acct: account id, "*" = all inboxes, "" = drafts / files (not tied to an account)
@@ -178,7 +178,7 @@ function renderFolders() {
   nav.append(navItem("📝", "Drafts", S.state.drafts, S.acct === "" && S.folder === "Drafts", () => openFolder("", "Drafts"), true));
   nav.append(navItem("📁", "Uploaded files", S.state.files.length, S.acct === "" && S.folder === "Files", () => openFolder("", "Files"), true));
   const n = totalInbox();
-  document.title = (n ? `(${n}) ` : "") + "Mail";
+  document.title = (n ? `(${n}) ` : "") + "Inkmate";
 }
 function renderSync() {
   const s = S.state?.sync, box = $("sync");
@@ -217,7 +217,7 @@ function checkNew(keys) {
   if (S.known) {
     const fresh = keys.filter(k => !S.known.has(k));
     if (fresh.length && window.Notification?.permission === "granted" && localStorage.getItem("notify") === "1")
-      new Notification("Mail", { body: `${fresh.length} new message${fresh.length > 1 ? "s" : ""} in Inbox` });
+      new Notification("Inkmate", { body: `${fresh.length} new message${fresh.length > 1 ? "s" : ""} in Inbox` });
   }
   S.known = new Set(keys);
 }

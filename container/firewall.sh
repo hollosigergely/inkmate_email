@@ -1,6 +1,7 @@
 #!/bin/sh
 # Egress firewall for a container (run as root with NET_ADMIN, before dropping privileges).
 #   FW_ALLOW="host:port host:port ..."   the ONLY outbound TCP destinations; everything else is dropped.
+#   FW_ALLOW_CMD="cmd"                  optional command printing further host:port entries (re-run at every refresh)
 #   firewall.sh start   apply the rules now, then keep re-resolving the names every 2 s for the first 30 s, then every 20 s in the background
 #   firewall.sh once    apply the rules once (used by the loop)
 # Names are resolved to IPv4 addresses (CDN addresses change, hence the refresh); the filter table is
@@ -11,11 +12,13 @@ CACHE=/tmp/fw; mkdir -p "$CACHE"
 
 apply() {
   rules="$CACHE/rules"; : > "$CACHE/missing"
+  # FW_ALLOW_CMD prints more host:port entries, re-evaluated at every refresh (accounts added later are picked up)
+  dyn=$(eval "${FW_ALLOW_CMD:-true}" 2>/dev/null || true)
   {
     echo "*filter"; echo ":INPUT ACCEPT [0:0]"; echo ":FORWARD DROP [0:0]"; echo ":OUTPUT DROP [0:0]"
     echo "-A OUTPUT -o lo -j ACCEPT"
     echo "-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-    for e in $FW_ALLOW; do
+    for e in $FW_ALLOW $dyn; do
       host=${e%:*}; port=${e##*:}
       # CDNs hand out different addresses per query: resolve a few times and remember what we saw (last 40)
       new=$( (for _ in 1 2 3; do getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}'; done) | sort -u || true)

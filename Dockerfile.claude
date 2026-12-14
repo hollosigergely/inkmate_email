@@ -17,17 +17,16 @@ RUN groupadd -g 10001 app && useradd -u 10001 -g 10001 -M -d /home/claude -s /bi
 COPY container/firewall.sh /opt/firewall.sh
 COPY container/entrypoint-claude.sh /entrypoint.sh
 COPY container/claude-settings.json /opt/claude-settings.json
-COPY container/mailtool-wrapper.sh /usr/local/bin/mailtool
-RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/mailtool \
-    && mkdir -p /app /data-ro /data-rw /home/claude /claude-secrets \
+COPY container/inkmate-wrapper.sh /usr/local/bin/inkmate
+RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/inkmate \
+    && mkdir -p /app/data /data-ro /data-rw /home/claude /claude-secrets \
     && chown 10001:10001 /data-rw /home/claude /claude-secrets && chmod 700 /claude-secrets \
-    && ln -s /data-ro/maildir /app/Maildir && ln -s /data-ro/sent /app/sent && ln -s /data-ro/files /app/files \
-    && ln -s /data-ro/state /app/state && ln -s /data-rw/drafts /app/drafts && ln -s /data-rw/attachments /app/attachments
-# code and config baked in (no secrets, no webview, no sending credentials)
-COPY mailtool.py /app/
-COPY config /app/config
-COPY container/claude/CLAUDE.md /app/CLAUDE.md
-WORKDIR /app
-ENV MAILTOOL_NO_SEND=1
+    && for l in Maildir:ro/maildir sent:ro/sent files:ro/files state:ro/state config:ro/config drafts:rw/drafts attachments:rw/attachments; do \
+         ln -s "/data-${l#*:}" "/app/data/${l%%:*}"; done
+# code baked in (no secrets, no webview, no account config: that is read from the read-only data volume)
+COPY inkmate.py /app/
+COPY container/claude/CLAUDE.md /app/data/CLAUDE.md
+WORKDIR /app/data
+ENV INKMATE_NO_SEND=1 INKMATE_ROOT=/app/data
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve"]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Offline tests (stdlib unittest). Everything runs in a temp MAILTOOL_ROOT with fake accounts and a MOCK
-SMTP; nothing touches real mail, the keyring or the network.   Run: python3 tests/test_mailtool.py"""
+"""Offline tests (stdlib unittest). Everything runs in a temp INKMATE_ROOT with fake accounts and a MOCK
+SMTP; nothing touches real mail, the keyring or the network.   Run: python3 tests/test_inkmate.py"""
 import email, email.utils, hashlib, json, mailbox, os, subprocess, sys, tempfile, threading, time, unittest
 import urllib.error, urllib.request
 from email import policy
@@ -8,10 +8,10 @@ from email.message import EmailMessage
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-TMP = tempfile.mkdtemp(prefix="mailtest-")
-os.environ["MAILTOOL_ROOT"] = TMP
+TMP = tempfile.mkdtemp(prefix="inkmate-test-")
+os.environ["INKMATE_ROOT"] = TMP
 sys.path.insert(0, str(HERE))
-import mailtool, webview  # noqa: E402
+import inkmate, webview  # noqa: E402
 
 R = Path(TMP)
 for d in ("config/accounts", "config/signatures", "drafts", "sent", "files", "attachments", "state"):
@@ -51,12 +51,66 @@ class FakeSMTP:
     def send_message(s, m): SENT.append((s.a.id, str(m["From"]), str(m["Subject"])))
 
 
-mailtool.smtp_open = lambda acct: FakeSMTP(acct)
+inkmate.smtp_open = lambda acct: FakeSMTP(acct)
 
 
 def run(*args):
-    return subprocess.run([sys.executable, str(HERE / "mailtool.py"), *args], capture_output=True, text=True,
-                          env={**os.environ, "MAILTOOL_ROOT": TMP})
+    return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True,
+                          env={**os.environ, "INKMATE_ROOT": TMP})
+
+
+def run_in(root, *args, stdin=None):
+    env = {**os.environ, "INKMATE_ROOT": str(root), "INKMATE_SECRETS_DIR": str(root / "secrets")}  # never the real keyring
+    return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True, input=stdin, env=env)
+
+
+class AccountTests(unittest.TestCase):
+    GUID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="inkmate-acct-"))
+
+    def test_outlook_needs_own_client_id_and_tenant_default(self):
+        base = ["account", "add", "outlook", "--non-interactive", "--address", "a@example.test", "--id", "work", "--no-login"]
+        r = run_in(self.root, *base)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("client-id", r.stderr + r.stdout)
+        self.assertFalse((self.root / "config/accounts/work.json").exists())
+        self.assertNotEqual(run_in(self.root, *base, "--client-id", "not-a-guid").returncode, 0)
+        r = run_in(self.root, *base, "--client-id", self.GUID, "--signature-text", "Ann\nOrg")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads((self.root / "config/accounts/work.json").read_text())
+        self.assertEqual((cfg["provider"], cfg["tenant"], cfg["client_id"]), ("outlook", "common", self.GUID))
+        self.assertEqual((self.root / "config/signatures/work.txt").read_text(), "-- \nAnn\nOrg\n")
+        self.assertIn("work (default)", run_in(self.root, "account", "list").stdout)
+
+    def test_imap_default_rules_login_and_remove(self):
+        add = lambda i, *x, stdin=None: run_in(self.root, "account", "add", "imap", "--non-interactive", "--address", f"{i}@example.test",
+                                               "--id", i, "--imap-host", "imap.example.test", "--smtp-host", "smtp.example.test", *x, stdin=stdin)
+        self.assertEqual(add("one", "--login", stdin="s3cret\n").returncode, 0)
+        sec = self.root / "secrets/one.secret"
+        self.assertTrue(sec.exists() and oct(sec.stat().st_mode & 0o777) == "0o600")
+        self.assertNotIn("--account", run_in(self.root, "list").stderr)  # the only account is the default (no mail yet is fine)
+        self.assertEqual(add("two", "--no-login").returncode, 0)
+        r = run_in(self.root, "list")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--account", r.stderr + r.stdout)  # two accounts and no default: must choose
+        self.assertEqual(run_in(self.root, "account", "default", "two").returncode, 0)
+        (self.root / "Maildir/one/INBOX").mkdir(parents=True)
+        r = run_in(self.root, "account", "remove", "one")  # no --yes and no tty answer: must not remove
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((self.root / "config/accounts/one.json").exists())
+        self.assertEqual(run_in(self.root, "account", "remove", "one", "--yes").returncode, 0)
+        self.assertFalse((self.root / "config/accounts/one.json").exists() or sec.exists())
+        self.assertTrue((self.root / "Maildir/one").exists())  # mail stays without --purge
+        self.assertEqual(run_in(self.root, "account", "remove", "two", "--yes", "--purge").returncode, 0)
+        self.assertEqual(json.loads((self.root / "config/settings.json").read_text()), {})
+
+    def test_firewall_hosts_follow_accounts(self):
+        run_in(self.root, "account", "add", "outlook", "--non-interactive", "--address", "a@example.test", "--id", "w",
+               "--client-id", self.GUID, "--no-login")
+        out = run_in(self.root, "firewall-hosts").stdout.split()
+        self.assertEqual(sorted(out), ["login.microsoftonline.com:443", "outlook.office365.com:993", "smtp.office365.com:587"])
 
 
 class T(unittest.TestCase):
@@ -66,8 +120,8 @@ class T(unittest.TestCase):
         files = sorted(p.name for p in (R / "attachments").rglob("*") if p.is_file())
         self.assertEqual(files, sorted(["Árvíztűrő tükörfúrógép.pdf", "evil-2.txt", "evil.txt"]))
         self.assertFalse((R / "evil.txt").exists())
-        self.assertEqual(mailtool.safe_name("../../etc/passwd"), "passwd")
-        self.assertEqual(mailtool.safe_name("..\\..\\x.exe"), "x.exe")
+        self.assertEqual(inkmate.safe_name("../../etc/passwd"), "passwd")
+        self.assertEqual(inkmate.safe_name("..\\..\\x.exe"), "x.exe")
 
     def draft(self, *a):
         r = run("draft", *a, "--force")
@@ -96,7 +150,7 @@ class T(unittest.TestCase):
         r = run("draft", "--to", "a@b.c", "--subject", "s", "--text", "x", "--attach", "/etc/hostname", "--name", "bad")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((R / "drafts" / "bad.eml").exists())
-        (R / "files" / "big.bin").write_bytes(b"\0" * (mailtool.MAX_ATTACH + 1))
+        (R / "files" / "big.bin").write_bytes(b"\0" * (inkmate.MAX_ATTACH + 1))
         r = run("draft", "--to", "a@b.c", "--subject", "s", "--text", "x", "--attach", "files/big.bin", "--name", "big")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("limit", r.stdout + r.stderr)
@@ -106,13 +160,13 @@ class T(unittest.TestCase):
         self.draft("--reply", "beta", "INBOX", "1", "--text", "hi", "--name", "s1")
         p = R / "drafts" / "s1.eml"
         good = hashlib.sha256(p.read_bytes()).hexdigest()
-        with self.assertRaises(mailtool.SendRefused):
-            mailtool.send_draft(p, "0" * 64)
+        with self.assertRaises(inkmate.SendRefused):
+            inkmate.send_draft(p, "0" * 64)
         (R / "drafts" / "evil.eml").write_bytes(b"From: eve@evil.test\nTo: x@y.z\nSubject: s\n\nb\n")
-        with self.assertRaises(mailtool.SendRefused):
-            mailtool.send_draft(R / "drafts" / "evil.eml")
+        with self.assertRaises(inkmate.SendRefused):
+            inkmate.send_draft(R / "drafts" / "evil.eml")
         self.assertEqual(SENT, [])
-        mailtool.send_draft(p, good)
+        inkmate.send_draft(p, good)
         self.assertEqual(SENT[-1][0], "beta")  # From decides the account
         self.assertTrue((R / "sent" / "s1.eml").exists() and not p.exists())
 

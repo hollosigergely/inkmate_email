@@ -1,0 +1,10 @@
+{
+  "_comment": "Example only. Create with `inkmate account add imap`. security: ssl | starttls | none (none only in the test stack).",
+  "provider": "imap",
+  "address": "you@example.test",
+  "name": "Your Name",
+  "imap_host": "imap.example.test", "imap_port": 993, "imap_security": "ssl",
+  "smtp_host": "smtp.example.test", "smtp_port": 587, "smtp_security": "starttls",
+  "folders": ["INBOX", "Sent"],
+  "signature": "signatures/mail.txt"
+}

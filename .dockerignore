@@ -1,6 +1,6 @@
 # Allow-list: ONLY these reach an image. Mail data, drafts, secrets, backups never do.
 *
-!mailtool.py
+!inkmate.py
 !webview.py
 !web
 !config

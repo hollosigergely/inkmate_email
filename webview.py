@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Local web viewer for the downloaded mail of all accounts. Start it with ./mailtool.py serve.
+"""Local web viewer for the downloaded mail of all accounts. Start it with ./inkmate.py serve.
 
 - Binds 127.0.0.1 by default (0.0.0.0 only inside the container, where compose publishes it on
   127.0.0.1) and accepts only the allowed Host headers (DNS-rebinding protection).
-- Runs `mailtool.py sync` every --interval seconds (that sync is read-only on the server).
+- Runs `inkmate.py sync` every --interval seconds (that sync is read-only on the server).
 - The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
   of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
 - Read/unread marks made in the browser stay in the browser.
@@ -16,12 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-import mailtool
+import inkmate
 
-ROOT, CODE = mailtool.ROOT, mailtool.CODE
+ROOT, CODE = inkmate.ROOT, inkmate.CODE
 DRAFTS = "Drafts"
 INDEX = CODE / "web" / "index.html"
-MAX_UPLOAD = mailtool.MAX_ATTACH
+MAX_UPLOAD = inkmate.MAX_ATTACH
 REMOTE = re.compile(r"""(?:src|background)\s*=\s*["']?\s*(?:https?:)?//|url\(\s*["']?\s*(?:https?:)?//""", re.I)
 URL = re.compile(r"https?://[^\s<>&\"']+")
 SEND_LOCK = threading.Lock()  # one send at a time: a double click cannot send twice
@@ -30,7 +30,7 @@ _cache, _lock = {}, threading.Lock()
 
 
 def accts():
-    return mailtool.accounts()
+    return inkmate.accounts()
 
 
 def acct_of(a):
@@ -49,7 +49,7 @@ def files_of(a, folder):
     acct = acct_of(a)
     if folder not in acct.local_folders:
         raise KeyError(folder)
-    return mailtool.maildir_entries(acct.dir / folder)
+    return inkmate.maildir_entries(acct.dir / folder)
 
 
 def find(a, folder, key):
@@ -85,7 +85,7 @@ def body_text(m):
     if b is None:
         return ""
     c = content(b)
-    return mailtool.html_to_text(c) if b.get_content_type() == "text/html" else c
+    return inkmate.html_to_text(c) if b.get_content_type() == "text/html" else c
 
 
 def summary(a, folder, key, path, flags):
@@ -98,7 +98,7 @@ def summary(a, folder, key, path, flags):
          "unread": "S" not in flags, "att": False, "_text": ""}
     try:
         m = parse(path)
-        s["ts"] = mailtool.msg_ts(m)  # same date logic as mailtool.load, so the numbers match `show NUM`
+        s["ts"] = inkmate.msg_ts(m)  # same date logic as inkmate.load, so the numbers match `show NUM`
         if not s["ts"] and folder == DRAFTS:
             s["ts"] = st.st_mtime
         name, addr = email.utils.parseaddr(hdr(m, "From"))
@@ -117,7 +117,7 @@ def summary(a, folder, key, path, flags):
 
 
 def numbered(a, folder):
-    """Messages oldest first with their 1-based number (the same NUM as mailtool.py show)."""
+    """Messages oldest first with their 1-based number (the same NUM as inkmate.py show)."""
     items = sorted((summary(a, folder, k, p, f) for k, p, f in files_of(a, folder)),
                    key=lambda s: (s["ts"], s["key"]))
     return [{**{k: v for k, v in s.items() if k != "_text"}, "num": n, "_text": s["_text"]}
@@ -157,7 +157,7 @@ def message(a, folder, key):
            "attachments": atts, "html": is_html,
            "remote_images": bool(is_html and REMOTE.search(content(b)))}
     if folder == DRAFTS:
-        out["check"] = mailtool.check_data(path.read_bytes(), path.name)
+        out["check"] = inkmate.check_data(path.read_bytes(), path.name)
     return out
 
 
@@ -209,7 +209,7 @@ class Syncer:
     def run_once(self):
         self.st.update(running=True, next=None)
         try:
-            r = subprocess.run([sys.executable, str(CODE / "mailtool.py"), "sync"], cwd=ROOT,
+            r = subprocess.run([sys.executable, str(CODE / "inkmate.py"), "sync"], cwd=ROOT,
                                capture_output=True, text=True, timeout=900)
             ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
         except subprocess.TimeoutExpired:
@@ -217,7 +217,7 @@ class Syncer:
         except Exception as e:
             ok, out = False, str(e)
         if not ok and "login" in out.lower():
-            out += "\n-> sign in: docker compose run --rm mail login <account>  (or ./mailtool.py login <account>)"
+            out += "\n-> sign in: docker compose run --rm mail login <account>  (or ./inkmate.py login <account>)"
         self.st.update(running=False, last=time.time(), ok=ok, msg=out[-600:])
         print(time.strftime("%H:%M:%S"), "sync", "ok" if ok else "FAILED", "|",
               out.replace("\n", "; ")[:300], flush=True)
@@ -249,7 +249,7 @@ def state():
         h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
     return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts,
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
-            "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("MAILTOOL_TTYD")),
+            "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
             "max_upload": MAX_UPLOAD}
 
 
@@ -280,12 +280,12 @@ PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'u
 
 
 def ttyd_target():
-    t = os.environ.get("MAILTOOL_TTYD", "")  # host:port of ttyd in the claude container
+    t = os.environ.get("INKMATE_TTYD", "")  # host:port of ttyd in the claude container
     if not t:
         return None
     host, _, port = t.rpartition(":")
     cred = ""
-    cf = os.environ.get("MAILTOOL_TTYD_CRED")
+    cf = os.environ.get("INKMATE_TTYD_CRED")
     if cf and Path(cf).exists():
         cred = Path(cf).read_text().strip()
     return host, int(port), cred
@@ -402,11 +402,11 @@ class Handler(BaseHTTPRequestHandler):
         # needs the custom header (forces a CORS preflight for foreign pages) and an Origin
         if self.headers.get("X-Mail-Upload") != "1" or not self.origin_ok(required=True):
             return self.reply(403, {"error": "forbidden"})
-        name = mailtool.safe_name(q.get("name"), "upload")
+        name = inkmate.safe_name(q.get("name"), "upload")
         data = self.body_bytes(MAX_UPLOAD)
         d = ROOT / "files"
         d.mkdir(exist_ok=True)
-        name = mailtool.unique({p.name for p in d.iterdir()}, name)
+        name = inkmate.unique({p.name for p in d.iterdir()}, name)
         (d / name).write_bytes(data)
         (d / name).chmod(0o644)
         self.reply(200, {"name": name, "size": len(data)})
@@ -425,10 +425,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409, {"error": "another send is in progress"})
         try:
             try:
-                r = mailtool.send_draft(path, sha)
-            except mailtool.SendRefused as e:
+                r = inkmate.send_draft(path, sha)
+            except inkmate.SendRefused as e:
                 return self.reply(409, {"error": str(e)})
-            except SystemExit as e:  # mailtool reports login/auth problems via sys.exit
+            except SystemExit as e:  # inkmate reports login/auth problems via sys.exit
                 return self.reply(502, {"error": str(e)})
             except Exception as e:
                 return self.reply(502, {"error": f"send failed: {e}"})
@@ -481,11 +481,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(port=8025, interval=120, host="127.0.0.1"):
     global SYNC
-    mailtool.ensure_layout()
+    inkmate.ensure_dirs()
     SYNC = Syncer(interval)
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
-    extra = os.environ.get("MAILTOOL_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker
+    extra = os.environ.get("INKMATE_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker
     srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *[h for h in extra.split(",") if h]}
     threading.Thread(target=SYNC.loop, daemon=True).start()
     print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "

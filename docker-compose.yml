@@ -1,6 +1,6 @@
 # One stack: `mail` (sync, viewer, send; holds the mail secrets) and `claude` (Claude Code in a browser
 # terminal; no secrets, no send, outbound only to Anthropic). See docs/STACK.md.
-name: hte-mail
+name: inkmate
 
 x-common: &common
   read_only: true
@@ -12,23 +12,21 @@ x-common: &common
   # capability and switch to uid 10001 (owner of the volumes) with setpriv. The running programs have no capabilities.
   cap_add: [NET_ADMIN, NET_RAW, SETUID, SETGID, SETPCAP, CHOWN, KILL]  # KILL: tini (pid 1) must signal the unprivileged child
   tmpfs: ["/tmp"]
-  environment: &env {}
 
 services:
   mail:
     <<: *common
     build: { context: ., dockerfile: Dockerfile.mail }
-    image: hte-mail-mail
+    image: inkmate-mail
     ports: ["127.0.0.1:${VIEWER_PORT:-8025}:8025"]   # the viewer: this machine only
     environment:
-      <<: *env
-      MAILTOOL_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025}
-      MAILTOOL_TTYD: claude:7681                      # Claude terminal, reached only through the viewer's /term/ proxy
-      MAILTOOL_TTYD_CRED: /data-rw/.ttyd/cred
+      INKMATE_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025}
+      INKMATE_TTYD: claude:7681                      # Claude terminal, reached only through the viewer's /term/ proxy
+      INKMATE_TTYD_CRED: /data-rw/.ttyd/cred
       FW_EXTRA: ${MAIL_FW_EXTRA:-}                    # extra "host:port" the mail container may reach
-    volumes:                                          # no bind mounts: code/config are baked into the image
-      - mail-data-ro:/data-ro                         # maildir sent files state (claude: read-only)
-      - mail-data-rw:/data-rw                         # drafts attachments (+ .ttyd credential), both rw
+    volumes:                                          # no bind mounts: code is baked into the image, data and accounts live in volumes
+      - data-ro:/data-ro                         # maildir sent files state config (claude: read-only)
+      - data-rw:/data-rw                         # drafts attachments (+ .ttyd credential), both rw
       - secrets:/secrets                              # mail tokens/passwords: this container only
     healthcheck:                                      # healthy = data folders exist and the viewer answers
       test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8025/api/state', timeout=4)"]
@@ -40,22 +38,20 @@ services:
   claude:
     <<: *common
     build: { context: ., dockerfile: Dockerfile.claude }
-    image: hte-mail-claude
-    environment:
-      <<: *env
+    image: inkmate-claude
     depends_on:
       mail: { condition: service_healthy }            # mail creates the data folders first
     volumes:
-      - mail-data-ro:/data-ro:ro                      # read-only: maildir sent files state
-      - mail-data-rw:/data-rw                         # drafts attachments (+ .ttyd credential)
+      - data-ro:/data-ro:ro                      # read-only: maildir sent files state
+      - data-rw:/data-rw                         # drafts attachments (+ .ttyd credential)
       - claude-home:/home/claude                      # Claude Code settings and history
       - claude-secrets:/claude-secrets                # `claude setup-token` token: this container only
     # no ports: the terminal is reachable only through the viewer (mail container, /term/)
     # never mounted here: `secrets`; no web/ code
 
-volumes:
-  mail-data-ro:
-  mail-data-rw:
-  secrets:
-  claude-home:
-  claude-secrets:
+volumes:                    # explicit names (docker-compose.test.yml renames them, so tests never touch these)
+  data-ro:        { name: inkmate-data-ro }
+  data-rw:        { name: inkmate-data-rw }
+  secrets:        { name: inkmate-secrets }
+  claude-home:    { name: inkmate-claude-home }
+  claude-secrets: { name: inkmate-claude-secrets }

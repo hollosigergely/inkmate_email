@@ -1,0 +1,40 @@
+# Inkmate
+
+Inkmate downloads your mail (read-only IMAP) from several accounts, shows it in a local web viewer, and lets an AI
+assistant (Claude) read it and write reply drafts with attachments. **Claude never sends**: you read the draft summary in the
+viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you saw. No account is
+built in; you add your own.
+
+- Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
+- Python standard library only on the host. Optional Docker stack: mail container (sync, viewer, send, secrets) + Claude
+  container (terminal in the viewer; no secrets, no send, network only to Anthropic).
+- Data (mail, drafts, accounts) stays on your machine: `./data` (git-ignored) in host mode, Docker volumes in the stack.
+
+## Quick start, host mode
+
+```
+./inkmate.py account add outlook      # or gmail / imap; asks for id, address, signature, and for Outlook tenant + client ID
+./inkmate.py sync
+./inkmate.py serve                    # http://localhost:8025
+./inkmate.py list ; ./inkmate.py show "work INBOX #55"
+```
+Outlook needs your own Entra app registration (public client, device-code flow, delegated `IMAP.AccessAsUser.All` and
+`SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application (client) ID. Everything has a flag
+for scripts: `./inkmate.py account add --help`. Tokens go to the system keyring (`secret-tool`, service `inkmate`).
+
+## Quick start, Docker stack
+
+```
+docker compose build && docker compose up -d
+docker compose exec mail inkmate account add outlook      # no rebuild needed for new accounts
+docker compose run --rm claude set-token                  # after `claude setup-token`, for the Claude pane
+```
+Open http://localhost:8025. Details, import/backup/restore and the security model: [docs/STACK.md](docs/STACK.md).
+
+## Tests
+
+```
+python3 tests/test_inkmate.py          # offline unit tests
+tests/greenmail_e2e.sh                 # full end-to-end test against a fake mail server (needs Docker)
+```
+Project rules for Claude are in [CLAUDE.md](CLAUDE.md); the design notes are in [PLAN.md](PLAN.md).

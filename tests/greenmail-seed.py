@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seed the GreenMail test mailbox test@example.test with a fixed set of mails (all fake, all inside the test stack).
 Run it where `greenmail` resolves and is reachable (the mail container of the test stack):
-    docker compose -p mailtest -f docker-compose.yml -f docker-compose.test.yml exec -T mail python3 - < tests/greenmail-seed.py
+    docker compose -p inkmate-test -f docker-compose.yml -f docker-compose.test.yml exec -T mail python3 - < tests/greenmail-seed.py
 Delivers ONLY to GreenMail (env GREENMAIL_HOST, default `greenmail`, SMTP 3025); refuses any other host name."""
 import email.utils, os, smtplib, sys, time, zipfile, io
 from email.message import EmailMessage

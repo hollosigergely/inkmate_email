@@ -1,0 +1,10 @@
+{
+  "_comment": "Example only (inkmate never reads this folder). Real accounts are created with `inkmate account add outlook` and live in <data>/config/accounts/. You need your own Entra app registration; no client ID is shipped.",
+  "provider": "outlook",
+  "address": "you@example.test",
+  "name": "Your Name",
+  "tenant": "organizations",
+  "client_id": "00000000-0000-0000-0000-000000000000",
+  "folders": ["INBOX", "Sent Items"],
+  "signature": "signatures/work.txt"
+}

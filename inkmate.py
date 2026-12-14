@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Multi-account mail helper (Microsoft 365 via OAuth2, Gmail/other IMAP via password).
+"""Inkmate: multi-account mail helper (Outlook / Microsoft 365 via OAuth2, Gmail and other IMAP via password).
 
-  ./mailtool.py accounts                      list configured accounts
-  ./mailtool.py login [ACCOUNT]               one-time sign-in (device code, or password prompt)
-  ./mailtool.py sync [ACCOUNT] [--days N]     download-only IMAP sync into ./Maildir/<account>/ (all accounts by default)
-  ./mailtool.py list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
-  ./mailtool.py show NUM [FOLDER]             read one mail as text   (or: show "hte INBOX #55")
-  ./mailtool.py attachments "hte INBOX #55"   unpack its attachments into ./attachments/hte/INBOX/<key>/
-  ./mailtool.py draft ...                     build a reply/forward/new draft (.eml + .preview.html) in ./drafts
-  ./mailtool.py check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
-  ./mailtool.py send drafts/x.eml             send one draft (only after the user's explicit approval!)
-  ./mailtool.py serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
+  ./inkmate.py account add outlook|gmail|imap add an account (prompts; --non-interactive with flags)
+  ./inkmate.py account list|remove|default    manage accounts
+  ./inkmate.py login [ACCOUNT]               one-time sign-in (device code, or password prompt)
+  ./inkmate.py sync [ACCOUNT] [--days N]     download-only IMAP sync into ./Maildir/<account>/ (all accounts by default)
+  ./inkmate.py list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
+  ./inkmate.py show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
+  ./inkmate.py attachments "work INBOX #55"   unpack its attachments into ./attachments/work/INBOX/<key>/
+  ./inkmate.py draft ...                     build a reply/forward/new draft (.eml + .preview.html) in ./drafts
+  ./inkmate.py check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
+  ./inkmate.py send drafts/x.eml             send one draft (only after the user's explicit approval!)
+  ./inkmate.py serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
 
-Every command takes --account/-a ID (default: config/settings.json "default_account").
-A mail is referred to as "<account> <folder> #NUM", e.g. "hte INBOX #55".
-Secrets: host mode keeps them in the system keyring (secret-tool); with MAILTOOL_SECRETS_DIR set
+Every command takes --account/-a ID (default: the only account, or settings.json "default_account").
+A mail is referred to as "<account> <folder> #NUM", e.g. "work INBOX #55".
+Data (mail, drafts, config) lives in ./data (or $INKMATE_ROOT). Secrets: host mode keeps them in the system keyring
+(secret-tool, service "inkmate"); with INKMATE_SECRETS_DIR set
 (container mode) they are files, mode 600, in that directory. They are never printed.
 """
 import argparse, base64, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
@@ -26,7 +28,7 @@ from html import escape
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parent
-ROOT = Path(os.environ.get("MAILTOOL_ROOT") or CODE)  # data + config; MAILTOOL_ROOT is for tests
+ROOT = Path(os.environ.get("INKMATE_ROOT") or CODE / "data")  # all user data and config; git-ignored
 MAILDIR = ROOT / "Maildir"
 SCOPES = ("offline_access https://outlook.office.com/IMAP.AccessAsUser.All "
           "https://outlook.office.com/SMTP.Send")
@@ -35,7 +37,7 @@ MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 MAX_ATTACH = 25 * 1024 * 1024  # raw attachment bytes per mail (M365 ~35 MB encoded, Gmail 25 MB)
 ATTACH_DIRS = ("files", "attachments", "drafts")  # the only places a draft may take attachments from
 PROVIDERS = {  # defaults per provider
-    "microsoft": {"kind": "oauth", "imap_host": "outlook.office365.com", "smtp_host": "smtp.office365.com",
+    "outlook": {"kind": "oauth", "imap_host": "outlook.office365.com", "smtp_host": "smtp.office365.com",
                   "smtp_port": 587, "smtp_security": "starttls"},
     "gmail": {"kind": "password", "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com",
               "smtp_port": 587, "smtp_security": "starttls"},
@@ -50,7 +52,7 @@ class Account:
         self.id = id
         prov = d.get("provider", "imap")
         if prov not in PROVIDERS:
-            sys.exit(f"Account {id}: unknown provider {prov!r} (microsoft, gmail, imap)")
+            sys.exit(f"Account {id}: unknown provider {prov!r} (outlook, gmail, imap)")
         self.provider = prov
         cfg = {**PROVIDERS[prov], **{k: v for k, v in d.items() if not k.startswith("_")}}
         self.kind = cfg["kind"]
@@ -60,15 +62,15 @@ class Account:
         self.imap_host, self.smtp_host = cfg.get("imap_host"), cfg.get("smtp_host")
         self.smtp_port, self.smtp_security = int(cfg["smtp_port"]), cfg["smtp_security"]
         self.imap_port, self.imap_security = int(cfg.get("imap_port", 993)), cfg.get("imap_security", "ssl")
-        if "none" in (self.imap_security, self.smtp_security) and not os.environ.get("MAILTOOL_ALLOW_INSECURE"):
-            sys.exit(f"Account {id}: plaintext (security: none) is only allowed in the test stack (MAILTOOL_ALLOW_INSECURE=1)")
+        if "none" in (self.imap_security, self.smtp_security) and not os.environ.get("INKMATE_ALLOW_INSECURE"):
+            sys.exit(f"Account {id}: plaintext (security: none) is only allowed in the test stack (INKMATE_ALLOW_INSECURE=1)")
         self.tenant, self.client_id = cfg.get("tenant"), cfg.get("client_id")
         self.folders = cfg.get("folders") or ["INBOX"]
         self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
         if not self.imap_host or not self.smtp_host:
             sys.exit(f"Account {id}: imap_host and smtp_host are required")
         if self.kind == "oauth" and not (self.tenant and self.client_id):
-            sys.exit(f"Account {id}: tenant and client_id are required for Microsoft")
+            sys.exit(f"Account {id}: tenant and client_id are required for an Outlook account")
 
     @property
     def dir(self):
@@ -107,10 +109,15 @@ def accounts():
 
 
 def get_account(id=None):
+    """The named account; else settings.json default_account; else the only account; else ask for --account."""
     accs = accounts()
     if not accs:
-        sys.exit("No accounts configured: add config/accounts/<id>.json")
-    id = id or settings().get("default_account") or next(iter(accs))
+        sys.exit("No accounts configured. Add one with: inkmate account add outlook|gmail|imap")
+    id = id or settings().get("default_account")
+    if not id:
+        if len(accs) > 1:
+            sys.exit(f"Several accounts configured ({', '.join(accs)}): choose one with --account ID")
+        id = next(iter(accs))
     if id not in accs:
         sys.exit(f"Unknown account {id!r}; configured: {', '.join(accs)}")
     return accs[id]
@@ -123,20 +130,22 @@ def account_for_address(addr):
 # ---------- secrets (never printed) ----------
 
 def _secret_path(acct):
-    return Path(os.environ["MAILTOOL_SECRETS_DIR"]) / f"{acct.id}.secret"
+    return Path(os.environ["INKMATE_SECRETS_DIR"]) / f"{acct.id}.secret"
 
 
 def secret_get(acct):
-    if os.environ.get("MAILTOOL_SECRETS_DIR"):
+    if os.environ.get("INKMATE_SECRETS_DIR"):
         p = _secret_path(acct)
         return p.read_text().strip() if p.exists() else None
-    r = subprocess.run(["secret-tool", "lookup", "service", "hte-mail", "user", acct.address],
-                       capture_output=True)
+    try:
+        r = subprocess.run(["secret-tool", "lookup", "service", "inkmate", "user", acct.address], capture_output=True)
+    except FileNotFoundError:  # no keyring tool (e.g. the Claude container)
+        return None
     return r.stdout.decode().strip() if r.returncode == 0 and r.stdout else None
 
 
 def secret_set(acct, value):
-    if os.environ.get("MAILTOOL_SECRETS_DIR"):
+    if os.environ.get("INKMATE_SECRETS_DIR"):
         p = _secret_path(acct)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
@@ -146,7 +155,14 @@ def secret_set(acct, value):
         os.replace(tmp, p)
         return
     subprocess.run(["secret-tool", "store", f"--label=Mail account {acct.id} ({acct.provider})",
-                    "service", "hte-mail", "user", acct.address], input=value.encode(), check=True)
+                    "service", "inkmate", "user", acct.address], input=value.encode(), check=True)
+
+
+def secret_delete(acct):
+    if os.environ.get("INKMATE_SECRETS_DIR"):
+        _secret_path(acct).unlink(missing_ok=True)
+    else:
+        subprocess.run(["secret-tool", "clear", "service", "inkmate", "user", acct.address], capture_output=True)
 
 
 def need_secret(acct):
@@ -157,11 +173,11 @@ def need_secret(acct):
 
 
 def refuse_if_claude_role(what):
-    if os.environ.get("MAILTOOL_NO_SEND"):  # set in the Claude container: defence in depth
+    if os.environ.get("INKMATE_NO_SEND"):  # set in the Claude container: defence in depth
         sys.exit(f"{what} is disabled in this environment (the user handles mail servers elsewhere)")
 
 
-# ---------- Microsoft OAuth2 ----------
+# ---------- Outlook / Microsoft 365 OAuth2 ----------
 
 def post(url, data):
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode())
@@ -221,7 +237,7 @@ def login(args):
             sys.exit("Empty password, nothing saved")
         secret_set(acct, pw.replace(" ", "") if acct.provider == "gmail" else pw)
     print(f"Logged in {acct.id} ({acct.address}); secret stored "
-          f"{'in ' + os.environ['MAILTOOL_SECRETS_DIR'] if os.environ.get('MAILTOOL_SECRETS_DIR') else 'in the keyring'}.")
+          f"{'in ' + os.environ['INKMATE_SECRETS_DIR'] if os.environ.get('INKMATE_SECRETS_DIR') else 'in the keyring'}.")
 
 
 # ---------- server connections ----------
@@ -265,24 +281,13 @@ def smtp_open(acct):
 
 # ---------- sync (read-only on the server) ----------
 
-def ensure_layout():
-    """One-time, idempotent move of the old Maildir/<folder> layout into Maildir/<default account>/."""
-    if not MAILDIR.is_dir():
-        return
-    legacy = [d for d in MAILDIR.iterdir() if d.is_dir() and not d.name.startswith(".")
-              and (d / "cur").is_dir() and (d / "new").is_dir()]
-    if not legacy:
-        return
-    acct = get_account(None)
-    acct.dir.mkdir(exist_ok=True)
-    for d in legacy:
-        if (acct.dir / d.name).exists():
-            sys.exit(f"Migration conflict: {acct.dir / d.name} already exists; resolve by hand")
-        d.rename(acct.dir / d.name)
-        print(f"migrated {d.name} -> {acct.id}/{d.name}")
-    old = MAILDIR / ".state.json"
-    if old.exists() and not (acct.dir / ".state.json").exists():
-        old.rename(acct.dir / ".state.json")
+def ensure_dirs():
+    """Create the (empty) data folders the code needs under ROOT."""
+    try:
+        for d in ("Maildir", "drafts", "sent", "files", "attachments", "state", "config/accounts", "config/signatures"):
+            (ROOT / d).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # read-only mounts (claude container): the folders are prepared by the mail container
 
 
 def sync_account(acct, days):
@@ -333,8 +338,7 @@ def sync_account(acct, days):
 
 def sync(args):
     refuse_if_claude_role("sync")
-    ensure_layout()
-    MAILDIR.mkdir(exist_ok=True)
+    ensure_dirs()
     lock = open(MAILDIR / ".sync.lock", "w")  # one sync at a time (CLI and web viewer)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -392,7 +396,7 @@ def load(acct, folder):
 
 
 def parse_ref(tokens, default_account=None):
-    """'hte INBOX #55', 'hte:INBOX:55', 'Sent Items 3', '55' -> (account, local folder, num)."""
+    """'work INBOX #55', 'work:INBOX:55', 'Sent Items 3', '55' -> (account, local folder, num)."""
     text = " ".join(tokens).strip()
     accs = accounts()
     acct = None
@@ -403,7 +407,7 @@ def parse_ref(tokens, default_account=None):
             break
     m = re.match(r"^(?:(?P<folder>.+?)[\s:/]+)?#?(?P<num>\d+)$", text)
     if not m:
-        sys.exit(f"Cannot parse reference {text!r}; use e.g. 'hte INBOX #55'")
+        sys.exit(f"Cannot parse reference {text!r}; use e.g. 'work INBOX #55'")
     acct = acct or get_account(default_account)
     folder = m.group("folder") or "INBOX"
     for f in acct.folders:
@@ -725,7 +729,7 @@ def draft_cmd(args):
         head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>'))
     print(f"Draft written: {target}")
     print(f"Preview:       {drafts / (name + '.preview.html')}")
-    print(f"Next: ./mailtool.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
+    print(f"Next: ./inkmate.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
 
 
 # ---------- check / send ----------
@@ -842,7 +846,7 @@ def send(args):
 def scopes(args):
     acct = get_account(args.account)
     if acct.kind != "oauth":
-        sys.exit("scopes only applies to Microsoft accounts")
+        sys.exit("scopes only applies to Outlook accounts")
     payload = access_token(acct).split(".")[1]
     payload += "=" * (-len(payload) % 4)
     claims = json.loads(base64.urlsafe_b64decode(payload))
@@ -850,21 +854,159 @@ def scopes(args):
     print("audience (aud):", claims.get("aud", "<none>"))
 
 
-def accounts_cmd(args):
-    default = get_account(None).id
-    for a in accounts().values():
-        print(f"{a.id}{' (default)' if a.id == default else ''}: {a.address}  {a.provider}  "
-              f"folders: {', '.join(a.folders)}  signature: {a.signature_file}")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def ask(args, flag, prompt, default=None, required=True, valid=None):
+    """Value from the flag; else (interactive) a prompt with optional default; else the default or an error."""
+    val = getattr(args, flag, None)
+    if val is None:
+        if args.non_interactive:
+            if default is not None:
+                val = default
+            elif required:
+                sys.exit(f"Missing --{flag.replace('_', '-')} (non-interactive mode)")
+            else:
+                return ""
+        else:
+            while True:
+                val = input(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
+                val = val or (default if default is not None else "")
+                if val or not required:
+                    break
+                print("  required")
+    if valid and not valid(val):
+        sys.exit(f"Invalid {flag.replace('_', '-')}: {val!r}")
+    return val
+
+
+def account_add(args):
+    refuse_if_claude_role("account add")
+    prov = args.provider
+    ni = args.non_interactive
+    print(f"Adding a{'n' if prov == 'outlook' else ''} {prov} account.")
+    address = ask(args, "address", "E-mail address", valid=lambda v: re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v))
+    id = ask(args, "id", "Short account id (letters, digits, - _; e.g. work)", default=slug(address.split("@")[0], 20),
+             valid=lambda v: ID_RE.match(v))
+    if (ROOT / "config" / "accounts" / f"{id}.json").exists():
+        sys.exit(f"Account {id!r} already exists (inkmate account remove {id} first)")
+    cfg = {"provider": prov, "address": address, "name": ask(args, "display_name", "Display name (shown in From)", default="", required=False)}
+    if prov == "outlook":
+        print("Outlook / Microsoft 365 needs YOUR OWN app registration (Entra admin center > App registrations: public client,\n"
+              "'Allow public client flows' = yes, delegated permissions IMAP.AccessAsUser.All and SMTP.Send). No client ID is shipped.")
+        cfg["tenant"] = ask(args, "tenant", "Tenant ('organizations' for work/school accounts, 'common' for any, or your domain/GUID)", default="common")
+        cfg["client_id"] = ask(args, "client_id", "Application (client) ID", valid=lambda v: GUID_RE.match(v))
+    elif prov == "gmail":
+        print("Gmail: turn on 2-step verification, then create an app password (Google account > Security > App passwords).")
+        cfg["folders"] = ["INBOX", "[Gmail]/Sent Mail"]
+    else:
+        cfg["imap_host"] = ask(args, "imap_host", "IMAP host")
+        cfg["imap_port"] = int(ask(args, "imap_port", "IMAP port", default="993"))
+        cfg["imap_security"] = ask(args, "imap_security", "IMAP security (ssl|none)", default="ssl", valid=lambda v: v in ("ssl", "none"))
+        cfg["smtp_host"] = ask(args, "smtp_host", "SMTP host")
+        cfg["smtp_port"] = int(ask(args, "smtp_port", "SMTP port", default="587"))
+        cfg["smtp_security"] = ask(args, "smtp_security", "SMTP security (starttls|ssl|none)", default="starttls",
+                                   valid=lambda v: v in ("starttls", "ssl", "none"))
+        login_name = ask(args, "login_name", "Login name if it differs from the address", default="", required=False)
+        if login_name:
+            cfg["login"] = login_name
+        cfg["folders"] = [f.strip() for f in ask(args, "folders", "Folders to download, comma separated", default="INBOX").split(",") if f.strip()]
+    if args.folders and prov != "imap":
+        cfg["folders"] = [f.strip() for f in args.folders.split(",") if f.strip()]
+    elif prov == "outlook":
+        cfg["folders"] = ["INBOX", "Sent Items"]
+    # signature
+    sig = args.signature_text
+    if args.signature_file:
+        sig = Path(args.signature_file).read_text()
+    if sig is None and not ni:
+        f = input("Signature: path to a text file, or empty to type it now (empty line ends; 'none' = no signature): ").strip()
+        if f == "none":
+            sig = ""
+        elif f:
+            sig = Path(f).read_text()
+        else:
+            print("Type the signature, finish with an empty line:")
+            lines = []
+            while (l := input()) != "":
+                lines.append(l)
+            sig = "\n".join(lines)
+    sig = (sig or "").strip("\n")
+    cfg["signature"] = f"signatures/{id}.txt"
+    # try the config before writing anything
+    Account(id, cfg)
+    acc_dir = ROOT / "config" / "accounts"
+    (ROOT / "config" / "signatures").mkdir(parents=True, exist_ok=True)
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    (ROOT / "config" / "signatures" / f"{id}.txt").write_text(("-- \n" + sig + "\n") if sig else "")
+    (acc_dir / f"{id}.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    print(f"Account {id!r} saved ({ROOT / 'config'}).")
+    do_login = args.login_now if args.login_now is not None else (False if ni else input("Sign in now? [Y/n] ").strip().lower() in ("", "y", "yes"))
+    if do_login:
+        login(argparse.Namespace(acct=id, account=None))
+    else:
+        print(f"Sign in later with: inkmate login {id}")
+
+
+def account_list(args):
+    accs = accounts()
+    if not accs:
+        print("No accounts. Add one with: inkmate account add outlook|gmail|imap")
+        return
+    try:
+        default = get_account(None).id
+    except SystemExit:
+        default = None
+    for a in accs.values():
+        has = "" if os.environ.get("INKMATE_NO_SEND") else ("signed in  " if secret_get(a) else "NOT signed in  ")
+        print(f"{a.id}{' (default)' if a.id == default else ''}: {a.address}  {a.provider}  {has}"
+              f"folders: {', '.join(a.folders)}")
+
+
+def account_remove(args):
+    refuse_if_claude_role("account remove")
+    acct = get_account(args.id)
+    print(f"This removes account {acct.id} ({acct.address}): its config, signature and stored sign-in secret."
+          + (" It also DELETES its downloaded mail and attachments (--purge)." if args.purge else " Downloaded mail stays."))
+    if not args.yes and input("Type the account id to confirm: ").strip() != acct.id:
+        sys.exit("Not confirmed, nothing removed")
+    secret_delete(acct)
+    (ROOT / "config" / "accounts" / f"{acct.id}.json").unlink(missing_ok=True)
+    (ROOT / "config" / acct.signature_file).unlink(missing_ok=True)
+    st = settings()
+    if st.get("default_account") == acct.id:
+        st.pop("default_account")
+        (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+    if args.purge:
+        shutil.rmtree(acct.dir, ignore_errors=True)
+        shutil.rmtree(ROOT / "attachments" / acct.id, ignore_errors=True)
+    print(f"Removed account {acct.id}.")
+
+
+def account_default(args):
+    acct = get_account(args.id)
+    st = settings()
+    st["default_account"] = acct.id
+    (ROOT / "config").mkdir(parents=True, exist_ok=True)
+    (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+    print(f"Default account: {acct.id}")
+
+
+def firewall_hosts(_args):
+    """host:port lines the mail container may reach (read by the firewall refresh, as root; prints nothing on errors)."""
+    try:
+        for a in accounts().values():
+            print(f"{a.imap_host}:{a.imap_port}\n{a.smtp_host}:{a.smtp_port}")
+            if a.kind == "oauth":
+                print("login.microsoftonline.com:443")
+    except SystemExit:
+        pass
 
 
 def serve(args):
     import webview
     webview.main(args.port, args.interval, args.host)
-
-
-def migrate(_args):
-    ensure_layout()
-    print("Layout is up to date.")
 
 
 def build_parser():
@@ -879,8 +1021,31 @@ def build_parser():
         s.set_defaults(fn=fn)
         return s
 
-    add("accounts", accounts_cmd)
-    add("migrate", migrate, help="move the old single-account Maildir layout into Maildir/<account>/")
+    s = add("account", lambda a: a.afn(a), help="add, list, remove accounts")
+    asub = s.add_subparsers(dest="acmd", required=True)
+    s = asub.add_parser("add", help="add an account (prompts; every prompt has a flag)")
+    s.set_defaults(afn=account_add)
+    s.add_argument("provider", choices=["outlook", "gmail", "imap"])
+    s.add_argument("--non-interactive", action="store_true", help="never prompt: use the flags and defaults, fail if a required one is missing")
+    for f in ("id", "address", "display-name", "tenant", "client-id", "imap-host", "imap-port", "imap-security", "smtp-host",
+              "smtp-port", "smtp-security", "login-name", "folders"):
+        s.add_argument("--" + f)
+    s.add_argument("--signature-text")
+    s.add_argument("--signature-file")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--login", dest="login_now", action="store_true", default=None, help="sign in right after adding")
+    g.add_argument("--no-login", dest="login_now", action="store_false")
+    s = asub.add_parser("list", help="list accounts")
+    s.set_defaults(afn=account_list)
+    s = asub.add_parser("remove", help="remove an account's config and local secret")
+    s.set_defaults(afn=account_remove)
+    s.add_argument("id")
+    s.add_argument("--yes", action="store_true")
+    s.add_argument("--purge", action="store_true", help="also delete its downloaded mail and attachments")
+    s = asub.add_parser("default", help="set the default account")
+    s.set_defaults(afn=account_default)
+    s.add_argument("id")
+    add("firewall-hosts", firewall_hosts, help=argparse.SUPPRESS)
     s = add("login", login)
     s.add_argument("acct", nargs="?")
     s = add("sync", sync)
@@ -893,9 +1058,9 @@ def build_parser():
     s.add_argument("folder", nargs="?", default="INBOX")
     s.add_argument("-n", type=int, default=20, help="how many of the newest (default 20)")
     s = add("show", show, help="read one mail as text")
-    s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "hte INBOX #55"')
+    s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "work INBOX #55"')
     s = add("attachments", attachments_cmd, help="unpack a mail's attachments into attachments/")
-    s.add_argument("ref", nargs="+", help='e.g. "hte INBOX #55"')
+    s.add_argument("ref", nargs="+", help='e.g. "work INBOX #55"')
     s = add("draft", draft_cmd, help="build a draft .eml (+ preview) in drafts/")
     s.add_argument("--reply", nargs="+", metavar="REF")
     s.add_argument("--forward", nargs="+", metavar="REF")
@@ -922,6 +1087,6 @@ def build_parser():
 
 if __name__ == "__main__":  # importable by webview.py without running a command
     a = build_parser().parse_args()
-    if a.cmd not in ("accounts",):
-        ensure_layout()
+    if a.cmd != "firewall-hosts":
+        ensure_dirs()
     a.fn(a)

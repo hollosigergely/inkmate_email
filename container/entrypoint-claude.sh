@@ -20,11 +20,26 @@ as_user sh -c '[ -f /home/claude/.claude/settings.json ] || { mkdir -p /home/cla
 drop() {
   exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \
     --no-new-privs env HOME=/home/claude PYTHONDONTWRITEBYTECODE=1 DISABLE_AUTOUPDATER=1 \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MAILTOOL_NO_SEND=1 TERM=xterm-256color \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 INKMATE_NO_SEND=1 TERM=xterm-256color \
     ${TOKEN:+CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"} "$@"
 }
-TOKEN=""
-[ -s /claude-secrets/oauth-token ] && TOKEN=$(cat /claude-secrets/oauth-token)
+# Read the token as the unprivileged user: root here has no CAP_DAC_OVERRIDE, so it cannot read the 700 folder
+# (reading it as root silently gave an empty TOKEN and Claude Code fell back to its login menu).
+TOKEN=$(as_user sh -c 'cat /claude-secrets/oauth-token 2>/dev/null' || true)
+# With a token, skip Claude Code's first-run onboarding (else it can still show the login-method menu).
+[ -z "$TOKEN" ] || as_user env HOME=/home/claude python3 - <<'EOF'
+import json, os
+p = os.path.expanduser("~/.claude.json")
+try:
+    d = json.load(open(p))
+except (OSError, ValueError):
+    d = {}
+if not d.get("hasCompletedOnboarding"):
+    d["hasCompletedOnboarding"] = True
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=2)
+EOF
 
 case "${1:-serve}" in
   set-token)
@@ -38,8 +53,8 @@ case "${1:-serve}" in
     # random credential per start, shared (read-only) with the mail container which proxies /term/ for the viewer
     cred="viewer:$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')"
     as_user sh -c 'umask 077; printf "%s" "$1" > /data-rw/.ttyd/cred' sh "$cred"
-    cd /app
+    cd /app/data
     drop ttyd -p 7681 -i 0.0.0.0 -W -b /term --check-origin -c "$cred" \
-      tmux new-session -A -s claude -c /app claude ;;
-  *) cd /app; drop "$@" ;;
+      tmux new-session -A -s claude -c /app/data claude ;;
+  *) cd /app/data; drop "$@" ;;
 esac

@@ -1,11 +1,17 @@
-# Mail content: private, never in git
+# All user data and config (mail, drafts, accounts, signatures, uploads, state): never in git
+data/
 Maildir/
 drafts/
 sent/
 attachments/
 files/
+state/
+secrets/
+backups/
+Maildir.bak*/
+config.bak*/
 
-# Secrets (the OAuth token lives only in the system keyring; this is a safety net)
+# Secrets (host mode keeps tokens in the system keyring; this is a safety net)
 *.token
 .env
 .env.*
@@ -16,13 +22,3 @@ __pycache__/
 .venv/
 .vscode/
 *.swp
-
-# Safety backups made before the multi-account migration
-Maildir.bak*/
-config.bak*/
-
-# Per-run state, uploads, container secrets
-state/
-secrets/
-files/
-backups/

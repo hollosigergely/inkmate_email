@@ -1,9 +1,11 @@
-# TEST STACK with a fake mail server. Never touches the real volumes: always use its own project name and port:
-#   VIEWER_PORT=8045 docker compose -p mailtest -f docker-compose.yml -f docker-compose.test.yml up -d
+# TEST STACK with a fake mail server. Always run it under its own project name and port; it renames every volume
+# (inkmate-test-*), so it can never touch the real inkmate-* volumes:
+#   VIEWER_PORT=8045 docker compose -p inkmate-test -f docker-compose.yml -f docker-compose.test.yml up -d
 # (tests/greenmail_e2e.sh does this and tears it down with `down -v`.)
-# The test account `test` exists ONLY here: tests/greenmail/config replaces the baked /app/config (so `hte` is not
-# even configured in this stack), and plaintext IMAP/SMTP is allowed only because of MAILTOOL_ALLOW_INSECURE below.
-# The mail container may reach greenmail (its firewall allow-list comes from the mounted config); the claude
+# The fake account `test` is added INSIDE the test stack's own data volume by the e2e script
+# (`inkmate account add imap ... --non-interactive`); nothing in the images or the repo configures it.
+# Plaintext IMAP/SMTP is allowed only because of INKMATE_ALLOW_INSECURE below.
+# The mail container may reach greenmail (its firewall allow-list is built from the account config at every refresh); the claude
 # container may NOT (its allow-list is Anthropic only), which proves Claude cannot send even to a local SMTP.
 services:
   greenmail:
@@ -18,13 +20,16 @@ services:
     # no ports published: reachable only on the compose network (from `mail`)
   mail:
     environment:
-      MAILTOOL_ALLOW_INSECURE: "1"
-    volumes:
-      - ./tests/greenmail/config:/app/config:ro
+      INKMATE_ALLOW_INSECURE: "1"
     depends_on:
       greenmail: { condition: service_started }
   claude:
     environment:
-      MAILTOOL_ALLOW_INSECURE: "1"   # only so mailtool can parse the test account config; claude has no route to greenmail anyway
-    volumes:
-      - ./tests/greenmail/config:/app/config:ro
+      INKMATE_ALLOW_INSECURE: "1"   # only so inkmate can parse the test account config; claude has no route to greenmail anyway
+
+volumes:
+  data-ro:        { name: inkmate-test-data-ro }
+  data-rw:        { name: inkmate-test-data-rw }
+  secrets:        { name: inkmate-test-secrets }
+  claude-home:    { name: inkmate-test-claude-home }
+  claude-secrets: { name: inkmate-test-claude-secrets }
