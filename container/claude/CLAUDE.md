@@ -21,6 +21,9 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 - `draft --reply "work INBOX #55" --text-file F [--html-file F] [--attach files/x.pdf] [--all]`
   `draft --forward "work INBOX #55" --to X --text "..."` (carries the original attachments)
   `draft --to X --subject S --text ... [--account ID]`. Writes `drafts/<name>.eml` and `.preview.html`.
+- `draft --update drafts/<name>.eml [only what changes, e.g. --text-file F | --cc X | --attach files/y.pdf]`: change an
+  existing draft **in place** (same file). Options not given are kept from when it was made; a new body replaces both
+  text and HTML. **When the user asks to change a draft, always use `--update` on that draft, never write a new one.**
 - `check drafts/<name>.eml`: the approval summary (sending account, recipients, attachments, hashes). Run it after every draft and show it.
 - "This mail" / "the open mail" means `state/current.json` (its `ref` field).
 

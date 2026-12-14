@@ -629,7 +629,35 @@ def recipients(msg):
     return [a for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc", "Bcc") for v in msg.get_all(h, [])]) if a]
 
 
+DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "subject", "text", "html", "title", "attach", "account")
+
+
+def draft_update_args(args):
+    """--update drafts/x.eml: rebuild THAT draft (same file) from the options it was made with, overridden by the
+    options given now. Body: if any body option is given, both text and HTML come from the new options only."""
+    target = draft_path(args.update)
+    if target.suffix != ".eml" or not target.is_file() or target.parent.resolve() != (ROOT / "drafts").resolve():
+        sys.exit(f"--update needs an existing draft in drafts/: {args.update} not found (nothing written)")
+    side = target.with_suffix(".args.json")
+    if not side.is_file():
+        sys.exit(f"{target.name} was not made by `draft` (no {side.name}); rebuild it with --name {target.stem} --force")
+    old = json.loads(side.read_text())
+    args.text, args.html = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
+    args.text_file = args.html_file = None
+    new_body = args.text is not None or args.html is not None
+    for k in DRAFT_KEYS:
+        if k in ("text", "html"):
+            if not new_body:
+                setattr(args, k, old.get(k))
+        elif getattr(args, k) in (None, False, []):
+            setattr(args, k, old.get(k))
+    args.name, args.force = target.stem, True
+    return args
+
+
 def draft_cmd(args):
+    if args.update:
+        args = draft_update_args(args)
     src = None
     ref_arg = args.reply or args.forward
     if ref_arg:
@@ -720,6 +748,10 @@ def draft_cmd(args):
     if target.exists() and not args.force:
         sys.exit(f"{target} exists; choose another --name or use --force")
     target.write_bytes(msg.as_bytes())
+    # the options this draft was built from, so `draft --update` can change one thing and keep the rest
+    stored = {k: getattr(args, k) for k in DRAFT_KEYS}
+    stored["text"], stored["html"] = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
+    target.with_suffix(".args.json").write_text(json.dumps(stored, ensure_ascii=False, indent=1))
     atts = "".join(f"<li>{escape(n)} ({len(b)} bytes)</li>" for n, _, b in attach_parts)
     head = (f'<div style="font:13px system-ui;background:#fffbe6;border:1px solid #e6d98c;padding:8px 12px;margin:0 0 8px">'
             f'<b>Draft preview (not sent)</b> &middot; from {escape(acct.from_header())} &middot; to '
@@ -727,7 +759,7 @@ def draft_cmd(args):
             f'{"<ul>" + atts + "</ul>" if atts else ""}</div>')
     (drafts / f"{name}.preview.html").write_text(
         head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>'))
-    print(f"Draft written: {target}")
+    print(f"Draft {'updated' if args.update else 'written'}: {target}")
     print(f"Preview:       {drafts / (name + '.preview.html')}")
     print(f"Next: ./inkmate.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
 
@@ -832,6 +864,7 @@ def send_draft(path, expect_sha=None):
         pv = path.with_suffix(".preview.html")
         if pv.exists():
             shutil.move(str(pv), str(sent / pv.name))  # move, not rename: drafts/ and sent/ may be different volumes
+        path.with_suffix(".args.json").unlink(missing_ok=True)
     except OSError as e:
         print(f"note: could not move the preview file: {e}", file=sys.stderr)
     return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"])}
@@ -1075,6 +1108,8 @@ def build_parser():
     s.add_argument("--title", help="text in the card's header bar (default: subject)")
     s.add_argument("--attach", action="append", metavar="PATH", help="file under files/, attachments/ or drafts/")
     s.add_argument("--name", help="draft file name without .eml")
+    s.add_argument("--update", metavar="DRAFT", help="change this existing draft in place (same file); only the "
+                   "options given now change, the rest is kept from when it was made")
     s.add_argument("--force", action="store_true")
     s = add("check", check_cmd, help="approval summary of a draft")
     s.add_argument("file")

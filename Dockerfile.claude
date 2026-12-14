@@ -27,6 +27,6 @@ RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/inkmate \
 COPY inkmate.py /app/
 COPY container/claude/CLAUDE.md /app/data/CLAUDE.md
 WORKDIR /app/data
-ENV INKMATE_NO_SEND=1 INKMATE_ROOT=/app/data
+ENV INKMATE_NO_SEND=1 INKMATE_ROOT=/app/data LANG=C.UTF-8 LC_ALL=C.UTF-8
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve"]

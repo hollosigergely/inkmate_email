@@ -55,6 +55,6 @@ case "${1:-serve}" in
     as_user sh -c 'umask 077; printf "%s" "$1" > /data-rw/.ttyd/cred' sh "$cred"
     cd /app/data
     drop ttyd -p 7681 -i 0.0.0.0 -W -b /term --check-origin -c "$cred" \
-      tmux new-session -A -s claude -c /app/data claude ;;
+      tmux -u new-session -A -s claude -c /app/data claude ;;
   *) cd /app/data; drop "$@" ;;
 esac

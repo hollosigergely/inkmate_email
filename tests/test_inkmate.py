@@ -146,6 +146,27 @@ class T(unittest.TestCase):
         self.draft("--reply", "beta", "INBOX", "1", "--text", "hi", "--name", "r2")
         self.assertIn("beta@example.test", str(self.parse("r2")["From"]))
 
+    def test_update_draft_in_place(self):
+        run("attachments", "alpha INBOX #2")
+        att = next((R / "attachments").rglob("evil.txt")).relative_to(R)
+        self.draft("--reply", "alpha", "INBOX", "2", "--text", "Első változat", "--attach", str(att), "--name", "u1")
+        before = sorted(p.name for p in (R / "drafts").glob("*.eml"))
+        self.draft("--update", "drafts/u1.eml", "--text", "Második változat, árvíztűrő")
+        self.assertEqual(sorted(p.name for p in (R / "drafts").glob("*.eml")), before)  # same file, no new draft
+        m = self.parse("u1")
+        body = m.get_body(("plain",)).get_content()
+        self.assertIn("Második változat, árvíztűrő", body)
+        self.assertNotIn("Első változat", body)
+        self.assertEqual(m["In-Reply-To"], "<malpha2@example.test>")  # kept from the original options
+        self.assertEqual([p.get_filename() for p in m.iter_attachments()], ["evil.txt"])
+        self.draft("--update", "drafts/u1.eml", "--cc", "zoe@example.org")  # change only the Cc, body stays
+        m = self.parse("u1")
+        self.assertEqual(m["Cc"], "zoe@example.org")
+        self.assertIn("Második változat", m.get_body(("plain",)).get_content())
+        r = run("draft", "--update", "drafts/nope.eml", "--text", "x")  # unknown draft: error, nothing new
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((R / "drafts" / "nope.eml").exists())
+
     def test_attach_path_and_size(self):
         r = run("draft", "--to", "a@b.c", "--subject", "s", "--text", "x", "--attach", "/etc/hostname", "--name", "bad")
         self.assertNotEqual(r.returncode, 0)

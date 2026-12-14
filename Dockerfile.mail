@@ -17,6 +17,6 @@ COPY web /app/web
 # example account files only; real accounts live in the data volume (config/)
 COPY config /app/config
 WORKDIR /app/data
-ENV INKMATE_SECRETS_DIR=/secrets INKMATE_ROOT=/app/data
+ENV INKMATE_SECRETS_DIR=/secrets INKMATE_ROOT=/app/data LANG=C.UTF-8 LC_ALL=C.UTF-8
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve", "--host", "0.0.0.0"]

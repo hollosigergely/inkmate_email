@@ -45,6 +45,8 @@
 - `draft --reply REF | --forward REF | --to X --subject S`, with `--text/--text-file`, `--html/--html-file`,
   `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--all`, `--account`, `--name`:
   builds the `.eml` + `.preview.html` in `drafts/`.
+- `draft --update drafts/<file>.eml [changed options]`: change that draft in place (same file); when I ask to change a
+  draft, update it, never create a new one. The viewer reloads an open draft when it changes.
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. **Only after my approval (see top).**

@@ -225,7 +225,11 @@ async function checkStale() {  // an open draft that changed on disk must be rel
   if (S.selFolder !== "Drafts" || !S.shown) return;
   try {
     const m = await api(`/api/msg?a=&f=Drafts&k=${enc(S.sel)}`);
-    if (m.check.sha256 !== S.shown) { S.stale = true; renderStale(); }
+    if (m.check.sha256 === S.shown) return;
+    // Changed on disk (e.g. Claude updated it): show the new version, unless the send dialog is open; then keep the
+    // dialog's snapshot and mark it stale (the server refuses a send whose hash no longer matches anyway).
+    if ($("dlg").open) { S.stale = true; renderStale(); }
+    else { toast("Draft updated"); openMsg({ account: "", folder: "Drafts", key: S.sel }); }
   } catch (e) { S.stale = true; renderStale(); }
 }
 
