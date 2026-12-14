@@ -20,7 +20,7 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 - `attachments "work INBOX #55"`: unpack attachments, then read them with `pdftotext`, `pandoc`, python-docx/openpyxl.
 - `draft --reply "work INBOX #55" --text-file F [--html-file F] [--attach files/x.pdf] [--all]`
   `draft --forward "work INBOX #55" --to X --text "..."` (carries the original attachments)
-  `draft --to X --subject S --text ... [--account ID]`. Writes `drafts/<name>.eml` and `.preview.html`.
+  `draft --to X --subject S --text ... [--account ID] [--cc X] [--bcc X]` (Bcc: shown in the approval, hidden from the recipients). Writes `drafts/<name>.eml` and `.preview.html`.
 - `draft --update drafts/<name>.eml [only what changes, e.g. --text-file F | --cc X | --attach files/y.pdf]`: change an
   existing draft **in place** (same file). Options not given are kept from when it was made; a new body replaces both
   text and HTML (`--text` alone on an HTML draft rebuilds the standard card from the text).

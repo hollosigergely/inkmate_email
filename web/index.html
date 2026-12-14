@@ -199,14 +199,20 @@
 
   /* ---------- draft editor + approval bar ---------- */
   #reader { container-type:inline-size; }
-  .dform { padding:16px 20px 6px; flex:none; display:grid; grid-template-columns:auto 1fr; gap:7px 12px; align-items:center; }
+  .dform { padding:10px 14px 4px 18px; flex:none; display:grid; grid-template-columns:auto 1fr; gap:4px 10px; align-items:center; }
   .dform label { color:var(--faint); font-size:11.5px; }
+  .dform [hidden] { display:none; }
+  .dform .fld { display:flex; align-items:center; gap:4px; min-width:0; }
+  .dform .fld input { flex:1; min-width:0; }
+  .dform .lnk { border:none; background:none; color:var(--muted); font:inherit; font-size:11.5px; padding:3px 6px; border-radius:5px; cursor:pointer; }
+  .dform .lnk:hover { color:var(--accent); background:var(--soft); }
   .dform input, .dtext { width:100%; padding:7px 11px; border-radius:7px; border:1px solid var(--line2); background:var(--solid2);
                          color:var(--text); font:inherit; outline:none; transition:border-color .15s, box-shadow .15s; }
   .dform input:focus, .dtext:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--soft); }
   .dform input:disabled, .dtext:disabled { opacity:.7; }
-  .dform input.subj { font-size:14px; font-weight:650; letter-spacing:-.01em; }
-  .dmeta { display:flex; align-items:center; gap:12px; padding:2px 20px 8px; flex:none; font-size:11px; color:var(--muted); }
+  .dform input { padding:4px 9px; border-radius:6px; }
+  .dform input.subj { font-size:13.5px; font-weight:650; letter-spacing:-.01em; }
+  .dmeta { display:flex; align-items:center; gap:12px; padding:2px 14px 6px 18px; flex:none; font-size:11px; color:var(--muted); }
   .dmeta .ref { margin:0; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #dstate { display:inline-flex; align-items:center; gap:6px; font-weight:600; white-space:nowrap; }
   #dstate::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--faint); }
@@ -714,7 +720,7 @@ async function keepMine() {  // save my text over whatever is on disk now (the n
   } catch (e) { toast("Cannot load the draft: " + e.message, 4000); }
 }
 function formFields() {
-  return { to: $("d-to").value, cc: $("d-cc").value, subject: $("d-subject").value, text: $("d-text").value };
+  return { to: $("d-to").value, cc: $("d-cc").value, bcc: $("d-bcc").value, subject: $("d-subject").value, text: $("d-text").value };
 }
 function markDirty() {
   if (!D) return;
@@ -762,7 +768,10 @@ function applyDraft(m) {  // show this on-disk version (first load, Claude's ver
   const ed = m.edit, on = ed.editable;
   $("d-to").value = on ? ed.to : m.check.to; $("d-cc").value = on ? ed.cc : m.check.cc; $("d-subject").value = on ? ed.subject : m.check.subject;
   $("d-text").value = on ? ed.text : ed.reason;
-  for (const id of ["d-to", "d-cc", "d-subject", "d-text"]) $(id).disabled = !on;
+  $("d-bcc").value = on ? ed.bcc || "" : m.check.bcc || "";
+  for (const id of ["d-to", "d-cc", "d-bcc", "d-subject", "d-text"]) $(id).disabled = !on;
+  showCopy("cc", !!$("d-cc").value || D.showcc, false); showCopy("bcc", !!$("d-bcc").value || D.showbcc, false);
+  for (const k of ["cc", "bcc"]) $("add-" + k).disabled = !on;
   D.attach = on ? ed.attach : []; D.forwarded = on ? ed.forwarded : []; D.drop = on ? ed.drop : [];
   renderChips(); renderBar(); renderConflict(); refreshPreview(); setState("saved", on ? "Saved" : "Read-only");
 }
@@ -773,13 +782,25 @@ async function leaveDraft() {  // before showing something else: write out unsav
   if (!D.dirty) return true;
   return confirm(D.conflict ? "Claude changed this draft and you have unsaved changes. Discard yours?" : "This draft could not be saved. Discard your changes?");
 }
+function showCopy(k, show, focus = show) {  // Cc / Bcc lines: hidden while empty; the To line's buttons add them
+  if (!D) return;
+  const inp = $("d-" + k), lbl = document.querySelector(`label[for="d-${k}"]`);
+  if (show) D["show" + k] = true;
+  inp.hidden = lbl.hidden = !show; $("add-" + k).hidden = show;
+  if (show && focus === true && document.activeElement !== inp) inp.focus();
+}
 function showDraft(m, key) {
   const rd = $("reader"), ref = `drafts/${key}`;
   D = { key, check: m.check, edit: m.edit, attach: [], forwarded: [], drop: [], dirty: false, saving: false, seq: 0, gen: 0, conflict: null, timer: null };
   const f = (id, label, cls) => [el("label", { for: id }, label), el("input", { id, class: cls || "", autocomplete: "off", spellcheck: "false" })];
   const code = el("code", { title: "Click to copy", onclick: () => { navigator.clipboard?.writeText(ref); toast("Copied: " + ref); } }, ref);
   rd.replaceChildren(
-    el("div", { class: "dform" }, ...f("d-to", "To"), ...f("d-cc", "Cc"), ...f("d-subject", "Subject", "subj")),
+    el("div", { class: "dform" },
+      el("label", { for: "d-to" }, "To"),
+      el("div", { class: "fld" }, el("input", { id: "d-to", autocomplete: "off", spellcheck: "false" }),
+        el("button", { class: "lnk", id: "add-cc", title: "Add a Cc (copy) line", onclick: () => showCopy("cc", true) }, "Cc"),
+        el("button", { class: "lnk", id: "add-bcc", title: "Add a Bcc (blind copy) line: they get the mail, the others do not see them", onclick: () => showCopy("bcc", true) }, "Bcc")),
+      ...f("d-cc", "Cc"), ...f("d-bcc", "Bcc"), ...f("d-subject", "Subject", "subj")),
     el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name"), el("span", { id: "dstate", class: "saved" }, "Saved"),
       el("button", { class: "abtn del", title: "Delete this draft (nothing is sent)", onclick: ev => deleteDraft(ev.currentTarget) }, icon("trash", 13), "Delete")),
     el("div", { class: "dmain" },
@@ -787,13 +808,13 @@ function showDraft(m, key) {
         el("textarea", { id: "d-text", class: "dtext", spellcheck: "true", placeholder: "Message text. The signature and the quoted mail are added automatically." }),
         el("div", { class: "achips" })),
       el("div", { class: "dprev" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer", title: "Rendered mail" }))));
-  for (const id of ["d-to", "d-cc", "d-subject", "d-text"]) $(id).addEventListener("input", markDirty);
-  suggest($("d-to")); suggest($("d-cc"));
+  for (const id of ["d-to", "d-cc", "d-bcc", "d-subject", "d-text"]) $(id).addEventListener("input", markDirty);
+  suggest($("d-to")); suggest($("d-cc")); suggest($("d-bcc"));
   applyDraft(m);
 }
 function confirmSend(c) {
   const dlg = $("dlg"), snapshot = c;  // the dialog holds the exact summary that was shown
-  const lines = [`Sending account: ${c.account}`, `From:    ${c.from}`, `To:      ${c.to}`, c.cc && `Cc:      ${c.cc}`,
+  const lines = [`Sending account: ${c.account}`, `From:    ${c.from}`, `To:      ${c.to}`, c.cc && `Cc:      ${c.cc}`, c.bcc && `Bcc:     ${c.bcc}`,
     `Subject: ${c.subject}`, `Attachments: ${c.attachments.length ? c.attachments.map(a => `${a.name} (${fmtSize(a.size)})`).join(", ") : "none"}`]
     .filter(Boolean).join("\n");
   dlg.replaceChildren(el("h3", {}, "Send this email now?"), el("pre", {}, lines),

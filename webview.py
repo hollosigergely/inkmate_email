@@ -534,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
         with DRAFT_LOCK:
             try:
                 sha = inkmate.draft_edit(d.get("draft"), base, d.get("to", ""), d.get("cc", ""), d.get("subject", ""),
-                                         d.get("text", ""), d.get("attach", []), d.get("drop", []))
+                                         d.get("text", ""), d.get("attach", []), d.get("drop", []), d.get("bcc", ""))
             except ValueError as e:
                 return self.reply(400, {"error": str(e)})
             path = inkmate.draft_file(d["draft"])

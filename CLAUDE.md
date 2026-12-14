@@ -45,7 +45,7 @@
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `attachments "work INBOX #55"`: unpack into `attachments/<account>/<folder>/<key>/` (sanitized names), on demand.
 - `draft --reply REF | --forward REF | --to X --subject S`, with `--text/--text-file`, `--html/--html-file`,
-  `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--all`, `--account`, `--name`:
+  `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--bcc`, `--all`, `--account`, `--name`:
   builds the `.eml` + `.preview.html` in `drafts/`.
 - `draft --update drafts/<file>.eml [changed options]`: change that draft in place (same file); when I ask to change a
   draft, update it, never create a new one. The viewer reloads an open draft when it changes. **I may have edited the

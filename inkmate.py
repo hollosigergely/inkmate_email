@@ -752,7 +752,7 @@ def recipients(msg):
     return [a for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc", "Bcc") for v in msg.get_all(h, [])]) if a]
 
 
-DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "subject", "text", "html", "title", "attach", "account", "drop")
+DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "bcc", "subject", "text", "html", "title", "attach", "account", "drop")
 
 
 def draft_update_args(args):
@@ -808,7 +808,7 @@ def draft_cmd(args):
 
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = acct.from_header()
-    to, cc = list(args.to or []), list(args.cc or [])
+    to, cc, bcc = list(args.to or []), list(args.cc or []), list(getattr(args, "bcc", None) or [])
     subject = args.subject
     quote_plain = quote_html = ""
     attach_parts = []
@@ -865,6 +865,8 @@ def draft_cmd(args):
         msg["To"] = ", ".join(to)
     if cc:
         msg["Cc"] = ", ".join(cc)
+    if bcc:  # kept in the draft for the approval; smtplib's send_message removes it from what the recipients get
+        msg["Bcc"] = ", ".join(bcc)
     msg["Subject"] = subject
     msg["Message-ID"] = email.utils.make_msgid(domain=acct.address.split("@")[1])
 
@@ -961,13 +963,13 @@ def draft_view(path):
     for ap in old.get("attach") or []:
         n = safe_name(Path(ap).name)
         files.append({"path": ap, "name": n, "size": sizes.get(n)})
-    return {"editable": True, "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""),
+    return {"editable": True, "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
             "subject": str(msg["Subject"] or ""), "text": text, "attach": files,
             "forwarded": [{"name": n, "size": sizes.get(n)} for n in old.get("forwarded") or []],
             "drop": list(old.get("drop") or [])}
 
 
-def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
+def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc=""):
     """Rewrite a draft from the editor's fields. Same file, same builder as `draft --update`; the sidecar is updated
     too. Refuses (DraftStale) if the file no longer hashes to base_sha. Never sends. The body is the plain text with
     simple marks. A plain draft stays plain text; a draft with HTML (Claude wrote it on request) gets its HTML rebuilt
@@ -991,7 +993,7 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     if not isinstance(attach, list) or not isinstance(drop, list) or not all(isinstance(x, str) for x in attach + drop):
         raise ValueError("bad attachment list")
     ns = argparse.Namespace(**{k: old.get(k) for k in DRAFT_KEYS})
-    ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), subject=subject, text=text,
+    ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), bcc=addr_list(bcc, "Bcc"), subject=subject, text=text,
                        html=marks_to_html(text) if old.get("html") is not None else None, attach=attach, drop=drop, account=acct.id, text_file=None,
                        html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True,
                        allow_empty=True)
@@ -1406,6 +1408,7 @@ def build_parser():
     s.add_argument("--all", action="store_true", help="reply to all")
     s.add_argument("--to", action="append")
     s.add_argument("--cc", action="append")
+    s.add_argument("--bcc", action="append", help="blind copy (shown in the approval, not seen by the recipients)")
     s.add_argument("--subject")
     s.add_argument("--text")
     s.add_argument("--text-file")

@@ -63,6 +63,9 @@ docker compose up -d claude
   (remove one, or add one from `files/`), the rendered mail below, and a bar fixed at the bottom with the sending account in
   large type, From/To/Cc/Subject, the attachments and **Approve & send** (hashes are under "Details"). Send is disabled while a
   save is pending. The server re-hashes the draft and sends only if it is identical to what you saw.
+- The draft form shows To and Subject; **Cc** and **Bcc** at the end of the To line add those lines (they stay visible
+  while they have an address). Bcc recipients get the mail without the others seeing them; the approval bar and the send
+  dialog list them.
 - **New mail** (top bar) starts an empty draft (asks which account when there are several). In To and Cc, typing two or
   more letters suggests addresses from the downloaded mail (people you wrote to first, accents ignored: `kovacs` finds
   Kovács); arrows + Enter/Tab pick one, Escape closes.

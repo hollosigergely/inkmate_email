@@ -464,6 +464,27 @@ class T(unittest.TestCase):
         c, e = req("/api/draft/edit", "POST", json.dumps({"draft": d["draft"], "base": v["check"]["sha256"], "to": "bob@example.org",
             "cc": "", "subject": "Hello", "text": "Szia!", "attach": [], "drop": []}).encode(), JSON)
         self.assertEqual((c, e["check"]["problems"]), (200, []))
+        # Bcc: kept in the draft (shown in the approval), editable, and never seen by the recipients
+        c, e = req("/api/draft/edit", "POST", json.dumps({"draft": d["draft"], "base": e["sha256"], "to": "bob@example.org",
+            "cc": "", "bcc": "Secret <secret@example.org>", "subject": "Hello", "text": "Szia!", "attach": [], "drop": []}).encode(), JSON)
+        self.assertEqual(c, 200, e)
+        self.assertEqual((e["check"]["bcc"], e["edit"]["bcc"]), ("Secret <secret@example.org>",) * 2)
+        self.assertIn("secret@example.org", e["check"]["recipients"])
+        got = []
+        class Rec(FakeSMTP):
+            def send_message(s, m):
+                got.append(m.as_string())
+        old = inkmate.smtp_open
+        inkmate.smtp_open = lambda acct: Rec(acct)
+        try:
+            c, r = req("/api/send", "POST", json.dumps({"draft": d["draft"], "sha256": e["sha256"]}).encode(), JSON)
+        finally:
+            inkmate.smtp_open = old
+        self.assertEqual((c, len(got)), (200, 1), r)
+        # (real smtplib.send_message strips the Bcc header and sends to it; the fake only records the message)
+        u = run("draft", "--to", "x@example.org", "--bcc", "y@example.org", "--subject", "S", "--text", "t", "--name", "bccc")
+        self.assertEqual(u.returncode, 0, u.stderr)
+        self.assertEqual(str(self.parse("bccc")["Bcc"]), "y@example.org")
         self.assertEqual(req("/api/draft/new", "POST", json.dumps({"mode": "new", "a": "nope"}).encode(), JSON)[0], 400)
         self.assertEqual(req("/api/draft/new", "POST", json.dumps({"mode": "new", "a": "beta"}).encode(),
                              {**JSON, "Origin": "http://evil.test"})[0], 403)
