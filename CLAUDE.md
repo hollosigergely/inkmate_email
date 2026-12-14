@@ -56,7 +56,8 @@
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. **Only after my approval (see top).**
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Subject/body/attachments with
-  autosave, rendered preview, **Delete** (asks first) and an approval bar with **Approve & send**, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
+  autosave, address suggestions from the downloaded mail in To/Cc, rendered preview, **Delete** (asks first) and an
+  approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward start drafts, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-import.sh`, `./stack-backup.sh`, `./stack-restore.sh`. See
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).

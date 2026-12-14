@@ -314,7 +314,10 @@ class T(unittest.TestCase):
         self.assertEqual(sorted(p.get_filename() for p in self.parse("fw").iter_attachments()), ["evil-2.txt", "Árvíztűrő tükörfúrógép.pdf"])
         # validation
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.assertEqual(edit("ed1.eml", sha, subject="  ")[0], 400)
+        c, d = edit("ed1.eml", sha, subject="  ")  # a blank subject is saved too (New mail starts so) but blocks sending
+        self.assertEqual(c, 200, d)
+        self.assertIn("empty subject", d["check"]["problems"])
+        sha = d["sha256"]
         c, d = edit("ed1.eml", sha, text="  ")  # a blank body is saved (you may still be writing) but blocks sending
         self.assertEqual(c, 200, d)
         self.assertIn("the mail has no text yet", d["check"]["problems"])
@@ -437,6 +440,47 @@ class T(unittest.TestCase):
             self.assertEqual(h["X-Content-Type-Options"], "nosniff")
             c, h, _ = get(f"/api/att?a=beta&f=INBOX&k={key}&i={a['i']}")  # without view=1: always a download
             self.assertEqual((h["Content-Type"], h["Content-Disposition"][:10]), ("application/octet-stream", "attachment"))
+
+    def test_new_mail_and_contacts(self):  # New mail button + address suggestions in To/Cc
+        port = 8046
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        JSON = {"Content-Type": "application/json"}
+
+        def req(path, method="GET", data=None, h=None):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+        n_sent = len(SENT)
+        c, d = req("/api/draft/new", "POST", json.dumps({"mode": "new", "a": "beta"}).encode(), JSON)
+        self.assertEqual(c, 200, d)
+        m = self.parse(d["draft"][:-4])
+        self.assertIn("beta@example.test", str(m["From"]))
+        c, v = req(f"/api/msg?a=&f=Drafts&k={d['draft']}")
+        for p in ("no recipients (To/Cc/Bcc empty)", "empty subject", "the mail has no text yet"):
+            self.assertIn(p, v["check"]["problems"])  # an empty new mail can't be approved
+        c, e = req("/api/draft/edit", "POST", json.dumps({"draft": d["draft"], "base": v["check"]["sha256"], "to": "bob@example.org",
+            "cc": "", "subject": "Hello", "text": "Szia!", "attach": [], "drop": []}).encode(), JSON)
+        self.assertEqual((c, e["check"]["problems"]), (200, []))
+        self.assertEqual(req("/api/draft/new", "POST", json.dumps({"mode": "new", "a": "nope"}).encode(), JSON)[0], 400)
+        self.assertEqual(req("/api/draft/new", "POST", json.dumps({"mode": "new", "a": "beta"}).encode(),
+                             {**JSON, "Origin": "http://evil.test"})[0], 403)
+        self.assertEqual(len(SENT), n_sent)
+        # suggestions: from the downloaded mail, own accounts never suggested, accents ignored, at least 2 characters
+        c, r = req("/api/contacts?q=bo")
+        self.assertEqual((c, [x["addr"] for x in r]), (200, ["bob@example.org"]))
+        self.assertEqual(r[0]["display"], "Bob <bob@example.org>")
+        self.assertEqual(req("/api/contacts?q=CAR")[1][0]["addr"], "carol@example.org")
+        self.assertEqual(req("/api/contacts?q=example.org")[1], [])  # word prefixes only, not any substring
+        self.assertEqual(req("/api/contacts?q=b")[1], [])
+        self.assertEqual(req("/api/contacts?q=alpha")[1], [])  # alpha@example.test is my own account
+        self.assertEqual(webview.fold("Kovács Árvíztűrő"), "kovacs arvizturo")
+        self.assertEqual(webview.readable_addr("Kovács Anna", "anna@x.test"), "Kovács Anna <anna@x.test>")
+        self.assertEqual(webview.readable_addr('Doe, "J"', "j@x.test"), '"Doe, J" <j@x.test>')
+        saved = inkmate.addr_list('"Doe, J" <j@x.test>, Kovács Anna <anna@x.test>, ', "To")  # what the editor saves
+        self.assertEqual([a for _, a in email.utils.getaddresses(saved)], ["j@x.test", "anna@x.test"])
 
     def test_folder_index(self):  # each mail parsed once; new/removed mails picked up; read-only folders still work
         import types

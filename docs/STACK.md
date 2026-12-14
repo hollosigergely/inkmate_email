@@ -63,6 +63,9 @@ docker compose up -d claude
   (remove one, or add one from `files/`), the rendered mail below, and a bar fixed at the bottom with the sending account in
   large type, From/To/Cc/Subject, the attachments and **Approve & send** (hashes are under "Details"). Send is disabled while a
   save is pending. The server re-hashes the draft and sends only if it is identical to what you saw.
+- **New mail** (top bar) starts an empty draft (asks which account when there are several). In To and Cc, typing two or
+  more letters suggests addresses from the downloaded mail (people you wrote to first, accents ignored: `kovacs` finds
+  Kovács); arrows + Enter/Tab pick one, Escape closes.
 - **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked
   again; it never sends.
 - Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude

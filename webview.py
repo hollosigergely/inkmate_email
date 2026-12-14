@@ -9,7 +9,7 @@
 - Read/unread marks made in the browser stay in the browser.
 - /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
-import email, email.utils, hashlib, json, os, re, select, socket, subprocess, sys, threading, time
+import email, email.utils, hashlib, json, os, re, select, socket, subprocess, sys, threading, time, unicodedata
 from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,6 +118,71 @@ def num_of(a, folder, key):
     if folder not in acct.local_folders:
         raise KeyError(folder)
     return next((n for n, i in enumerate(inkmate.folder_index(acct, folder), 1) if i["key"] == key), 0)
+
+
+_contacts = {"key": None, "list": []}
+
+
+def fold(s):
+    """Lowercase without accents: 'Kovács' -> 'kovacs', so typing without accents finds it too."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s.lower()) if not unicodedata.combining(c))
+
+
+def contact_list():
+    """Everyone in the downloaded mail (From/To/Cc), except my own accounts, ranked: people I wrote to count most,
+    then people who wrote to me; recent before old. Built from the folder indexes; cached until they change."""
+    accs = accts()
+    folders = [(acct, f) for acct in accs.values() for f in acct.local_folders if (acct.dir / f).is_dir()]
+    key = []
+    for acct, f in folders:
+        try:
+            key.append((str(acct.dir / f), (acct.dir / f / inkmate.INDEX_NAME).stat().st_mtime_ns))
+        except OSError:
+            key.append((str(acct.dir / f), None))
+    with _lock:
+        if _contacts["key"] == key:
+            return _contacts["list"]
+    mine = {a.address.lower() for a in accs.values()}
+    agg = {}
+    for acct, f in folders:
+        for it in inkmate.folder_index(acct, f):
+            addrs = it.get("addrs") or []
+            from_me = any(r == "f" and a in mine for r, _, a in addrs)
+            for r, n, a in addrs:
+                if a in mine:
+                    continue
+                c = agg.setdefault(a, {"addr": a, "name": "", "score": 0.0, "last": 0})
+                c["score"] += 3 if from_me else (1 if r == "f" else 0.2)
+                if it["ts"] >= c["last"]:
+                    c["last"] = it["ts"]
+                    c["name"] = n or c["name"]
+                elif not c["name"]:
+                    c["name"] = n
+    out = sorted(agg.values(), key=lambda c: (-c["score"], -c["last"]))
+    for c in out:
+        c["words"] = [fold(w) for w in re.split(r"[\s.@_+-]+", f"{c['name']} {c['addr']}") if w]
+        c["full"] = fold(f"{c['name']} {c['addr']}")
+    with _lock:
+        _contacts.update(key=key, list=out)
+    return out
+
+
+def contacts(q, limit=8):
+    """Address suggestions for what was typed: a word of the name or address starts with it (accents ignored)."""
+    q = fold(q.strip())
+    if len(q) < 2:
+        return []
+    hits = [c for c in contact_list() if c["full"].startswith(q) or c["addr"].startswith(q)
+            or any(w.startswith(q) for w in c["words"]) or (" " in q and q in c["full"])]
+    return [{"name": c["name"], "addr": c["addr"], "display": readable_addr(c["name"], c["addr"])} for c in hits[:limit]]
+
+
+def readable_addr(name, addr):
+    """'Kovács Anna <anna@x>' as a person types it (formataddr would encode the accents); quoted if needed."""
+    name = " ".join(name.replace('"', "").replace("\\", "").split())
+    if not name:
+        return addr
+    return f'"{name}" <{addr}>' if re.search(r'[,;:<>@()\[\]]', name) else f"{name} <{addr}>"
 
 
 def listing(a, folder, q=""):
@@ -277,6 +342,7 @@ def state():
     for p in files:
         h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
     return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts,
+            "default_account": inkmate.settings().get("default_account"),
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
             "max_upload": MAX_UPLOAD}
@@ -486,6 +552,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(d, dict):
             raise ValueError("bad request")
         a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
+        if d.get("mode") == "new":  # New mail: an empty draft from account a (or the default account)
+            with DRAFT_LOCK:
+                name = inkmate.draft_blank(a)
+            return self.reply(200, {"ok": True, "draft": name})
         num = num_of(a, f, k)
         if not num:
             return self.reply(404, {"error": "message not found"})
@@ -555,6 +625,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, state())
             if u.path == "/api/list":
                 return self.reply(200, listing(a, f, q.get("q", ""))[::-1])
+            if u.path == "/api/contacts":
+                return self.reply(200, contacts(q.get("q", "")))
             if u.path == "/api/msg":
                 return self.reply(200, message(a, f, k))
             if u.path == "/api/body":

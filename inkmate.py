@@ -384,7 +384,7 @@ def maildir_entries(d):
     return out
 
 
-INDEX_NAME, INDEX_VERSION, INDEX_TEXT = ".inkmate-index.json", 1, 4000  # search text kept per mail (chars of body)
+INDEX_NAME, INDEX_VERSION, INDEX_TEXT = ".inkmate-index.json", 2, 4000  # search text kept per mail (chars of body)
 _index_mem, _index_lock = {}, threading.Lock()
 
 
@@ -397,7 +397,7 @@ def _hdr(m, name):
 
 def summarize(path):
     """One mail's index entry: what the list, the numbering and the search need. Parses the whole file once."""
-    s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "text": ""}
+    s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "text": "", "addrs": []}
     try:
         m = email.message_from_bytes(Path(path).read_bytes(), policy=policy.default)
         s["ts"] = msg_ts(m)
@@ -406,7 +406,10 @@ def summarize(path):
         text = " ".join(body_of(m).split())
         s.update({"from": name or addr, "to": tname or taddr, "subject": _hdr(m, "Subject"), "snippet": text[:180],
                   "att": any(True for _ in m.iter_attachments()),
-                  "text": " ".join([_hdr(m, h) for h in ("From", "To", "Cc", "Subject")] + [text[:INDEX_TEXT]]).lower()})
+                  "text": " ".join([_hdr(m, h) for h in ("From", "To", "Cc", "Subject")] + [text[:INDEX_TEXT]]).lower(),
+                  # [role, name, address] for the address suggestions of the draft editor (f = From, t = To/Cc)
+                  "addrs": [[r, n, a.lower()] for r, hs in (("f", ("From",)), ("t", ("To", "Cc")))
+                            for n, a in email.utils.getaddresses([_hdr(m, h) for h in hs]) if ADDR_OK.fullmatch(a)][:50]})
     except Exception as e:
         s["subject"] = f"(cannot read: {e})"
     return s
@@ -435,7 +438,7 @@ def folder_index(acct, folder):
             if mtime is not None:
                 try:
                     stored = json.loads(ipath.read_text())
-                    if stored.get("version") == INDEX_VERSION:
+                    if stored.get("version", 0) >= INDEX_VERSION:  # a newer inkmate's index has everything this one needs
                         data = stored["mails"]
                 except (OSError, ValueError, KeyError, AttributeError):
                     pass  # broken or old index: rebuilt below
@@ -825,7 +828,8 @@ def draft_cmd(args):
                 for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc") for v in src.get_all(h, [])]):
                     if a and a.lower() not in mine and a.lower() not in [x.lower() for x in to + cc]:
                         cc.append(a)
-            subject = subject or (orig_subj if re.match(r"(?i)re:", orig_subj) else "Re: " + orig_subj)
+            if not explicit:  # the viewer's editor: the subject is exactly what the user typed (even blank)
+                subject = subject or (orig_subj if re.match(r"(?i)re:", orig_subj) else "Re: " + orig_subj)
             mid = str(src["Message-ID"] or "").strip()
             if mid:
                 msg["In-Reply-To"] = mid
@@ -835,7 +839,8 @@ def draft_cmd(args):
             quote_html = (f'On {escape(when)}, {escape(who)} wrote:<blockquote style="margin:6px 0 0 0;padding-left:12px;'
                           f'border-left:3px solid #c9d3e0;">{escape(orig_text).replace(chr(10), "<br>")}</blockquote>')
         else:  # forward: original text quoted, original attachments carried along
-            subject = subject or (orig_subj if re.match(r"(?i)fwd?:", orig_subj) else "Fwd: " + orig_subj)
+            if not explicit:
+                subject = subject or (orig_subj if re.match(r"(?i)fwd?:", orig_subj) else "Fwd: " + orig_subj)
             hdrs = "\n".join(f"{h}: {src[h]}" for h in ("From", "Date", "Subject", "To", "Cc") if src[h])
             quote_plain = f"\n\n---------- Forwarded message ----------\n{hdrs}\n\n{orig_text}"
             quote_html = (f'---------- Forwarded message ----------<br>{escape(hdrs).replace(chr(10), "<br>")}<br><br>'
@@ -846,7 +851,7 @@ def draft_cmd(args):
                     continue
                 forwarded.append(n)
                 attach_parts.append((n, p.get_content_type(), p.get_payload(decode=True) or b""))
-    if not subject:
+    if not subject and not getattr(args, "allow_empty", False):  # the viewer's New mail starts without one
         sys.exit("--subject is required for a new message")
     for path in args.attach or []:
         rp = allowed_attachment(path)
@@ -979,9 +984,7 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
     if acct is None:
         raise ValueError("the draft's From is not a configured account")
-    subject = " ".join(str(subject or "").split())
-    if not subject:
-        raise ValueError("the subject is empty")
+    subject = " ".join(str(subject or "").split())  # may be empty while writing; check_data blocks sending it
     text = str(text or "").replace("\r\n", "\n")  # may be empty while writing; check_data blocks sending an empty reply
     if len(text) > 200_000:
         raise ValueError("the body is too long")
@@ -1011,6 +1014,28 @@ def draft_delete(name, base_sha):
     target.unlink()  # the .eml first: from here on it is no longer a draft
     for suffix in (".args.json", ".preview.html"):
         target.with_suffix(suffix).unlink(missing_ok=True)
+
+
+def draft_blank(account_id=None):
+    """The viewer's New mail button: an empty draft from one account (To, Subject and text still to fill in; the
+    approval check blocks sending it until they are). Never sends. Returns the draft's file name."""
+    try:
+        acct = get_account(account_id or None)
+    except SystemExit as e:  # unknown account, or several and no default
+        raise ValueError(str(e.code))
+    ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
+    ns.__dict__.update(account=acct.id, subject="", text="", html=None, text_file=None, html_file=None, name=None,
+                       force=False, update=None, explicit_rcpt=True, allow_empty=True)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            draft_cmd(ns)
+    except SystemExit as e:
+        raise ValueError(str(e.code))
+    m = re.search(r"Draft written: (\S.*\.eml)", buf.getvalue())
+    if not m:
+        raise ValueError("draft was not created")
+    return Path(m.group(1)).name
 
 
 def draft_new(account_id, folder, num, mode):

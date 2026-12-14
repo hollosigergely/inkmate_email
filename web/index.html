@@ -257,6 +257,12 @@
   .banner.conflict .grow { flex:1; }
 
   /* ---------- dialog, toasts, overlays ---------- */
+  .pop { position:fixed; z-index:60; min-width:220px; max-width:460px; background:var(--solid); border:1px solid var(--line2);
+         border-radius:8px; box-shadow:0 10px 28px rgba(16,40,32,.16); padding:4px; font-size:12px; }
+  .pop .it { padding:5px 9px; border-radius:5px; cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pop .it small { color:var(--muted); margin-left:6px; }
+  .pop .it.on, .pop .it:hover { background:var(--soft); color:var(--accent); }
+  .pop .hd { padding:4px 9px 2px; font-size:10px; text-transform:uppercase; letter-spacing:.07em; color:var(--faint); }
   dialog { border:1px solid var(--line); border-radius:16px; padding:22px 24px; max-width:560px; color:var(--text);
            background:var(--solid); box-shadow:0 24px 70px rgba(16,40,32,.22); }
   dialog::backdrop { background:rgba(16,40,32,.32); backdrop-filter:blur(3px); }
@@ -280,6 +286,7 @@
 <div id="bg" aria-hidden="true"></div>
 <header>
   <div class="brand"><img class="logo" src="/favicon.svg" alt=""><span>Ink<span class="hl">mate</span></span></div>
+  <button id="newmail" class="ibtn" data-icon="draft" title="Write a new mail (starts a draft; nothing is sent)">New mail</button>
   <label class="search"><span data-icon="search"></span>
     <input id="search" type="search" placeholder="Search this folder   /" autocomplete="off"></label>
   <span class="spacer"></span>
@@ -570,7 +577,7 @@ function renderFiles() {
 let ROWH = 64;  // corrected from the first drawn row
 function renderList() {
   const box = $("list"), top = box.scrollTop;
-  box.replaceChildren(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} messages`),
+  box.replaceChildren(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} message${S.list.length === 1 ? "" : "s"}`),
     el("div", { id: "vspace", style: `height:${S.list.length * ROWH}px` }));
   box.scrollTop = top;
   drawRows();
@@ -778,6 +785,7 @@ function showDraft(m, key) {
         el("div", { class: "achips" })),
       el("div", { class: "dprev" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer", title: "Rendered mail" }))));
   for (const id of ["d-to", "d-cc", "d-subject", "d-text"]) $(id).addEventListener("input", markDirty);
+  suggest($("d-to")); suggest($("d-cc"));
   applyDraft(m);
 }
 function confirmSend(c) {
@@ -875,11 +883,78 @@ async function startDraft(btn, req) {
     const r = await api("/api/draft/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req) });
     await openFolder("", "Drafts");
     await openMsg({ account: "", folder: "Drafts", key: r.draft });
-    const f = $(req.mode === "forward" ? "d-to" : "d-text");
+    const f = $(req.mode === "forward" || req.mode === "new" ? "d-to" : "d-text");
     if (f) { f.focus(); if (f.setSelectionRange) f.setSelectionRange(0, 0); }
-    toast(req.mode === "forward" ? "Forward draft created: add the recipient" : "Reply draft created: write your answer");
+    toast(req.mode === "new" ? "New draft: add the recipient, subject and text" : req.mode === "forward"
+      ? "Forward draft created: add the recipient" : "Reply draft created: write your answer");
   } catch (e) { toast("Could not create the draft: " + e.message, 5000); }
   finally { btn.disabled = false; }
+}
+
+/* ---------- small popup menu (account choice, address suggestions) ---------- */
+let POP = null;
+function closePop() { POP?.el.remove(); POP = null; }
+function openPop(anchor, items, onPick, head) {  // items: [{label, sub}]; returns nothing; keyboard via popKey
+  closePop();
+  if (!items.length) return;
+  const box = el("div", { class: "pop" }, head ? el("div", { class: "hd" }, head) : null,
+    ...items.map((it, i) => el("div", { class: "it" + (i === 0 ? " on" : ""), onmousedown: e => { e.preventDefault(); const p = POP; closePop(); p.onPick(it); } },
+      it.label, it.sub ? el("small", {}, it.sub) : null)));
+  const r = anchor.getBoundingClientRect();
+  box.style.left = r.left + "px"; box.style.top = r.bottom + 4 + "px";
+  document.body.append(box);
+  POP = { el: box, items, i: 0, onPick, anchor };
+}
+function popKey(e) {  // arrows move, Enter/Tab pick, Escape closes; true if the key was used
+  if (!POP) return false;
+  const rows = POP.el.querySelectorAll(".it");
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    POP.i = (POP.i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+    rows.forEach((r, i) => r.classList.toggle("on", i === POP.i));
+  } else if (e.key === "Enter" || e.key === "Tab") { const p = POP; closePop(); p.onPick(p.items[p.i]); }
+  else if (e.key === "Escape") closePop();
+  else return false;
+  e.preventDefault(); return true;
+}
+document.addEventListener("mousedown", e => { if (POP && !POP.el.contains(e.target) && e.target !== POP.anchor) closePop(); });
+
+/* New mail: an empty draft from one account (asks which one when there are several) */
+$("newmail").onclick = () => {
+  const accs = S.state?.accounts || [];
+  if (!accs.length) return toast("No account configured yet (inkmate account add …)", 5000);
+  const pick = a => startDraft($("newmail"), { mode: "new", a: a.id });
+  if (accs.length === 1) return pick(accs[0]);
+  const first = accs.find(a => a.id === S.acct) || accs.find(a => a.id === S.state.default_account) || accs[0];
+  const order = [first, ...accs.filter(a => a !== first)];
+  openPop($("newmail"), order.map(a => ({ label: a.id, sub: a.address, a })), it => pick(it.a), "Send from");
+};
+
+/* Address suggestions in To / Cc: from everyone in the downloaded mail (server ranks: people you wrote to first) */
+function suggest(input) {
+  let timer = null, seq = 0;
+  const token = () => { const v = input.value.slice(0, input.selectionStart); const i = Math.max(v.lastIndexOf(","), v.lastIndexOf(";")); return { start: i + 1, text: v.slice(i + 1).trim() }; };
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    const t = token();
+    if (t.text.length < 2) { closePop(); return; }
+    timer = setTimeout(async () => {
+      const my = ++seq;
+      let res; try { res = await api(`/api/contacts?q=${enc(t.text)}`); } catch { return; }
+      if (my !== seq || document.activeElement !== input) return;
+      const have = input.value.toLowerCase();
+      res = res.filter(c => !have.includes(c.addr));
+      openPop(input, res.map(c => ({ label: c.name || c.addr, sub: c.name ? c.addr : "", c })), it => {
+        const tk = token(), after = input.value.slice(input.selectionStart).replace(/^[^,;]*/, "");
+        const before = input.value.slice(0, tk.start);
+        input.value = (before ? before.replace(/\s*$/, " ") : "") + it.c.display + ", " + after.replace(/^[,;]\s*/, "");
+        const pos = (before ? before.replace(/\s*$/, " ") : "").length + it.c.display.length + 2;
+        input.setSelectionRange(pos, pos);
+        input.dispatchEvent(new Event("input"));  // autosave, as if typed
+      });
+    }, 120);
+  });
+  input.addEventListener("keydown", e => { if (POP?.anchor === input) popKey(e); });
+  input.addEventListener("blur", () => setTimeout(() => { if (POP?.anchor === input) closePop(); }, 120));
 }
 
 /* ---------- upload ---------- */
