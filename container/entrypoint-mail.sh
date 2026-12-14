@@ -14,7 +14,7 @@ for f in sorted(glob.glob("/app/config/accounts/*.json")):
     prov = d.get("provider", "imap")
     pre = {"microsoft": ("outlook.office365.com", "smtp.office365.com", 587), "gmail": ("imap.gmail.com", "smtp.gmail.com", 587)}.get(prov, (None, None, 587))
     imap, smtp, port = d.get("imap_host") or pre[0], d.get("smtp_host") or pre[1], int(d.get("smtp_port", pre[2]))
-    out += [f"{imap}:993", f"{smtp}:{port}"]
+    out += [f"{imap}:{int(d.get('imap_port', 993))}", f"{smtp}:{port}"]
     if prov == "microsoft":
         out += ["login.microsoftonline.com:443"]
 print(" ".join(dict.fromkeys(out)))

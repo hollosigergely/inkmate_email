@@ -175,7 +175,7 @@ draft blocks the button until reload); the open mail goes to `state/current.json
 **Phase 4 stack: done, with deviations.** `Dockerfile.mail`, `Dockerfile.claude`, `docker-compose.yml`, `container/`
 (entrypoints, `firewall.sh`, Claude container `CLAUDE.md`, default Claude permissions), [docs/STACK.md](docs/STACK.md).
 - Firewall: iptables inside each container (root + NET_ADMIN at start, then every capability dropped with `setpriv`);
-  names resolved to IPs and refreshed every 60 s, IPv6 blocked. Chosen over an egress proxy for fewer moving parts.
+  names resolved to IPs and refreshed every 20 s, IPv6 blocked. Chosen over an egress proxy for fewer moving parts.
 - ttyd is NOT published at all (plan: localhost-published). The viewer proxies `/term/` (HTTP + WebSocket) to ttyd
   on the internal network and adds the per-start random credential, so no credential reaches the browser and the Host/Origin
   checks apply. ttyd also runs with `--check-origin` and tmux (session survives reloads).
@@ -204,3 +204,9 @@ Data volumes are now exactly `mail-data-ro` (maildir, sent, files, state; mail r
 `mail-data-rw` (drafts, attachments; both rw), plus `secrets` (mail only), `claude-secrets` and `claude-home` (claude only). The `ttyd`
 volume is gone: the terminal credential is `mail-data-rw/.ttyd/cred` (mode 600). The mail entrypoint creates the subfolders; `claude`
 `depends_on` `mail` being healthy. Import/backup/restore operate on the two data volumes (secrets only with `--with-secrets`).
+
+### Follow-up: GreenMail test stack (2026-12-14)
+`docker-compose.test.yml` (+ `tests/greenmail/config`, `tests/greenmail-seed.py`, `tests/greenmail_e2e.sh`, docs/STACK.md "Testing with GreenMail").
+Account options added for it: `login`, `imap_port`, `imap_security`/`smtp_security: none` (plaintext only with MAILTOOL_ALLOW_INSECURE=1, set only
+by the test override). Firewall flake found and fixed: right after container start Docker's DNS could be unready, so the first rule set was empty and
+everything stayed blocked until the first refresh (about 60 s). Now the first apply retries until a name resolves and the refresh runs every 2 s for 30 s, then every 20 s.

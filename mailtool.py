@@ -56,8 +56,12 @@ class Account:
         self.kind = cfg["kind"]
         self.address = cfg["address"]
         self.name = cfg.get("name", "")
+        self.login_name = cfg.get("login", self.address)  # IMAP/SMTP user name if it differs from the address
         self.imap_host, self.smtp_host = cfg.get("imap_host"), cfg.get("smtp_host")
         self.smtp_port, self.smtp_security = int(cfg["smtp_port"]), cfg["smtp_security"]
+        self.imap_port, self.imap_security = int(cfg.get("imap_port", 993)), cfg.get("imap_security", "ssl")
+        if "none" in (self.imap_security, self.smtp_security) and not os.environ.get("MAILTOOL_ALLOW_INSECURE"):
+            sys.exit(f"Account {id}: plaintext (security: none) is only allowed in the test stack (MAILTOOL_ALLOW_INSECURE=1)")
         self.tenant, self.client_id = cfg.get("tenant"), cfg.get("client_id")
         self.folders = cfg.get("folders") or ["INBOX"]
         self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
@@ -223,12 +227,15 @@ def login(args):
 # ---------- server connections ----------
 
 def imap_open(acct):
-    M = imaplib.IMAP4_SSL(acct.imap_host, ssl_context=TLS)
+    if acct.imap_security == "none":  # test stack only (GreenMail); see Account.__init__
+        M = imaplib.IMAP4(acct.imap_host, acct.imap_port)
+    else:
+        M = imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port, ssl_context=TLS)
     if acct.kind == "oauth":
         token = access_token(acct)
         M.authenticate("XOAUTH2", lambda _: xoauth2(acct, token).encode())
     else:
-        M.login(acct.address, need_secret(acct))
+        M.login(acct.login_name, need_secret(acct))
     return M
 
 
@@ -240,8 +247,9 @@ def smtp_open(acct):
     else:
         s = smtplib.SMTP(acct.smtp_host, acct.smtp_port)
         s.ehlo()
-        s.starttls(context=TLS)
-        s.ehlo()  # re-identify after TLS, or the session is not treated as authenticated
+        if acct.smtp_security != "none":
+            s.starttls(context=TLS)
+            s.ehlo()  # re-identify after TLS, or the session is not treated as authenticated
     if acct.kind == "oauth":
         token = access_token(acct)
         code, resp = s.docmd("AUTH", "XOAUTH2 " + base64.b64encode(xoauth2(acct, token).encode()).decode())
@@ -251,7 +259,7 @@ def smtp_open(acct):
             s.close()
             sys.exit(f"SMTP auth failed: {code} {resp.decode(errors='replace')}")
     else:
-        s.login(acct.address, need_secret(acct))
+        s.login(acct.login_name, need_secret(acct))
     return s
 
 

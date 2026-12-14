@@ -1,0 +1,30 @@
+# TEST STACK with a fake mail server. Never touches the real volumes: always use its own project name and port:
+#   VIEWER_PORT=8045 docker compose -p mailtest -f docker-compose.yml -f docker-compose.test.yml up -d
+# (tests/greenmail_e2e.sh does this and tears it down with `down -v`.)
+# The test account `test` exists ONLY here: tests/greenmail/config replaces the baked /app/config (so `hte` is not
+# even configured in this stack), and plaintext IMAP/SMTP is allowed only because of MAILTOOL_ALLOW_INSECURE below.
+# The mail container may reach greenmail (its firewall allow-list comes from the mounted config); the claude
+# container may NOT (its allow-list is Anthropic only), which proves Claude cannot send even to a local SMTP.
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.3
+    restart: "no"
+    environment:
+      # fake users (login:password@domain); `anna` is the sender of the seeded mails and receives test replies
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0
+        -Dgreenmail.auth.disabled -Dgreenmail.users=test:secret@example.test,anna:secret@example.test
+      JAVA_OPTS: -Djava.net.preferIPv4Stack=true -Xmx768m
+    # no ports published: reachable only on the compose network (from `mail`)
+  mail:
+    environment:
+      MAILTOOL_ALLOW_INSECURE: "1"
+    volumes:
+      - ./tests/greenmail/config:/app/config:ro
+    depends_on:
+      greenmail: { condition: service_started }
+  claude:
+    environment:
+      MAILTOOL_ALLOW_INSECURE: "1"   # only so mailtool can parse the test account config; claude has no route to greenmail anyway
+    volumes:
+      - ./tests/greenmail/config:/app/config:ro
