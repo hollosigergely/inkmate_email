@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HTE mail</title>
+<style>
+  :root { --blue:#1d4f91; --line:#e3e6eb; --muted:#6b7280; --sel:#e8f0fb; --bg:#f5f6f8; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; color:#1f2328; background:var(--bg);
+         display:grid; grid-template-rows:auto 1fr; }
+  header { background:var(--blue); color:#fff; display:flex; align-items:center; gap:14px; padding:8px 14px; }
+  header h1 { font-size:16px; margin:0; font-weight:600; white-space:nowrap; }
+  #search { flex:1; max-width:520px; padding:6px 10px; border:0; border-radius:6px; font:inherit; }
+  #sync { font-size:12.5px; opacity:.92; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #sync.bad { background:#b42318; padding:3px 8px; border-radius:5px; opacity:1; }
+  header button { background:rgba(255,255,255,.16); color:#fff; border:0; border-radius:6px; padding:6px 10px;
+                  font:inherit; cursor:pointer; white-space:nowrap; }
+  header button:hover { background:rgba(255,255,255,.28); }
+  .spacer { flex:1; }
+  main { display:grid; grid-template-columns:190px 400px 1fr; min-height:0; }
+  nav { background:#fff; border-right:1px solid var(--line); padding:10px 0; overflow:auto; }
+  nav a { display:flex; justify-content:space-between; padding:8px 16px; color:inherit; text-decoration:none; cursor:pointer; }
+  nav a:hover { background:#f2f4f7; }
+  nav a.on { background:var(--sel); color:var(--blue); font-weight:600; border-left:3px solid var(--blue); padding-left:13px; }
+  nav .n { background:var(--blue); color:#fff; border-radius:9px; padding:0 7px; font-size:12px; font-weight:600; }
+  nav .n.grey { background:#9aa3af; }
+  #list { background:#fff; border-right:1px solid var(--line); overflow:auto; }
+  #list .info { padding:10px 14px; color:var(--muted); font-size:12.5px; border-bottom:1px solid var(--line); }
+  .row { padding:9px 14px 10px 22px; border-bottom:1px solid var(--line); cursor:pointer; position:relative; }
+  .row:hover { background:#f7f9fc; }
+  .row.on { background:var(--sel); }
+  .row.unread::before { content:""; position:absolute; left:8px; top:15px; width:7px; height:7px; border-radius:50%; background:var(--blue); }
+  .row .top { display:flex; gap:8px; align-items:baseline; }
+  .row .who { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row.unread .who, .row.unread .subj { font-weight:650; }
+  .row .when { color:var(--muted); font-size:12px; white-space:nowrap; }
+  .row .subj { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px; }
+  .row .snip { color:var(--muted); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px; }
+  .row .num { color:#9aa3af; font-size:11.5px; font-variant-numeric:tabular-nums; }
+  #reader { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  #reader .empty { margin:auto; color:var(--muted); }
+  .head { background:#fff; border-bottom:1px solid var(--line); padding:14px 20px; }
+  .head h2 { margin:0 0 8px; font-size:18px; font-weight:600; }
+  .head table { border-collapse:collapse; font-size:13px; }
+  .head td { padding:1px 0; vertical-align:top; }
+  .head td:first-child { color:var(--muted); padding-right:10px; white-space:nowrap; }
+  .ref { margin-top:8px; font-size:12.5px; color:var(--muted); }
+  .ref code { background:#eef2f7; color:var(--blue); padding:1px 6px; border-radius:4px; cursor:pointer; }
+  .banner { padding:8px 20px; font-size:13px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:center; }
+  .banner.img { background:#fff8e6; }
+  .banner.draft { background:#eef4ff; color:#1d3f75; }
+  .banner button { font:inherit; font-size:12.5px; padding:3px 10px; border:1px solid #c9b77a; background:#fff; border-radius:5px; cursor:pointer; }
+  .atts { padding:8px 20px; background:#fff; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:8px; }
+  .atts a { font-size:12.5px; border:1px solid var(--line); border-radius:6px; padding:4px 10px; color:var(--blue); text-decoration:none; background:#fafbfc; }
+  .atts a:hover { border-color:var(--blue); }
+  iframe { flex:1; width:100%; border:0; background:#fff; }
+  #offline { display:none; position:fixed; bottom:14px; left:50%; transform:translateX(-50%); background:#b42318; color:#fff;
+             padding:8px 14px; border-radius:6px; font-size:13px; }
+  .toast { position:fixed; bottom:14px; right:14px; background:#1f2328; color:#fff; padding:8px 14px; border-radius:6px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>✉ HTE mail</h1>
+  <input id="search" type="search" placeholder="Search this folder  ( / )" autocomplete="off">
+  <span class="spacer"></span>
+  <span id="sync">…</span>
+  <button id="syncnow" title="Download new mail now (read-only)">⟳ Sync now</button>
+  <button id="bell" title="Desktop notification on new mail">🔔</button>
+</header>
+<main>
+  <nav id="folders"></nav>
+  <section id="list"></section>
+  <section id="reader"><div class="empty">Select a message</div></section>
+</main>
+<div id="offline">Viewer server is not reachable. Is <b>./mailtool.py serve</b> running?</div>
+<script>
+"use strict";
+const S = { folder: "INBOX", list: [], sel: null, version: null, state: null, q: "", images: new Set(), known: null };
+const read = new Set(JSON.parse(localStorage.getItem("read") || "[]"));
+const $ = id => document.getElementById(id);
+const enc = encodeURIComponent;
+const label = f => f === "INBOX" ? "Inbox" : f;
+
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e[k] = v; else e.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null) e.append(c);
+  return e;
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  return r.json();
+}
+const isUnread = (folder, m) => folder !== "Drafts" && m.unread && !read.has(folder + "/" + m.key);
+function markRead(folder, key) {
+  read.add(folder + "/" + key);
+  localStorage.setItem("read", JSON.stringify([...read].slice(-5000)));
+}
+function fmtDate(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000), now = new Date(), p = n => String(n).padStart(2, "0");
+  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (d.getFullYear() === now.getFullYear()) return `${d.toLocaleString("en", { month: "short" })} ${d.getDate()}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function toast(msg) {
+  const t = el("div", { class: "toast" }, msg);
+  document.body.append(t); setTimeout(() => t.remove(), 2200);
+}
+
+/* ---------- folders, title, sync status ---------- */
+function unreadCount(f) {
+  return (S.state?.unread[f] || []).filter(k => !read.has(f + "/" + k)).length;
+}
+function renderFolders() {
+  if (!S.state) return;
+  const nav = $("folders"); nav.replaceChildren();
+  for (const f of [...S.state.folders, "Drafts"]) {
+    const n = f === "Drafts" ? S.state.drafts : unreadCount(f);
+    nav.append(el("a", { class: f === S.folder ? "on" : "", onclick: () => openFolder(f) },
+      el("span", {}, (f === "Drafts" ? "📝 " : f === "INBOX" ? "📥 " : "📤 ") + label(f)),
+      n ? el("span", { class: "n" + (f === "Drafts" ? " grey" : "") }, String(n)) : null));
+  }
+  const n = unreadCount("INBOX");
+  document.title = (n ? `(${n}) ` : "") + "HTE mail";
+}
+function renderSync() {
+  const s = S.state?.sync, box = $("sync");
+  if (!s) return;
+  const skew = Date.now() / 1000 - S.state.now;  // server and browser clocks may differ a bit
+  const hm = t => new Date((t + skew) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  box.className = s.ok === false ? "bad" : "";
+  box.title = s.msg || "";
+  if (s.running) box.textContent = "Syncing…";
+  else if (s.ok === false) box.textContent = "⚠ Sync failed at " + hm(s.last) + " (hover for details)";
+  else if (s.last) {
+    const left = Math.max(0, Math.round(s.next - S.state.now - (Date.now() / 1000 - S.fetched)));
+    box.textContent = `Synced ${hm(s.last)} · next in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  } else box.textContent = "Waiting for first sync…";
+}
+
+/* ---------- polling ---------- */
+async function poll() {
+  try {
+    const st = await api("/api/state");
+    $("offline").style.display = "none";
+    S.state = st; S.fetched = Date.now() / 1000;
+    if (st.version !== S.version) {
+      S.version = st.version;
+      checkNew(st.unread.INBOX || []);
+      await loadList();
+    }
+    renderFolders(); renderSync();
+  } catch (e) {
+    $("offline").style.display = "block";
+  }
+}
+function checkNew(keys) {
+  if (S.known) {
+    const fresh = keys.filter(k => !S.known.has(k));
+    if (fresh.length && window.Notification?.permission === "granted" && localStorage.getItem("notify") === "1")
+      new Notification("HTE mail", { body: `${fresh.length} new message${fresh.length > 1 ? "s" : ""} in Inbox` });
+  }
+  S.known = new Set(keys);
+}
+
+/* ---------- list ---------- */
+async function loadList() {
+  const folder = S.folder;
+  const list = await api(`/api/list?f=${enc(folder)}&q=${enc(S.q)}`);
+  if (folder !== S.folder) return;
+  S.list = list; renderList();
+  if (S.sel && !list.some(m => m.key === S.sel)) {  // e.g. a draft that has been sent
+    if (!S.q) { S.sel = null; $("reader").replaceChildren(el("div", { class: "empty" }, "Select a message")); }
+  }
+}
+function renderList() {
+  const box = $("list"); const top = box.scrollTop; box.replaceChildren();
+  const sent = S.folder !== "INBOX";
+  box.append(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} messages`));
+  for (const m of S.list) {
+    const cls = "row" + (m.key === S.sel ? " on" : "") + (isUnread(S.folder, m) ? " unread" : "");
+    box.append(el("div", { class: cls, "data-key": m.key, onclick: () => openMsg(m.key) },
+      el("div", { class: "top" },
+        el("span", { class: "who" }, sent ? "To: " + (m.to || "—") : (m.from || "—")),
+        m.att ? el("span", { title: "attachment" }, "📎") : null,
+        el("span", { class: "when" }, fmtDate(m.ts)),
+        el("span", { class: "num" }, "#" + m.num)),
+      el("div", { class: "subj" }, m.subject || "(no subject)"),
+      el("div", { class: "snip" }, m.snippet)));
+  }
+  box.scrollTop = top;
+}
+function openFolder(f) {
+  if (f === S.folder) return;
+  S.folder = f; S.sel = null; S.list = [];
+  $("reader").replaceChildren(el("div", { class: "empty" }, "Select a message"));
+  $("list").scrollTop = 0;
+  renderFolders(); loadList();
+}
+
+/* ---------- reader ---------- */
+async function openMsg(key) {
+  S.sel = key;
+  const folder = S.folder;
+  let m;
+  try { m = await api(`/api/msg?f=${enc(folder)}&k=${enc(key)}`); }
+  catch (e) { toast("Cannot open: " + e.message); return; }
+  if (S.sel !== key || S.folder !== folder) return;
+  markRead(folder, key); renderList(); renderFolders();
+  const h = m.headers, rd = $("reader");
+  const rows = ["From", "To", "Cc", "Date"].filter(k => h[k]).map(k => el("tr", {}, el("td", {}, k), el("td", {}, h[k])));
+  const ask = folder === "Drafts" ? `drafts/${key}` : `${folder} #${m.num}`;
+  const code = el("code", { title: "Click to copy", onclick: () => { navigator.clipboard?.writeText(ask); toast("Copied: " + ask); } }, ask);
+  rd.replaceChildren(el("div", { class: "head" },
+    el("h2", {}, h.Subject || "(no subject)"), el("table", {}, ...rows),
+    el("div", { class: "ref" }, "Ask Claude about this one as ", code)));
+  if (folder === "Drafts")
+    rd.append(el("div", { class: "banner draft" }, "📝 Draft, not sent. Claude sends it only after you approve this exact draft in the chat."));
+  const imgKey = folder + "/" + key, showImg = S.images.has(imgKey);
+  if (m.remote_images && !showImg)
+    rd.append(el("div", { class: "banner img" }, "Remote images are blocked (they can track that you opened the mail).",
+      el("button", { onclick: () => { S.images.add(imgKey); openMsg(key); } }, "Load images")));
+  if (m.attachments.length)
+    rd.append(el("div", { class: "atts" }, ...m.attachments.map(a =>
+      el("a", { href: `/api/att?f=${enc(folder)}&k=${enc(key)}&i=${a.i}`, download: a.name },
+        `📎 ${a.name} (${a.size > 1048576 ? (a.size / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(a.size / 1024)) + " KB"})`))));
+  rd.append(el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
+    src: `/api/body?f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
+}
+
+/* ---------- controls ---------- */
+let qTimer;
+$("search").oninput = e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim(); loadList(); }, 250); };
+$("syncnow").onclick = async () => {
+  try { await api("/api/sync", { method: "POST" }); toast("Sync started"); setTimeout(poll, 800); }
+  catch (e) { toast("Sync request failed"); }
+};
+function bellState() { $("bell").style.opacity = localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted" ? 1 : .55; }
+$("bell").onclick = async () => {
+  if (!("Notification" in window)) return toast("This browser has no notifications");
+  if (localStorage.getItem("notify") === "1") { localStorage.setItem("notify", "0"); toast("Notifications off"); }
+  else if (await Notification.requestPermission() === "granted") { localStorage.setItem("notify", "1"); toast("Notifications on"); }
+  else toast("Notifications blocked by the browser");
+  bellState();
+};
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") { if (e.key === "Escape") e.target.blur(); return; }
+  if (e.key === "/") { e.preventDefault(); $("search").focus(); return; }
+  if (!["j", "k", "ArrowDown", "ArrowUp"].includes(e.key) || !S.list.length) return;
+  e.preventDefault();
+  const i = S.list.findIndex(m => m.key === S.sel);
+  const n = e.key === "j" || e.key === "ArrowDown" ? Math.min(S.list.length - 1, i + 1) : Math.max(0, i - 1);
+  openMsg(S.list[n].key);
+  document.querySelector(`.row[data-key="${CSS.escape(S.list[n].key)}"]`)?.scrollIntoView({ block: "nearest" });
+});
+
+bellState();
+poll();
+setInterval(poll, 5000);
+setInterval(renderSync, 1000);
+</script>
+</body>
+</html>

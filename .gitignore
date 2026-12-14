@@ -1,0 +1,18 @@
+# Mail content: private, never in git
+Maildir/
+drafts/
+sent/
+attachments/
+files/
+
+# Secrets (the OAuth token lives only in the system keyring; this is a safety net)
+*.token
+.env
+.env.*
+
+# Python / editor clutter
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+*.swp
