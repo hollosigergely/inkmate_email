@@ -99,6 +99,10 @@ host and container at once.
 
 ## Notes
 
+- Big mailboxes: every mail folder has an index (`Maildir/<account>/<folder>/.inkmate-index.json`), so each mail is parsed
+  once, not at every `list`/`show`/`draft`. The mail container builds the indexes when it starts (about 15 s for 4500
+  mails the first time, see `docker compose logs mail`: "folder indexes ready") and the sync adds new mails. Claude's
+  container only reads them (it cannot write there).
 - Firewall: `container/firewall.sh` resolves the allowed names to IPv4 addresses and rewrites the filter table with
   `iptables-restore` at start (retrying until DNS answers), every 2 s for the first 30 s and then every 20 s. The mail
   container's list is `inkmate firewall-hosts` (from the account config) plus `claude:7681` and `MAIL_FW_EXTRA="host:port ..."`.

@@ -86,7 +86,9 @@
   .pane { background:var(--pane); border:1px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow);
           backdrop-filter:blur(18px) saturate(1.15); min-width:0; min-height:0; overflow:hidden; }
   #folders { width:var(--nav-w); flex:none; overflow:auto; padding:6px; }
-  #list { width:var(--list-w); flex:none; overflow:auto; }
+  #list { width:var(--list-w); flex:none; overflow:auto; position:relative; }
+  #vspace { position:relative; }  /* full height of the list; only the visible rows are in it (see drawRows) */
+  #vspace > .row { position:absolute; left:0; right:0; }
   #reader { flex:1; min-width:260px; display:flex; flex-direction:column; }
   #termpane { display:none; flex:none; flex-direction:column; background:#0c1210; border-color:rgba(255,255,255,.07); }
   #app.side #termpane { width:var(--term-w); }
@@ -563,24 +565,49 @@ function renderFiles() {
   for (const f of fs) box.append(el("div", { class: "row" }, el("div", { class: "top" },
     el("span", { class: "clip" }, icon("clip", 14)), el("span", { class: "who" }, f.name), el("span", { class: "when" }, fmtSize(f.size)))));
 }
+/* Virtual list: a mailbox can hold thousands of mails, so only the rows in view (plus a margin) are in the page.
+   #vspace has the height of all rows; rows are placed at i * ROWH. Redrawn on scroll, resize and selection. */
+let ROWH = 64;  // corrected from the first drawn row
 function renderList() {
-  const box = $("list"); const top = box.scrollTop; box.replaceChildren();
-  const all = S.acct === "*", sent = S.acct !== "*" && S.folder !== "INBOX";
-  box.append(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} messages`));
-  for (const m of S.list) {
-    const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "");
-    box.append(el("div", { class: cls, "data-key": m.key, onclick: () => openMsg(m) },
-      el("div", { class: "top" },
-        all ? el("span", { class: "chip" }, m.account) : null,
-        el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
-        m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
-        el("span", { class: "when" }, fmtDate(m.ts)),
-        el("span", { class: "num" }, "#" + m.num)),
-      el("div", { class: "subj" }, m.subject || "(no subject)"),
-      el("div", { class: "snip" }, m.snippet)));
-  }
+  const box = $("list"), top = box.scrollTop;
+  box.replaceChildren(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} messages`),
+    el("div", { id: "vspace", style: `height:${S.list.length * ROWH}px` }));
   box.scrollTop = top;
+  drawRows();
 }
+function rowEl(m, i) {
+  const all = S.acct === "*", sent = S.acct !== "*" && S.folder !== "INBOX";
+  const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "");
+  return el("div", { class: cls, "data-key": m.key, style: `top:${i * ROWH}px`, onclick: () => openMsg(m) },
+    el("div", { class: "top" },
+      all ? el("span", { class: "chip" }, m.account) : null,
+      el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
+      m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
+      el("span", { class: "when" }, fmtDate(m.ts)),
+      el("span", { class: "num" }, "#" + m.num)),
+    el("div", { class: "subj" }, m.subject || "(no subject)"),
+    el("div", { class: "snip" }, m.snippet));
+}
+function drawRows() {
+  const box = $("list"), sp = $("vspace"); if (!sp) return;
+  const y = box.scrollTop - sp.offsetTop, n = S.list.length;
+  const first = clamp(Math.floor(y / ROWH) - 10, 0, n), last = clamp(Math.ceil((y + box.clientHeight) / ROWH) + 10, 0, n);
+  const rows = []; for (let i = first; i < last; i++) rows.push(rowEl(S.list[i], i));
+  sp.replaceChildren(...rows);
+  const h = sp.firstChild?.offsetHeight;
+  if (h && h !== ROWH) { ROWH = h; sp.style.height = n * ROWH + "px"; drawRows(); }  // fonts differ: use the real height
+}
+function scrollToRow(i) {  // keyboard navigation: keep row i in view (below the sticky header)
+  const box = $("list"), sp = $("vspace"); if (!sp) return;
+  const top = sp.offsetTop + i * ROWH;
+  if (top < box.scrollTop + sp.offsetTop) box.scrollTop = i * ROWH;
+  else if (top + ROWH > box.scrollTop + box.clientHeight) box.scrollTop = top + ROWH - box.clientHeight;
+  drawRows();
+}
+let rowsQueued = false;
+const queueRows = () => { if (!rowsQueued) { rowsQueued = true; requestAnimationFrame(() => { rowsQueued = false; drawRows(); }); } };
+$("list").addEventListener("scroll", queueRows, { passive: true });
+new ResizeObserver(queueRows).observe($("list"));
 async function openFolder(a, f) {
   if (a === S.acct && f === S.folder) return;
   if (!(await leaveDraft())) return;
@@ -784,7 +811,7 @@ async function openMsg(item) {
   if (S.sel !== key) return;
   S.shown = m.check?.sha256 || null;
   if (folder !== "Drafts") markRead(a, folder, key);
-  renderList(); renderFolders();
+  drawRows(); renderFolders();  // only the visible rows: the selection mark moved
   api("/api/current", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ a, f: folder, k: key }) }).catch(() => {});
   if (folder === "Drafts") { showDraft(m, key); return; }
@@ -898,7 +925,7 @@ document.addEventListener("keydown", e => {
   const i = S.list.findIndex(m => m.key === S.sel);
   const n = e.key === "j" || e.key === "ArrowDown" ? Math.min(S.list.length - 1, i + 1) : Math.max(0, i - 1);
   openMsg(S.list[n]);
-  document.querySelector(`.row[data-key="${CSS.escape(S.list[n].key)}"]`)?.scrollIntoView({ block: "nearest" });
+  scrollToRow(n);
 });
 
 addEventListener("beforeunload", e => { if (D?.dirty) { e.preventDefault(); e.returnValue = ""; } });

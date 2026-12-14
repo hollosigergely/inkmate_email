@@ -20,7 +20,7 @@ Data (mail, drafts, config) lives in ./data (or $INKMATE_ROOT). Secrets: host mo
 (container mode) they are files, mode 600, in that directory. They are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, shutil, smtplib, ssl, subprocess, sys, time, unicodedata
+import os, re, shutil, smtplib, ssl, subprocess, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -333,6 +333,8 @@ def sync_account(acct, days):
         state[folder] = st
         save()
         print(f"{acct.id}/{folder}: {len(uids)} new")
+        if uids:
+            folder_index(acct, acct.local(folder))  # index the new mails now, so `show`/`list` (and Claude) need not
     M.logout()
 
 
@@ -382,17 +384,82 @@ def maildir_entries(d):
     return out
 
 
-def load(acct, folder):
-    """Messages of a local folder, oldest first: [(key, flags, parsed message)]. Numbers = position + 1."""
+INDEX_NAME, INDEX_VERSION, INDEX_TEXT = ".inkmate-index.json", 1, 4000  # search text kept per mail (chars of body)
+_index_mem, _index_lock = {}, threading.Lock()
+
+
+def _hdr(m, name):
+    try:
+        return str(m[name] or "")
+    except Exception:  # broken header encoding
+        return ""
+
+
+def summarize(path):
+    """One mail's index entry: what the list, the numbering and the search need. Parses the whole file once."""
+    s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "text": ""}
+    try:
+        m = email.message_from_bytes(Path(path).read_bytes(), policy=policy.default)
+        s["ts"] = msg_ts(m)
+        name, addr = email.utils.parseaddr(_hdr(m, "From"))
+        tname, taddr = email.utils.parseaddr(_hdr(m, "To"))
+        text = " ".join(body_of(m).split())
+        s.update({"from": name or addr, "to": tname or taddr, "subject": _hdr(m, "Subject"), "snippet": text[:180],
+                  "att": any(True for _ in m.iter_attachments()),
+                  "text": " ".join([_hdr(m, h) for h in ("From", "To", "Cc", "Subject")] + [text[:INDEX_TEXT]]).lower()})
+    except Exception as e:
+        s["subject"] = f"(cannot read: {e})"
+    return s
+
+
+def folder_index(acct, folder):
+    """Messages of a local folder, oldest first: [{key, path, flags, ts, from, to, subject, snippet, att, text}].
+    NUM = position + 1 (the same in the CLI and the viewer). Maildir files never change, so each mail is parsed once:
+    the entries are kept in <folder>/.inkmate-index.json (and in memory), new mails are added, gone ones dropped.
+    Where the folder is read-only (Claude's container) missing entries are only computed, not saved."""
     d = acct.dir / folder
     if not d.is_dir():
         sys.exit(f"No folder {folder!r} for account {acct.id} (have: {', '.join(acct.local_folders)})")
-    items = []
-    for key, path, flags in maildir_entries(d):
-        msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
-        items.append((msg_ts(msg), key, flags, msg))
-    items.sort(key=lambda i: (i[0], i[1]))  # same order (and numbers) as the web viewer
-    return [(k, f, m) for _, k, f, m in items]
+    ipath = d / INDEX_NAME
+    with _index_lock:
+        files = maildir_entries(d)
+        try:
+            mtime = ipath.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        mem = _index_mem.get(ipath)
+        if mem and mem[0] == mtime:
+            data = mem[1]
+        else:
+            data = {}
+            if mtime is not None:
+                try:
+                    stored = json.loads(ipath.read_text())
+                    if stored.get("version") == INDEX_VERSION:
+                        data = stored["mails"]
+                except (OSError, ValueError, KeyError, AttributeError):
+                    pass  # broken or old index: rebuilt below
+        keys = {k for k, _, _ in files}
+        changed = [k for k in data if k not in keys]
+        for k in changed:
+            del data[k]
+        for k, path, _ in files:
+            if k not in data:
+                data[k] = summarize(path)
+                changed.append(k)
+        if changed:
+            tmp = ipath.with_name(f".{INDEX_NAME}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_text(json.dumps({"version": INDEX_VERSION, "mails": data}, ensure_ascii=False))
+                os.replace(tmp, ipath)
+                mtime = ipath.stat().st_mtime_ns
+            except OSError:  # read-only (Claude's container): use it, the mail container saves it
+                tmp.unlink(missing_ok=True)
+                mtime = "unsaved"
+        _index_mem[ipath] = (mtime, data)
+        items = [{**data[k], "key": k, "path": path, "flags": flags} for k, path, flags in files]
+    items.sort(key=lambda i: (i["ts"], i["key"]))  # same order (and numbers) everywhere
+    return items
 
 
 def parse_ref(tokens, default_account=None):
@@ -417,11 +484,11 @@ def parse_ref(tokens, default_account=None):
 
 
 def get_message(acct, folder, num):
-    items = load(acct, folder)
+    items = folder_index(acct, folder)
     if not 1 <= num <= len(items):
         sys.exit(f"No message #{num} in {acct.id} {folder} (1..{len(items)})")
-    key, flags, m = items[num - 1]
-    return key.partition(":")[0], flags, m
+    it = items[num - 1]
+    return it["key"], it["flags"], email.message_from_bytes(it["path"].read_bytes(), policy=policy.default)
 
 
 def html_to_text(html):
@@ -471,14 +538,13 @@ def body_of(m):
 
 def list_cmd(args):
     acct = get_account(args.account)
-    items = load(acct, acct.local(args.folder))
+    items = folder_index(acct, acct.local(args.folder))
     start = max(0, len(items) - args.n)
-    for i, (_, flags, m) in enumerate(items[start:], start + 1):
-        when = email.utils.parsedate_to_datetime(m["Date"]).strftime("%Y-%m-%d %H:%M") if m["Date"] else "?"
-        name, addr = email.utils.parseaddr(str(m["From"] or ""))
-        mark = " " if "S" in flags else "*"
-        att = "@" if any(True for _ in m.iter_attachments()) else " "
-        print(f"{i:>4} {mark}{att} {when}  {(name or addr)[:26]:<26}  {str(m['Subject'] or '')[:70]}")
+    for i, it in enumerate(items[start:], start + 1):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it["ts"])) if it["ts"] else "?"
+        mark = " " if "S" in it["flags"] else "*"
+        att = "@" if it["att"] else " "
+        print(f"{i:>4} {mark}{att} {when}  {it['from'][:26]:<26}  {it['subject'][:70]}")
     print(f"({len(items)} in {acct.id} {args.folder}; * = unread at download time, @ = has attachments)")
 
 

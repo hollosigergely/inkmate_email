@@ -81,51 +81,43 @@ def content(part):
         return (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
 
 
-def body_text(m):
-    try:
-        b = m.get_body(preferencelist=("plain", "html"))
-    except Exception:
-        return ""
-    if b is None:
-        return ""
-    c = content(b)
-    return inkmate.html_to_text(c) if b.get_content_type() == "text/html" else c
-
-
-def summary(a, folder, key, path, flags):
+def draft_summary(key, path):
+    """A draft's list entry (drafts change, so they are cached by mtime, not in the folder index)."""
     st = path.stat()
     ck = (str(path), st.st_mtime_ns)
     with _lock:
         if ck in _cache:
             return _cache[ck]
-    s = {"key": key, "ts": 0, "from": "", "to": "", "subject": "", "snippet": "",
-         "unread": "S" not in flags, "att": False, "_text": ""}
-    try:
-        m = parse(path)
-        s["ts"] = inkmate.msg_ts(m)  # same date logic as inkmate.load, so the numbers match `show NUM`
-        if not s["ts"] and folder == DRAFTS:
-            s["ts"] = st.st_mtime
-        name, addr = email.utils.parseaddr(hdr(m, "From"))
-        tname, taddr = email.utils.parseaddr(hdr(m, "To"))
-        text = body_text(m)
-        s.update({"from": name or addr, "to": tname or taddr, "subject": hdr(m, "Subject"),
-                  "snippet": " ".join(text.split())[:180],
-                  "att": any(True for _ in m.iter_attachments()),
-                  "_text": " ".join([hdr(m, h) for h in ("From", "To", "Cc", "Subject")]
-                                    + [text]).lower()})
-    except Exception as e:
-        s["subject"] = f"(cannot read: {e})"
+    s = inkmate.summarize(path)
+    s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime)
     with _lock:
         _cache[ck] = s
     return s
 
 
 def numbered(a, folder):
-    """Messages oldest first with their 1-based number (the same NUM as inkmate.py show)."""
-    items = sorted((summary(a, folder, k, p, f) for k, p, f in files_of(a, folder)),
-                   key=lambda s: (s["ts"], s["key"]))
-    return [{**{k: v for k, v in s.items() if k != "_text"}, "num": n, "_text": s["_text"]}
+    """Messages oldest first with their 1-based number (the same NUM as inkmate.py show). Account folders come from
+    inkmate's folder index (each mail parsed once, kept on disk), so a big mailbox lists fast, also after a restart."""
+    if folder == DRAFTS:
+        items = sorted((draft_summary(k, p) for k, p, _ in files_of(a, folder)), key=lambda s: (s["ts"], s["key"]))
+    else:
+        acct = acct_of(a)
+        if folder not in acct.local_folders:
+            raise KeyError(folder)
+        items = [{**i, "unread": "S" not in i["flags"]} for i in inkmate.folder_index(acct, folder)]
+    return [{"key": s["key"], "ts": s["ts"], "from": s["from"], "to": s["to"], "subject": s["subject"],
+             "snippet": s["snippet"], "unread": s["unread"], "att": s["att"], "num": n, "_text": s["text"]}
             for n, s in enumerate(items, 1)]
+
+
+def num_of(a, folder, key):
+    """NUM of one mail (0 if gone), without building the whole list."""
+    if folder == DRAFTS:
+        return next((s["num"] for s in numbered(a, folder) if s["key"] == key), 0)
+    acct = acct_of(a)
+    if folder not in acct.local_folders:
+        raise KeyError(folder)
+    return next((n for n, i in enumerate(inkmate.folder_index(acct, folder), 1) if i["key"] == key), 0)
 
 
 def listing(a, folder, q=""):
@@ -160,7 +152,7 @@ def viewable_type(data):
 def message(a, folder, key):
     path, flags = find(a, folder, key)
     m = parse(path)
-    num = next((s["num"] for s in numbered(a, folder) if s["key"] == key), 0)
+    num = num_of(a, folder, key)
     atts = []
     for i, part in enumerate(m.iter_attachments()):
         data = part.get_payload(decode=True) or b""
@@ -246,6 +238,21 @@ class Syncer:
 
 
 SYNC = None
+
+
+def warm_indexes():
+    """Build / refresh every folder index once at start (a big mailbox takes a while the first time), so neither the
+    viewer nor Claude's read-only container ever waits for it later. The sync keeps them up to date afterwards."""
+    t = time.time()
+    for acct in accts().values():
+        for f in acct.local_folders:
+            try:
+                inkmate.folder_index(acct, f)
+            except (SystemExit, Exception) as e:
+                print(f"index {acct.id}/{f}: {e}", flush=True)
+    print(time.strftime("%H:%M:%S"), f"folder indexes ready ({time.time() - t:.1f}s)", flush=True)
+
+
 
 
 def state():
@@ -479,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(d, dict):
             raise ValueError("bad request")
         a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
-        num = next((s["num"] for s in numbered(a, f) if s["key"] == k), 0)
+        num = num_of(a, f, k)
         if not num:
             return self.reply(404, {"error": "message not found"})
         with DRAFT_LOCK:
@@ -587,6 +594,7 @@ def main(port=8025, interval=120, host="127.0.0.1"):
     srv.daemon_threads = True
     extra = os.environ.get("INKMATE_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker
     srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *[h for h in extra.split(",") if h]}
+    threading.Thread(target=warm_indexes, daemon=True).start()
     threading.Thread(target=SYNC.loop, daemon=True).start()
     print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "
           f"(sync every {interval}s; Ctrl+C stops)", flush=True)

@@ -27,7 +27,9 @@
 - Host mode: `<data>` is `./data` (git-ignored; override with `INKMATE_ROOT`). Docker stack: the `inkmate-data-ro` volume
   (mail rw, Claude read-only: Claude sees accounts and signatures but cannot change them). Adding an account needs no
   image rebuild; the mail container's firewall picks up the new hosts within about 20 seconds.
-- Mail lives in `Maildir/<account>/<folder>/`; sync state in `Maildir/<account>/.state.json`.
+- Mail lives in `Maildir/<account>/<folder>/`; sync state in `Maildir/<account>/.state.json`. Each folder has an index
+  (`.inkmate-index.json`: date, sender, subject, preview, search text per mail), so `list`/`show`/`draft` stay fast
+  with thousands of mails. It is rebuilt by itself if deleted or broken.
 - **Naming**: a mail is `<account> <folder> #NUM`, e.g. `work INBOX #55` (NUM = position by date, same in the viewer and
   the CLI). Always say which account when two accounts could be meant.
 - **Sending account = the draft's `From`.** `send` refuses a `From` that is not a configured account. Every approval

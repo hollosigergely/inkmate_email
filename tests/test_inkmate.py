@@ -438,6 +438,44 @@ class T(unittest.TestCase):
             c, h, _ = get(f"/api/att?a=beta&f=INBOX&k={key}&i={a['i']}")  # without view=1: always a download
             self.assertEqual((h["Content-Type"], h["Content-Disposition"][:10]), ("application/octet-stream", "attachment"))
 
+    def test_folder_index(self):  # each mail parsed once; new/removed mails picked up; read-only folders still work
+        import types
+        root = Path(tempfile.mkdtemp())
+        acct = types.SimpleNamespace(id="x", dir=root, local_folders=["INBOX"])
+        box = mailbox.Maildir(root / "INBOX", create=True)
+
+        def put(n, subj):
+            m = EmailMessage(); m["From"] = "Ann <ann@example.org>"; m["Subject"] = subj
+            m["Date"] = email.utils.formatdate(1790000000 + n * 1000); m.set_content("Body árvíztűrő " + subj)
+            return box.add(m)
+        k2, k1 = put(2, "second"), put(1, "first")
+        idx = inkmate.folder_index(acct, "INBOX")
+        self.assertEqual([i["subject"] for i in idx], ["first", "second"])  # numbered by date
+        self.assertTrue((root / "INBOX" / inkmate.INDEX_NAME).is_file())
+        self.assertIn("árvíztűrő", idx[0]["text"])
+        calls = []
+        orig = inkmate.summarize
+        inkmate.summarize = lambda p: calls.append(p) or orig(p)
+        try:
+            inkmate._index_mem.clear()  # as a new process: from the file, nothing parsed again
+            self.assertEqual(len(inkmate.folder_index(acct, "INBOX")), 2)
+            self.assertEqual(calls, [])
+            put(3, "third"); box.remove(k1)
+            self.assertEqual([i["subject"] for i in inkmate.folder_index(acct, "INBOX")], ["second", "third"])
+            self.assertEqual(len(calls), 1)  # only the new mail was parsed
+            (root / "INBOX" / inkmate.INDEX_NAME).write_text("{broken")
+            inkmate._index_mem.clear()
+            self.assertEqual(len(inkmate.folder_index(acct, "INBOX")), 2)  # broken index: rebuilt
+            put(4, "fourth")
+            for d in (root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
+                d.chmod(0o555)  # Claude's container: the mail folders are read-only
+            inkmate._index_mem.clear()
+            self.assertEqual(inkmate.folder_index(acct, "INBOX")[-1]["subject"], "fourth")
+        finally:
+            inkmate.summarize = orig
+            for d in (root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
+                d.chmod(0o755)
+
     def test_marks_to_html(self):
         h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")
         self.assertIn("<strong>b</strong> c<br>next line", h)
