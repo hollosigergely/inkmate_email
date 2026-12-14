@@ -162,6 +162,13 @@
   .head table { border-collapse:collapse; font-size:12px; }
   .head td { padding:1px 0; vertical-align:top; }
   .head td:first-child { color:var(--faint); padding-right:14px; white-space:nowrap; }
+  .acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:14px; }
+  .abtn { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 11px; border-radius:6px; cursor:pointer;
+          border:1px solid var(--line2); background:var(--solid); color:var(--text); font-size:12px; font-weight:550;
+          transition:border-color .15s, color .15s, background .15s; }
+  .abtn svg { color:var(--accent); }
+  .abtn:hover { border-color:var(--accent); color:var(--accent); background:var(--soft); }
+  .abtn:disabled { opacity:.55; cursor:progress; }
   .ref { margin-top:10px; font-size:11px; color:var(--muted); }
   .ref code { background:var(--soft); color:var(--accent); padding:2px 8px; border-radius:6px; cursor:pointer;
               font:11px ui-monospace,SFMono-Regular,Menlo,monospace; }
@@ -329,6 +336,9 @@ const ICONS = {
   bottom: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 15h18"],
   x: ["M18 6 6 18", "M6 6l12 12"],
   check: ["M20 6 9 17l-5-5"],
+  reply: ["M9 17 4 12l5-5", "M20 18v-2a4 4 0 0 0-4-4H4"],
+  replyall: ["M7 17 2 12l5-5", "M12 17l-5-5 5-5", "M22 18v-2a4 4 0 0 0-4-4H7"],
+  forward: ["M15 17l5-5-5-5", "M4 18v-2a4 4 0 0 1 4-4h12"],
 };
 function icon(name, size = 16, sw = 1.8) {
   const t = document.createElement("template");
@@ -737,7 +747,7 @@ function showDraft(m, key) {
     el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name"), el("span", { id: "dstate", class: "saved" }, "Saved")),
     el("div", { class: "dmain" },
       el("div", { class: "dedit" },
-        el("textarea", { id: "d-text", class: "dtext", spellcheck: "true", placeholder: "Message text. **bold**, “- ” for a list, links are recognised; the signature is added automatically." }),
+        el("textarea", { id: "d-text", class: "dtext", spellcheck: "true", placeholder: "Message text. The signature and the quoted mail are added automatically." }),
         el("div", { class: "achips" })),
       el("div", { class: "dprev" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer", title: "Rendered mail" }))));
   for (const id of ["d-to", "d-cc", "d-subject", "d-text"]) $(id).addEventListener("input", markDirty);
@@ -784,7 +794,11 @@ async function openMsg(item) {
   const code = el("code", { title: "Click to copy", onclick: () => { navigator.clipboard?.writeText(ask); toast("Copied: " + ask); } }, ask);
   rd.replaceChildren(el("div", { class: "head" },
     el("h2", {}, h.Subject || "(no subject)"), el("table", {}, ...rows),
-    el("div", { class: "ref" }, `Account ${a} · ask Claude about this one as `, code)));
+    el("div", { class: "ref" }, `Account ${a} · ask Claude about this one as `, code),
+    el("div", { class: "acts" },
+      ...[["reply", "Reply"], ["replyall", "Reply all"], ["forward", "Forward"]].map(([mode, label]) =>
+        el("button", { class: "abtn", title: `${label}: start a draft (nothing is sent)`,
+          onclick: ev => startDraft(ev.currentTarget, { a, f: folder, k: key, mode }) }, icon(mode, 14), label)))));
   const imgKey = rk(a, folder, key), showImg = S.images.has(imgKey);
   if (m.remote_images && !showImg)
     rd.append(el("div", { class: "banner img" }, "Remote images are blocked (they can track that you opened the mail).",
@@ -795,6 +809,20 @@ async function openMsg(item) {
         icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size))))));
   rd.append(el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
     src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
+}
+
+/* Reply / Reply all / Forward: the server creates the draft (never sends); then it opens in the draft editor */
+async function startDraft(btn, req) {
+  btn.disabled = true;
+  try {
+    const r = await api("/api/draft/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req) });
+    await openFolder("", "Drafts");
+    await openMsg({ account: "", folder: "Drafts", key: r.draft });
+    const f = $(req.mode === "forward" ? "d-to" : "d-text");
+    if (f) { f.focus(); if (f.setSelectionRange) f.setSelectionRange(0, 0); }
+    toast(req.mode === "forward" ? "Forward draft created: add the recipient" : "Reply draft created: write your answer");
+  } catch (e) { toast("Could not create the draft: " + e.message, 5000); }
+  finally { btn.disabled = false; }
 }
 
 /* ---------- upload ---------- */

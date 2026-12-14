@@ -23,7 +23,8 @@ themselves with the **Approve & send** button in the viewer (the page you are em
   `draft --to X --subject S --text ... [--account ID]`. Writes `drafts/<name>.eml` and `.preview.html`.
 - `draft --update drafts/<name>.eml [only what changes, e.g. --text-file F | --cc X | --attach files/y.pdf]`: change an
   existing draft **in place** (same file). Options not given are kept from when it was made; a new body replaces both
-  text and HTML. **When the user asks to change a draft, always use `--update` on that draft, never write a new one.**
+  text and HTML (`--text` alone on an HTML draft rebuilds the standard card from the text).
+- **Write plain text drafts** (`--text`/`--text-file`) unless the user asks for a styled HTML mail (`--html`/`--html-file`). **When the user asks to change a draft, always use `--update` on that draft, never write a new one.**
   `--drop-attach NAME` leaves a forwarded attachment out.
 - **The user can edit a draft by hand in the viewer** (To, Cc, Subject, body text, attachments; autosaved into the same
   file). **Before you change a draft, re-read it** (`inkmate check drafts/<name>.eml` and look at the text) and build on

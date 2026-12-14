@@ -7,7 +7,7 @@ built in; you add your own.
 
 - Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
 - Drafts are editable in the viewer (To, Cc, Subject, body, attachments; autosave; Claude's concurrent changes are
-  detected and you choose whose version to keep). The body is plain text with `**bold**`, `- ` lists and links.
+  detected and you choose whose version to keep). Drafts are plain text unless you ask Claude for a styled HTML mail. Reply / Reply all / Forward buttons on every mail.
 - Python standard library only on the host. Optional Docker stack: mail container (sync, viewer, send, secrets) + Claude
   container (terminal in the viewer; no secrets, no send, network only to Anthropic).
 - Data (mail, drafts, accounts) stays on your machine: `./data` (git-ignored) in host mode, Docker volumes in the stack.

@@ -398,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.approve_and_send()
             if u.path == "/api/draft/edit":
                 return self.edit_draft()
+            if u.path == "/api/draft/new":
+                return self.new_draft()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -446,6 +448,23 @@ class Handler(BaseHTTPRequestHandler):
             out = {"ok": True, "sha256": sha, "check": inkmate.check_data(path.read_bytes(), path.name),
                    "edit": inkmate.draft_view(path)}
         self.reply(200, out)
+
+    def new_draft(self):
+        """Reply / Reply all / Forward buttons: start a new draft from a downloaded mail. Creates a file in drafts/
+        only; it can never send. Same checks as /api/draft/edit."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
+        num = next((s["num"] for s in numbered(a, f) if s["key"] == k), 0)
+        if not num:
+            return self.reply(404, {"error": "message not found"})
+        with DRAFT_LOCK:
+            name = inkmate.draft_new(a, f, num, str(d.get("mode", "")))
+        self.reply(200, {"ok": True, "draft": name})
 
     def approve_and_send(self):
         """D1: the browser sends the SHA-256 it was shown; the server sends only if the draft is identical."""

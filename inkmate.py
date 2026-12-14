@@ -699,6 +699,8 @@ def draft_update_args(args):
     args.text, args.html = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
     args.text_file = args.html_file = None
     new_body = args.text is not None or args.html is not None
+    if args.text is not None and args.html is None and old.get("html") is not None:
+        args.html = marks_to_html(args.text)  # a styled draft stays styled when only the text is changed
     for k in DRAFT_KEYS:
         if k in ("text", "html"):
             if not new_body:
@@ -730,9 +732,9 @@ def draft_cmd(args):
     sig = acct.signature()
     text = read_arg(args.text, args.text_file) or ""
     html_frag = read_arg(args.html, args.html_file)
-    if not text and not html_frag:
+    if not text and not html_frag and not getattr(args, "allow_empty", False):
         sys.exit("Give the body with --text/--text-file and/or --html/--html-file")
-    if not text:
+    if not text and html_frag:
         text = html_to_text(html_frag)
 
     msg = EmailMessage(policy=policy.SMTP)
@@ -798,7 +800,7 @@ def draft_cmd(args):
     plain = text.rstrip("\n") + "\n\n" + (sig if sig.startswith("-- ") else "-- \n" + sig) + quote_plain + "\n"
     msg.set_content(plain)
     html_doc = None
-    if html_frag:
+    if html_frag is not None:  # plain text only unless HTML was asked for ("" = the card with an empty body)
         html_doc = html_card(args.title or subject, html_frag, sig, quote_html)
         msg.add_alternative(html_doc, subtype="html")
     names = set()
@@ -811,6 +813,11 @@ def draft_cmd(args):
     name = safe_name(args.name, "") or f"{slug(subject)}-{time.strftime('%Y%m%d-%H%M%S')}"
     name = re.sub(r"\.eml$", "", name)
     target = drafts / f"{name}.eml"
+    if not args.name:  # generated name: never collide with another draft made in the same second
+        base, i = name, 2
+        while target.exists():
+            name, i = f"{base}-{i}", i + 1
+            target = drafts / f"{name}.eml"
     if target.exists() and not args.force:
         sys.exit(f"{target} exists; choose another --name or use --force")
     # the options this draft was built from, so `draft --update` can change one thing and keep the rest
@@ -892,7 +899,8 @@ def draft_view(path):
 def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     """Rewrite a draft from the editor's fields. Same file, same builder as `draft --update`; the sidecar is updated
     too. Refuses (DraftStale) if the file no longer hashes to base_sha. Never sends. The body is the plain text with
-    simple marks; the HTML is rebuilt from it (a hand edit replaces HTML that Claude wrote with the standard card)."""
+    simple marks. A plain draft stays plain text; a draft with HTML (Claude wrote it on request) gets its HTML rebuilt
+    from the text as the standard card."""
     target = draft_file(name)
     cur = hashlib.sha256(target.read_bytes()).hexdigest()
     if cur != base_sha:
@@ -908,17 +916,16 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     subject = " ".join(str(subject or "").split())
     if not subject:
         raise ValueError("the subject is empty")
-    text = str(text or "").replace("\r\n", "\n")
-    if not text.strip():
-        raise ValueError("the body is empty")
+    text = str(text or "").replace("\r\n", "\n")  # may be empty while writing; check_data blocks sending an empty reply
     if len(text) > 200_000:
         raise ValueError("the body is too long")
     if not isinstance(attach, list) or not isinstance(drop, list) or not all(isinstance(x, str) for x in attach + drop):
         raise ValueError("bad attachment list")
     ns = argparse.Namespace(**{k: old.get(k) for k in DRAFT_KEYS})
     ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), subject=subject, text=text,
-                       html=marks_to_html(text), attach=attach, drop=drop, account=acct.id, text_file=None,
-                       html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True)
+                       html=marks_to_html(text) if old.get("html") is not None else None, attach=attach, drop=drop, account=acct.id, text_file=None,
+                       html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True,
+                       allow_empty=True)
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
@@ -926,6 +933,33 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop):
     except SystemExit as e:  # draft_cmd reports problems (attachment missing/too big) by exiting with a message
         raise ValueError(str(e.code))
     return hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def draft_new(account_id, folder, num, mode):
+    """Start a reply / reply-all / forward of one downloaded mail as a new draft (viewer's buttons). Same builder as
+    `draft --reply/--forward`; plain text, the body starts empty for the user (or Claude) to write. Never sends. Returns the name."""
+    if mode not in ("reply", "replyall", "forward"):
+        raise ValueError("bad mode")
+    accs = accounts()
+    if account_id not in accs:
+        raise ValueError("unknown account")
+    if not isinstance(num, int) or num < 1:
+        raise ValueError("bad message")
+    ref = [f"{account_id} {folder} #{num}"]
+    ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
+    ns.__dict__.update(reply=None if mode == "forward" else ref, forward=ref if mode == "forward" else None,
+                       all=mode == "replyall", text="", html=None, text_file=None, html_file=None, name=None,
+                       force=False, update=None, explicit_rcpt=False, allow_empty=True)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            draft_cmd(ns)
+    except SystemExit as e:
+        raise ValueError(str(e.code))
+    m = re.search(r"Draft written: (\S.*\.eml)", buf.getvalue())
+    if not m:
+        raise ValueError("draft was not created")
+    return Path(m.group(1)).name
 
 
 # ---------- check / send ----------
@@ -957,6 +991,11 @@ def check_data(data, path_name=""):
                         "use a cloud link instead")
     if not str(msg["Subject"] or "").strip():
         problems.append("empty subject")
+    side = (ROOT / "drafts" / Path(path_name).name).with_suffix(".args.json") if path_name else None
+    if side and side.is_file():  # a reply started in the viewer has no text until the user writes some
+        o = json.loads(side.read_text())
+        if not str(o.get("text") or o.get("html") or "").strip() and not o.get("forward"):
+            problems.append("the mail has no text yet")
     return {"file": path_name, "sha256": hashlib.sha256(data).hexdigest(),
             "account": acct.id if acct else None, "from": str(msg["From"] or ""),
             "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),

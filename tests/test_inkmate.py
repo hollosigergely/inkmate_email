@@ -312,7 +312,10 @@ class T(unittest.TestCase):
         # validation
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         self.assertEqual(edit("ed1.eml", sha, subject="  ")[0], 400)
-        self.assertEqual(edit("ed1.eml", sha, text="  ")[0], 400)
+        c, d = edit("ed1.eml", sha, text="  ")  # a blank body is saved (you may still be writing) but blocks sending
+        self.assertEqual(c, 200, d)
+        self.assertIn("the mail has no text yet", d["check"]["problems"])
+        sha = d["sha256"]
         self.assertEqual(edit("ed1.eml", sha, to="not-an-address")[0], 400)
         self.assertEqual(edit("ed1.eml", "xyz")[0], 400)
         # never outside drafts/: names with paths, dots, other extensions
@@ -338,6 +341,58 @@ class T(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm: urllib.request.urlopen(r)
         self.assertEqual(cm.exception.code, 403)
         self.assertEqual(len(SENT), n_sent)  # editing never sends
+
+    def test_draft_new_endpoint(self):  # Reply / Reply all / Forward buttons
+        port = 8043
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        JSON = {"Content-Type": "application/json"}
+
+        def req(path, method="GET", data=None, h=None):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+
+        def new(k, mode, h=None):
+            return req("/api/draft/new", "POST", json.dumps({"a": "alpha", "f": "INBOX", "k": k, "mode": mode}).encode(),
+                       {**JSON, **(h or {})})
+
+        n_sent = len(SENT)
+        keys = {m["num"]: m["key"] for m in req("/api/list?a=alpha&f=INBOX")[1]}
+        c, d = new(keys[1], "reply")
+        self.assertEqual(c, 200, d)
+        m = self.parse(d["draft"][:-4])
+        self.assertEqual((m["Subject"], m["In-Reply-To"]), ("Re: Plain", "<malpha1@example.test>"))
+        self.assertIn("bob@example.org", str(m["To"]))
+        self.assertEqual(m.get_content_type(), "text/plain")  # basic mail: no HTML unless asked for
+        c, v = req(f"/api/msg?a=&f=Drafts&k={d['draft']}")
+        self.assertIn("the mail has no text yet", v["check"]["problems"])  # an empty reply can't be approved
+        c, e = req("/api/draft/edit", "POST", json.dumps({"draft": d["draft"], "base": v["check"]["sha256"],
+            "to": v["edit"]["to"], "cc": "", "subject": v["edit"]["subject"], "text": "Köszi!", "attach": [], "drop": []}).encode(), JSON)
+        self.assertEqual(c, 200, e)
+        self.assertNotIn("the mail has no text yet", e["check"]["problems"])
+        self.assertEqual(self.parse(d["draft"][:-4]).get_content_type(), "text/plain")  # a hand edit keeps it plain
+        u = run("draft", "--update", f"drafts/{d['draft']}", "--html", "<p>Fancy</p>")  # HTML only when asked for
+        self.assertEqual(u.returncode, 0, u.stderr)
+        u = run("draft", "--update", f"drafts/{d['draft']}", "--text", "Új **szöveg**")  # ...and then it stays HTML
+        self.assertEqual(u.returncode, 0, u.stderr)
+        h = self.parse(d["draft"][:-4]).get_body(("html",)).get_content()
+        self.assertIn("<strong>szöveg</strong>", h)
+        self.assertEqual(new(keys[1], "replyall")[0], 200)
+        c, f = new(keys[2], "forward")  # forward carries the attachments, needs a recipient, may have no own text
+        self.assertEqual(c, 200, f)
+        fm = self.parse(f["draft"][:-4])
+        self.assertEqual(len(list(fm.iter_attachments())), 3)
+        c, fv = req(f"/api/msg?a=&f=Drafts&k={f['draft']}")
+        self.assertIn("no recipients (To/Cc/Bcc empty)", fv["check"]["problems"])
+        self.assertNotIn("the mail has no text yet", fv["check"]["problems"])
+        self.assertEqual(new(keys[1], "send")[0], 400)
+        self.assertEqual(new("no-such-key", "reply")[0], 404)
+        self.assertEqual(new(keys[1], "reply", h={"Origin": "http://evil.test"})[0], 403)
+        self.assertEqual(req("/api/draft/new", "POST", b"{}", {"Content-Type": "text/plain"})[0], 403)
+        self.assertEqual(len(SENT), n_sent)  # starting a draft never sends
 
     def test_marks_to_html(self):
         h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")

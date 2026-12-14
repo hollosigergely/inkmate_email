@@ -60,10 +60,12 @@ docker compose up -d claude
   (remove one, or add one from `files/`), the rendered mail below, and a bar fixed at the bottom with the sending account in
   large type, From/To/Cc/Subject, the attachments and **Approve & send** (hashes are under "Details"). Send is disabled while a
   save is pending. The server re-hashes the draft and sends only if it is identical to what you saw.
-- The body field is plain text: blank line = new paragraph, `**bold**`, lines starting with `- ` = bullet list, bare http(s)
-  URLs = links. Anything else, including HTML you type, is escaped. inkmate rebuilds the house-style HTML card, the signature
-  and the quoted original from it. **A hand edit of a draft whose HTML Claude wrote replaces that HTML with the standard card**
-  built from the text (a draft you do not touch keeps Claude's HTML). Drafts not made by `inkmate draft` (no `.args.json`
+- Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude
+  for HTML when you want a styled mail. A draft keeps its format when you edit it.
+- The body field is plain text. In a draft with HTML: blank line = new paragraph, `**bold**`, lines starting with `- ` =
+  bullet list, bare http(s) URLs = links; anything else, including HTML you type, is escaped. inkmate rebuilds the
+  house-style HTML card, the signature and the quoted original from it. **A hand edit of a draft whose HTML Claude wrote
+  replaces that HTML with the standard card** built from the text (a draft you do not touch keeps Claude's HTML). Drafts not made by `inkmate draft` (no `.args.json`
   next to them) are read-only in the viewer.
 - Claude and you editing the same draft: every save carries the SHA-256 it was based on and the server answers 409 if the file
   changed since. If Claude changed the draft and you have no unsaved typing, the page just shows the new version. If you have

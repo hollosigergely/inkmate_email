@@ -63,13 +63,15 @@
 - Never print, read or look up tokens or passwords (`secret-tool lookup`, files in the secrets volume, env vars).
 - **Write drafts with `inkmate draft`, never hand-written MIME.** It sets To, Subject, `In-Reply-To`, `References`,
   From (the replied-to mail's account, or `--account`), and the account's signature. Then run `check` and show me the summary.
-- Drafts may be HTML: pass `--html`/`--html-file` (a body fragment); `draft` wraps it in the house style (blue `#1d4f91`
+- **Drafts are plain text by default** (`--text`). Make HTML only when I ask for a styled mail: pass `--html`/`--html-file`
+  (a body fragment); `draft` wraps it in the house style (blue `#1d4f91`
   header bar, white card, signature under a blue line with 📧 and 🌐 links) as multipart plain + HTML, both with the
   signature, inline styles, table layout, no images or external files. `<name>.preview.html` is saved next to the draft
   for me to check in a browser.
-- **Hand edits in the viewer.** The body field of a draft is plain text with simple marks (`**bold**`, lines starting
-  with `- ` as a list, bare URLs as links); inkmate turns it into the house-style HTML, everything else is escaped. A
-  hand edit of a draft whose HTML Claude wrote replaces that HTML with the standard card built from the text
+- **Hand edits in the viewer.** The body field of a draft is plain text. A draft keeps its format: a plain draft (the
+  default, also what the viewer's Reply / Reply all / Forward buttons make) stays plain text. In a draft with HTML,
+  the text's simple marks (`**bold**`, lines starting with `- ` as a list, bare URLs as links) become the house-style
+  card, everything else is escaped; a hand edit there replaces the HTML Claude wrote with that standard card
   (signature and quoted original are rebuilt as always). Editing never sends; only Approve & send does.
 - **Attachments are part of the draft I approve.** Name every attachment (file, size) when presenting a draft. Attach
   only files from `files/`, `attachments/`, `drafts/`. Total limit about 25 MB; above that suggest a cloud link.
