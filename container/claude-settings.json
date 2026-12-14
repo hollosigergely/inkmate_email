@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./mailtool.py accounts:*)",
+      "Bash(./mailtool.py list:*)",
+      "Bash(./mailtool.py show:*)",
+      "Bash(./mailtool.py attachments:*)",
+      "Bash(./mailtool.py draft:*)",
+      "Bash(./mailtool.py check:*)",
+      "Bash(pdftotext:*)",
+      "Bash(pandoc:*)",
+      "Read(/app/**)"
+    ],
+    "deny": ["Bash(./mailtool.py send:*)", "Bash(./mailtool.py sync:*)", "Bash(./mailtool.py login:*)"]
+  }
+}

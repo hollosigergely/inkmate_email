@@ -1,0 +1,8 @@
+{
+  "_comment": "Example. Rename to gmail.json to enable. Needs an app password (Google account with 2-step verification); sign in with: docker compose run --rm mail login gmail",
+  "provider": "gmail",
+  "address": "you@gmail.com",
+  "name": "Your Name",
+  "folders": ["INBOX", "[Gmail]/Sent Mail"],
+  "signature": "signatures/gmail.txt"
+}

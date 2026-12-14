@@ -1,12 +1,11 @@
 {
-  "email": "hollosi.gergely@hte.hu",
+  "provider": "microsoft",
+  "address": "hollosi.gergely@hte.hu",
   "name": "Hollósi Gergely",
   "tenant": "hte.hu",
   "client_id": "9e5f94bc-e8a4-4e73-b8be-63364c29d753",
   "imap_host": "outlook.office365.com",
   "smtp_host": "smtp.office365.com",
-  "folders": [
-    "INBOX",
-    "Sent Items"
-  ]
+  "folders": ["INBOX", "Sent Items"],
+  "signature": "signatures/hte.txt"
 }

@@ -1,0 +1,70 @@
+# One stack: `mail` (sync, viewer, send; holds the mail secrets) and `claude` (Claude Code in a browser
+# terminal; no secrets, no send, outbound only to Anthropic). See docs/STACK.md.
+name: hte-mail
+
+x-common: &common
+  read_only: true
+  init: true
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  # Start as root only to set the firewall and chown state; the entrypoints then drop every
+  # capability and switch to HOST_UID with setpriv. The running programs have no capabilities.
+  cap_add: [NET_ADMIN, NET_RAW, SETUID, SETGID, SETPCAP, CHOWN, KILL]  # KILL: tini (pid 1) must signal the unprivileged child
+  tmpfs: ["/tmp"]
+  environment: &env
+    HOST_UID: ${HOST_UID:-1000}
+    HOST_GID: ${HOST_GID:-1000}
+
+services:
+  mail:
+    <<: *common
+    build: { context: ., dockerfile: Dockerfile.mail }
+    image: hte-mail-mail
+    ports: ["127.0.0.1:${VIEWER_PORT:-8025}:8025"]   # the viewer: this machine only
+    environment:
+      <<: *env
+      MAILTOOL_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025}
+      MAILTOOL_TTYD: claude:7681                      # Claude terminal, reached only through the viewer's /term/ proxy
+      MAILTOOL_TTYD_CRED: /run/ttyd/cred
+      FW_EXTRA: ${MAIL_FW_EXTRA:-}                    # extra "host:port" the mail container may reach
+    volumes:
+      - ./mailtool.py:/app/mailtool.py:ro
+      - ./webview.py:/app/webview.py:ro
+      - ./web:/app/web:ro
+      - ./config:/app/config:ro
+      - ./Maildir:/app/Maildir
+      - ./files:/app/files
+      - ./state:/app/state
+      - ./drafts:/app/drafts
+      - ./attachments:/app/attachments
+      - ./sent:/app/sent
+      - secrets:/secrets                              # mail tokens/passwords: this container only
+      - ttyd:/run/ttyd:ro                             # terminal credential written by `claude`
+
+  claude:
+    <<: *common
+    build: { context: ., dockerfile: Dockerfile.claude }
+    image: hte-mail-claude
+    environment:
+      <<: *env
+    volumes:
+      - ./mailtool.py:/app/mailtool.py:ro
+      - ./config:/app/config:ro
+      - ./container/claude/CLAUDE.md:/app/CLAUDE.md:ro
+      - ./Maildir:/app/Maildir:ro
+      - ./files:/app/files:ro
+      - ./state:/app/state:ro
+      - ./drafts:/app/drafts
+      - ./attachments:/app/attachments
+      - claude-home:/home/claude                      # Claude Code settings and history
+      - claude-secrets:/claude-secrets                # `claude setup-token` token: this container only
+      - ttyd:/run/ttyd
+    # no ports: the terminal is reachable only through the viewer (mail container, /term/)
+    # no `secrets` volume, no `sent/`, no web/ code
+
+volumes:
+  secrets:
+  ttyd:
+  claude-home:
+  claude-secrets:

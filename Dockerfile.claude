@@ -1,0 +1,22 @@
+# Claude container: Claude Code in a browser terminal (ttyd + tmux). No mail secrets, outbound only to Anthropic.
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-docx python3-openpyxl poppler-utils pandoc tmux iptables \
+      ca-certificates curl less file \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @anthropic-ai/claude-code && npm cache clean --force
+# ttyd is not in Debian bookworm: pinned release binary, checksum verified
+RUN arch=$(uname -m) \
+    && case "$arch" in \
+         x86_64)  sha=8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55 ;; \
+         aarch64) sha=b38acadd89d1d396a0f5649aa52c539edbad07f4bc7348b27b4f4b7219dd4165 ;; \
+         *) echo "unsupported arch $arch"; exit 1 ;; esac \
+    && curl -fsSL -o /usr/local/bin/ttyd "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.$arch" \
+    && echo "$sha  /usr/local/bin/ttyd" | sha256sum -c - && chmod 755 /usr/local/bin/ttyd
+COPY container/firewall.sh /opt/firewall.sh
+COPY container/entrypoint-claude.sh /entrypoint.sh
+COPY container/claude-settings.json /opt/claude-settings.json
+RUN chmod 755 /opt/firewall.sh /entrypoint.sh && mkdir -p /app
+WORKDIR /app
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["serve"]

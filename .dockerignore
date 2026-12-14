@@ -1,0 +1,3 @@
+# Build context: only container/ is needed; never send mail data or secrets to the Docker daemon.
+*
+!container/

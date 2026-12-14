@@ -16,3 +16,12 @@ __pycache__/
 .venv/
 .vscode/
 *.swp
+
+# Safety backups made before the multi-account migration
+Maildir.bak*/
+config.bak*/
+
+# Per-run state, uploads, container secrets
+state/
+secrets/
+files/

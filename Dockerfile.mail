@@ -1,0 +1,10 @@
+# Mail container: sync (read-only IMAP), viewer, send. Holds the mail secrets (volume `secrets`).
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends iptables && rm -rf /var/lib/apt/lists/*
+COPY container/firewall.sh /opt/firewall.sh
+COPY container/entrypoint-mail.sh /entrypoint.sh
+RUN chmod 755 /opt/firewall.sh /entrypoint.sh
+WORKDIR /app
+ENV MAILTOOL_SECRETS_DIR=/secrets
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["serve", "--host", "0.0.0.0"]

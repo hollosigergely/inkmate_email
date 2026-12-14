@@ -1,0 +1,42 @@
+#!/bin/sh
+# Claude container entry: firewall (Anthropic only) -> prepare state as root -> drop all privileges.
+#   (no args) / serve   start ttyd with Claude Code inside tmux (what compose runs)
+#   set-token           save the token from `claude setup-token` (hidden prompt) into /claude-secrets
+#   anything else       run that command as the unprivileged user (e.g. bash, claude)
+set -eu
+: "${HOST_UID:=1000}" "${HOST_GID:=1000}"
+FW_ALLOW="${FW_ALLOW:-api.anthropic.com:443 console.anthropic.com:443 claude.ai:443 statsig.anthropic.com:443 platform.claude.com:443}"
+export FW_ALLOW
+/opt/firewall.sh start
+as_user() { setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$@"; }
+mkdir -p /home/claude /claude-secrets /run/ttyd
+chown "$HOST_UID:$HOST_GID" /home/claude /claude-secrets /run/ttyd
+as_user chmod 700 /claude-secrets
+as_user sh -c '[ -f /home/claude/.claude/settings.json ] || { mkdir -p /home/claude/.claude && cp /opt/claude-settings.json /home/claude/.claude/settings.json; }'
+
+drop() {
+  exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \
+    --no-new-privs env HOME=/home/claude PYTHONDONTWRITEBYTECODE=1 DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MAILTOOL_NO_SEND=1 TERM=xterm-256color \
+    ${TOKEN:+CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"} "$@"
+}
+TOKEN=""
+[ -s /claude-secrets/oauth-token ] && TOKEN=$(cat /claude-secrets/oauth-token)
+
+case "${1:-serve}" in
+  set-token)
+    printf 'Paste the token from `claude setup-token` (input hidden): '
+    stty -echo 2>/dev/null || true; read -r t; stty echo 2>/dev/null || true; echo
+    [ -n "$t" ] || { echo "Empty, nothing saved"; exit 1; }
+    printf '%s' "$t" | setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all \
+      --bounding-set=-all --no-new-privs sh -c 'umask 077; cat > /claude-secrets/oauth-token'
+    echo "Saved. Restart the stack: docker compose up -d claude" ;;
+  serve)
+    # random credential per start, shared (read-only) with the mail container which proxies /term/ for the viewer
+    cred="viewer:$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')"
+    as_user sh -c 'umask 077; printf "%s" "$1" > /run/ttyd/cred' sh "$cred"
+    cd /app
+    drop ttyd -p 7681 -i 0.0.0.0 -W -b /term --check-origin -c "$cred" \
+      tmux new-session -A -s claude -c /app claude ;;
+  *) cd /app; drop "$@" ;;
+esac

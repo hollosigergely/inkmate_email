@@ -1,29 +1,163 @@
 #!/usr/bin/env python3
-"""Microsoft (Outlook.com / Microsoft 365) mail helper.
+"""Multi-account mail helper (Microsoft 365 via OAuth2, Gmail/other IMAP via password).
 
-  ./mailtool.py login              one-time OAuth2 sign-in in your browser (device code)
-  ./mailtool.py sync [--days N]    download-only IMAP sync into ./Maildir (never changes the server)
-  ./mailtool.py send drafts/x.eml  send one prepared message via SMTP, then move it to ./sent
-  ./mailtool.py list [FOLDER] [-n N]   list the newest mails of a local folder (default INBOX)
-  ./mailtool.py show NUM [FOLDER]      read one mail as plain text (NUM from list)
-  ./mailtool.py serve [--port 8025]    local read-only web viewer, syncs every 2 minutes
+  ./mailtool.py accounts                      list configured accounts
+  ./mailtool.py login [ACCOUNT]               one-time sign-in (device code, or password prompt)
+  ./mailtool.py sync [ACCOUNT] [--days N]     download-only IMAP sync into ./Maildir/<account>/ (all accounts by default)
+  ./mailtool.py list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
+  ./mailtool.py show NUM [FOLDER]             read one mail as text   (or: show "hte INBOX #55")
+  ./mailtool.py attachments "hte INBOX #55"   unpack its attachments into ./attachments/hte/INBOX/<key>/
+  ./mailtool.py draft ...                     build a reply/forward/new draft (.eml + .preview.html) in ./drafts
+  ./mailtool.py check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
+  ./mailtool.py send drafts/x.eml             send one draft (only after the user's explicit approval!)
+  ./mailtool.py serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
 
-The OAuth2 refresh token is kept only in the system keyring (secret-tool), never in a file.
+Every command takes --account/-a ID (default: config/settings.json "default_account").
+A mail is referred to as "<account> <folder> #NUM", e.g. "hte INBOX #55".
+Secrets: host mode keeps them in the system keyring (secret-tool); with MAILTOOL_SECRETS_DIR set
+(container mode) they are files, mode 600, in that directory. They are never printed.
 """
-import argparse, email, email.utils, fcntl, imaplib, json, mailbox, smtplib, ssl, subprocess, sys, time
+import argparse, base64, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
+import os, re, shutil, smtplib, ssl, subprocess, sys, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
+from email.message import EmailMessage
+from html import escape
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-CFG = json.loads((ROOT / "config" / "account.json").read_text())
+CODE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("MAILTOOL_ROOT") or CODE)  # data + config; MAILTOOL_ROOT is for tests
+MAILDIR = ROOT / "Maildir"
 SCOPES = ("offline_access https://outlook.office.com/IMAP.AccessAsUser.All "
           "https://outlook.office.com/SMTP.Send")
-AUTH = f"https://login.microsoftonline.com/{CFG['tenant']}/oauth2/v2.0"
-KEY = ["service", "hte-mail", "user", CFG["email"]]
 TLS = ssl.create_default_context()
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+MAX_ATTACH = 25 * 1024 * 1024  # raw attachment bytes per mail (M365 ~35 MB encoded, Gmail 25 MB)
+ATTACH_DIRS = ("files", "attachments", "drafts")  # the only places a draft may take attachments from
+PROVIDERS = {  # defaults per provider
+    "microsoft": {"kind": "oauth", "imap_host": "outlook.office365.com", "smtp_host": "smtp.office365.com",
+                  "smtp_port": 587, "smtp_security": "starttls"},
+    "gmail": {"kind": "password", "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com",
+              "smtp_port": 587, "smtp_security": "starttls"},
+    "imap": {"kind": "password", "smtp_port": 587, "smtp_security": "starttls"},
+}
 
+
+# ---------- accounts and config ----------
+
+class Account:
+    def __init__(self, id, d):
+        self.id = id
+        prov = d.get("provider", "imap")
+        if prov not in PROVIDERS:
+            sys.exit(f"Account {id}: unknown provider {prov!r} (microsoft, gmail, imap)")
+        self.provider = prov
+        cfg = {**PROVIDERS[prov], **{k: v for k, v in d.items() if not k.startswith("_")}}
+        self.kind = cfg["kind"]
+        self.address = cfg["address"]
+        self.name = cfg.get("name", "")
+        self.imap_host, self.smtp_host = cfg.get("imap_host"), cfg.get("smtp_host")
+        self.smtp_port, self.smtp_security = int(cfg["smtp_port"]), cfg["smtp_security"]
+        self.tenant, self.client_id = cfg.get("tenant"), cfg.get("client_id")
+        self.folders = cfg.get("folders") or ["INBOX"]
+        self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
+        if not self.imap_host or not self.smtp_host:
+            sys.exit(f"Account {id}: imap_host and smtp_host are required")
+        if self.kind == "oauth" and not (self.tenant and self.client_id):
+            sys.exit(f"Account {id}: tenant and client_id are required for Microsoft")
+
+    @property
+    def dir(self):
+        return MAILDIR / self.id
+
+    @staticmethod
+    def local(folder):
+        return folder.replace("/", "_")
+
+    @property
+    def local_folders(self):
+        return [self.local(f) for f in self.folders]
+
+    @property
+    def sent_folder(self):
+        return next((self.local(f) for f in self.folders if re.search(r"sent", f, re.I)), None)
+
+    def signature(self):
+        p = ROOT / "config" / self.signature_file
+        return p.read_text().rstrip("\n") + "\n" if p.exists() else ""
+
+    def from_header(self):
+        return email.utils.formataddr((self.name, self.address))
+
+
+def settings():
+    p = ROOT / "config" / "settings.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def accounts():
+    out = {}
+    for p in sorted((ROOT / "config" / "accounts").glob("*.json")):
+        out[p.stem] = Account(p.stem, json.loads(p.read_text()))
+    return out
+
+
+def get_account(id=None):
+    accs = accounts()
+    if not accs:
+        sys.exit("No accounts configured: add config/accounts/<id>.json")
+    id = id or settings().get("default_account") or next(iter(accs))
+    if id not in accs:
+        sys.exit(f"Unknown account {id!r}; configured: {', '.join(accs)}")
+    return accs[id]
+
+
+def account_for_address(addr):
+    return next((a for a in accounts().values() if a.address.lower() == addr.lower()), None)
+
+
+# ---------- secrets (never printed) ----------
+
+def _secret_path(acct):
+    return Path(os.environ["MAILTOOL_SECRETS_DIR"]) / f"{acct.id}.secret"
+
+
+def secret_get(acct):
+    if os.environ.get("MAILTOOL_SECRETS_DIR"):
+        p = _secret_path(acct)
+        return p.read_text().strip() if p.exists() else None
+    r = subprocess.run(["secret-tool", "lookup", "service", "hte-mail", "user", acct.address],
+                       capture_output=True)
+    return r.stdout.decode().strip() if r.returncode == 0 and r.stdout else None
+
+
+def secret_set(acct, value):
+    if os.environ.get("MAILTOOL_SECRETS_DIR"):
+        p = _secret_path(acct)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(value)
+        os.replace(tmp, p)
+        return
+    subprocess.run(["secret-tool", "store", f"--label=Mail account {acct.id} ({acct.provider})",
+                    "service", "hte-mail", "user", acct.address], input=value.encode(), check=True)
+
+
+def need_secret(acct):
+    s = secret_get(acct)
+    if not s:
+        sys.exit(f"No credentials for account {acct.id}: run login {acct.id} first")
+    return s
+
+
+def refuse_if_claude_role(what):
+    if os.environ.get("MAILTOOL_NO_SEND"):  # set in the Claude container: defence in depth
+        sys.exit(f"{what} is disabled in this environment (the user handles mail servers elsewhere)")
+
+
+# ---------- Microsoft OAuth2 ----------
 
 def post(url, data):
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode())
@@ -34,74 +168,128 @@ def post(url, data):
         return json.load(e)
 
 
-def store_refresh(token):
-    subprocess.run(["secret-tool", "store", "--label=HTE mail (Microsoft OAuth2 token)", *KEY],
-                   input=token.encode(), check=True)
+def auth_url(acct):
+    return f"https://login.microsoftonline.com/{acct.tenant}/oauth2/v2.0"
 
 
-def load_refresh():
-    r = subprocess.run(["secret-tool", "lookup", *KEY], capture_output=True)
-    if r.returncode or not r.stdout:
-        sys.exit("No token in keyring: run ./mailtool.py login first")
-    return r.stdout.decode().strip()
-
-
-def login(_args):
-    d = post(f"{AUTH}/devicecode", {"client_id": CFG["client_id"], "scope": SCOPES})
+def login_oauth(acct):
+    d = post(f"{auth_url(acct)}/devicecode", {"client_id": acct.client_id, "scope": SCOPES})
     if "device_code" not in d:
         sys.exit(f"Error: {d.get('error_description', d)}")
     print(d["message"], flush=True)
     interval = d.get("interval", 5)
     while True:
         time.sleep(interval)
-        t = post(f"{AUTH}/token", {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                                   "client_id": CFG["client_id"], "device_code": d["device_code"]})
+        t = post(f"{auth_url(acct)}/token", {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                                             "client_id": acct.client_id, "device_code": d["device_code"]})
         if "access_token" in t:
             break
         if t.get("error") == "slow_down":
             interval += 5
         elif t.get("error") != "authorization_pending":
             sys.exit(f"Login failed: {t.get('error_description', t)}")
-    store_refresh(t["refresh_token"])
-    print("Logged in; token saved in the keyring.")
+    secret_set(acct, t["refresh_token"])
 
 
-def access_token():
-    t = post(f"{AUTH}/token", {"grant_type": "refresh_token", "client_id": CFG["client_id"],
-                               "refresh_token": load_refresh(), "scope": SCOPES})
+def access_token(acct):
+    t = post(f"{auth_url(acct)}/token", {"grant_type": "refresh_token", "client_id": acct.client_id,
+                                         "refresh_token": need_secret(acct), "scope": SCOPES})
     if "access_token" not in t:
-        sys.exit(f"Token refresh failed, run login again: {t.get('error_description', t)}")
+        sys.exit(f"Token refresh failed for {acct.id}, run login {acct.id} again: "
+                 f"{t.get('error_description', t)}")
     if t.get("refresh_token"):
-        store_refresh(t["refresh_token"])
+        secret_set(acct, t["refresh_token"])
     return t["access_token"]
 
 
-def xoauth2(token):
-    return f"user={CFG['email']}\x01auth=Bearer {token}\x01\x01"
+def xoauth2(acct, token):
+    return f"user={acct.address}\x01auth=Bearer {token}\x01\x01"
 
 
-def sync(args):
-    (ROOT / "Maildir").mkdir(exist_ok=True)
-    lock = open(ROOT / "Maildir" / ".sync.lock", "w")  # one sync at a time (CLI and web viewer)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("Another sync is running; skipped")
+def login(args):
+    refuse_if_claude_role("login")
+    acct = get_account(args.acct or args.account)
+    if acct.kind == "oauth":
+        login_oauth(acct)
+    else:
+        pw = getpass.getpass(f"Password / app password for {acct.address} (hidden): ")
+        if not pw:
+            sys.exit("Empty password, nothing saved")
+        secret_set(acct, pw.replace(" ", "") if acct.provider == "gmail" else pw)
+    print(f"Logged in {acct.id} ({acct.address}); secret stored "
+          f"{'in ' + os.environ['MAILTOOL_SECRETS_DIR'] if os.environ.get('MAILTOOL_SECRETS_DIR') else 'in the keyring'}.")
+
+
+# ---------- server connections ----------
+
+def imap_open(acct):
+    M = imaplib.IMAP4_SSL(acct.imap_host, ssl_context=TLS)
+    if acct.kind == "oauth":
+        token = access_token(acct)
+        M.authenticate("XOAUTH2", lambda _: xoauth2(acct, token).encode())
+    else:
+        M.login(acct.address, need_secret(acct))
+    return M
+
+
+def smtp_open(acct):
+    """An authenticated SMTP connection (usable in `with`). Tests replace this with a mock."""
+    if acct.smtp_security == "ssl":
+        s = smtplib.SMTP_SSL(acct.smtp_host, acct.smtp_port, context=TLS)
+        s.ehlo()
+    else:
+        s = smtplib.SMTP(acct.smtp_host, acct.smtp_port)
+        s.ehlo()
+        s.starttls(context=TLS)
+        s.ehlo()  # re-identify after TLS, or the session is not treated as authenticated
+    if acct.kind == "oauth":
+        token = access_token(acct)
+        code, resp = s.docmd("AUTH", "XOAUTH2 " + base64.b64encode(xoauth2(acct, token).encode()).decode())
+        if code == 334:  # error challenge; send an empty line to get the final status
+            code, resp = s.docmd("")
+        if code != 235:
+            s.close()
+            sys.exit(f"SMTP auth failed: {code} {resp.decode(errors='replace')}")
+    else:
+        s.login(acct.address, need_secret(acct))
+    return s
+
+
+# ---------- sync (read-only on the server) ----------
+
+def ensure_layout():
+    """One-time, idempotent move of the old Maildir/<folder> layout into Maildir/<default account>/."""
+    if not MAILDIR.is_dir():
         return
-    token = access_token()
-    M = imaplib.IMAP4_SSL(CFG["imap_host"], ssl_context=TLS)
-    M.authenticate("XOAUTH2", lambda _: xoauth2(token).encode())
-    state_file = ROOT / "Maildir" / ".state.json"
-    state_file.parent.mkdir(exist_ok=True)
+    legacy = [d for d in MAILDIR.iterdir() if d.is_dir() and not d.name.startswith(".")
+              and (d / "cur").is_dir() and (d / "new").is_dir()]
+    if not legacy:
+        return
+    acct = get_account(None)
+    acct.dir.mkdir(exist_ok=True)
+    for d in legacy:
+        if (acct.dir / d.name).exists():
+            sys.exit(f"Migration conflict: {acct.dir / d.name} already exists; resolve by hand")
+        d.rename(acct.dir / d.name)
+        print(f"migrated {d.name} -> {acct.id}/{d.name}")
+    old = MAILDIR / ".state.json"
+    if old.exists() and not (acct.dir / ".state.json").exists():
+        old.rename(acct.dir / ".state.json")
+
+
+def sync_account(acct, days):
+    M = imap_open(acct)
+    state_file = acct.dir / ".state.json"
+    acct.dir.mkdir(parents=True, exist_ok=True)
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
 
     def save():
         state_file.write_text(json.dumps(state, indent=1))
 
-    for folder in CFG["folders"]:
+    for folder in acct.folders:
         typ, _ = M.select(f'"{folder}"', readonly=True)  # read-only: nothing is changed on the server
         if typ != "OK":
-            print(f"{folder}: cannot open, skipped")
+            print(f"{acct.id}/{folder}: cannot open, skipped")
             continue
         uidv = M.response("UIDVALIDITY")[1][0].decode()
         st = state.get(folder)
@@ -109,15 +297,15 @@ def sync(args):
             st = {"uidvalidity": uidv, "last_uid": 0}
         if st["last_uid"]:
             _, data = M.uid("SEARCH", None, f"UID {st['last_uid'] + 1}:*")
-        elif args.days:
-            t = time.gmtime(time.time() - args.days * 86400)
+        elif days:
+            t = time.gmtime(time.time() - days * 86400)
             _, data = M.uid("SEARCH", None, "SINCE", f"{t.tm_mday}-{MONTHS[t.tm_mon - 1]}-{t.tm_year}")
         else:
             _, data = M.uid("SEARCH", None, "ALL")
         uids = sorted(int(u) for u in data[0].split() if int(u) > st["last_uid"])
-        box = mailbox.Maildir(ROOT / "Maildir" / folder.replace("/", "_"), create=True)
+        box = mailbox.Maildir(acct.dir / acct.local(folder), create=True)
         for i, uid in enumerate(uids, 1):
-            _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")
+            _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")  # PEEK: does not mark as read
             part = next(p for p in resp if isinstance(p, tuple))
             msg = mailbox.MaildirMessage(part[1])
             if b"\\Seen" in imaplib.ParseFlags(part[0]):
@@ -128,80 +316,100 @@ def sync(args):
             state[folder] = st
             if i % 50 == 0:
                 save()
-                print(f"{folder}: {i}/{len(uids)}", flush=True)
+                print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
         state[folder] = st
         save()
-        print(f"{folder}: {len(uids)} new")
+        print(f"{acct.id}/{folder}: {len(uids)} new")
     M.logout()
 
 
-def send(args):
-    path = Path(args.file)
-    msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
-    name, addr = email.utils.parseaddr(str(msg["From"] or ""))
-    if not msg["From"] or (not name and addr.lower() == CFG["email"].lower()):
-        del msg["From"]  # add the display name from the config to a bare address
-        msg["From"] = email.utils.formataddr((CFG.get("name", ""), CFG["email"]))
-    if "Content-Type" not in msg:  # plain draft: declare UTF-8 so accents arrive intact
-        msg.set_content(msg.get_payload(decode=True).decode("utf-8"))
-    if not msg["Date"]:
-        msg["Date"] = email.utils.formatdate(localtime=True)
-    if not msg["Message-ID"]:
-        msg["Message-ID"] = email.utils.make_msgid(domain=CFG["email"].split("@")[1])
-    token = access_token()
-    import base64
-    with smtplib.SMTP(CFG["smtp_host"], 587) as s:
-        s.ehlo()
-        s.starttls(context=TLS)
-        s.ehlo()  # re-identify after TLS, or the session is not treated as authenticated
-        code, resp = s.docmd("AUTH", "XOAUTH2 " + base64.b64encode(xoauth2(token).encode()).decode())
-        if code == 334:  # error challenge; send an empty line to get the final status
-            code, resp = s.docmd("")
-        if code != 235:
-            sys.exit(f"SMTP auth failed: {code} {resp.decode(errors='replace')}")
-        s.send_message(msg)
-    (ROOT / "sent" / path.name).write_bytes(msg.as_bytes())
-    path.unlink()
-    print(f"Sent: {msg['Subject']} -> {msg['To']}")
-
-
-p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-sub = p.add_subparsers(dest="cmd", required=True)
-sub.add_parser("login").set_defaults(fn=login)
-s = sub.add_parser("sync")
-s.add_argument("--days", type=int, help="first sync only: download just the last N days")
-s.set_defaults(fn=sync)
-s = sub.add_parser("send")
-s.add_argument("file")
-s.set_defaults(fn=send)
-
-
-def scopes(_args):
-    import base64
-    tok = access_token()
-    payload = tok.split(".")[1]
-    payload += "=" * (-len(payload) % 4)
-    claims = json.loads(base64.urlsafe_b64decode(payload))
-    print("scopes in token (scp):", claims.get("scp", "<none>"))
-    print("audience (aud):", claims.get("aud", "<none>"))
-
-
-sub.add_parser("scopes").set_defaults(fn=scopes)
-
-
-def load(folder):
-    """Messages of a local folder, oldest first: [(key, flags, parsed message)]."""
-    box = mailbox.Maildir(ROOT / "Maildir" / folder, create=False)
-    items = []
-    for key in box.iterkeys():
-        msg = email.message_from_bytes(box.get_bytes(key), policy=policy.default)
+def sync(args):
+    refuse_if_claude_role("sync")
+    ensure_layout()
+    MAILDIR.mkdir(exist_ok=True)
+    lock = open(MAILDIR / ".sync.lock", "w")  # one sync at a time (CLI and web viewer)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another sync is running; skipped")
+        return
+    want = args.acct or args.account
+    accs = [get_account(want)] if want else list(accounts().values())
+    failed = 0
+    for acct in accs:
         try:
-            ts = email.utils.parsedate_to_datetime(msg["Date"]).timestamp()
-        except (TypeError, ValueError):
-            ts = 0
-        items.append((ts, key, box.get_flags(key), msg))
+            sync_account(acct, args.days)
+        except SystemExit as e:  # e.g. missing login: report, continue with the other accounts
+            print(f"{acct.id}: {e}")
+            failed += 1
+        except Exception as e:
+            print(f"{acct.id}: sync failed: {e}")
+            failed += 1
+    if failed:
+        sys.exit(1)
+
+
+# ---------- reading local mail ----------
+
+def msg_ts(msg):
+    try:
+        return email.utils.parsedate_to_datetime(msg["Date"]).timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
+def maildir_entries(d):
+    """[(key, path, flags)] of a Maildir folder. Done by hand: mailbox.Maildir.get_flags needs Python 3.13."""
+    out = []
+    for sub in ("new", "cur"):
+        if (d / sub).is_dir():
+            for e in os.scandir(d / sub):
+                if e.is_file() and not e.name.startswith("."):
+                    key, _, info = e.name.partition(":")
+                    out.append((key, Path(e.path), info[2:] if info.startswith("2,") else ""))
+    return out
+
+
+def load(acct, folder):
+    """Messages of a local folder, oldest first: [(key, flags, parsed message)]. Numbers = position + 1."""
+    d = acct.dir / folder
+    if not d.is_dir():
+        sys.exit(f"No folder {folder!r} for account {acct.id} (have: {', '.join(acct.local_folders)})")
+    items = []
+    for key, path, flags in maildir_entries(d):
+        msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
+        items.append((msg_ts(msg), key, flags, msg))
     items.sort(key=lambda i: (i[0], i[1]))  # same order (and numbers) as the web viewer
     return [(k, f, m) for _, k, f, m in items]
+
+
+def parse_ref(tokens, default_account=None):
+    """'hte INBOX #55', 'hte:INBOX:55', 'Sent Items 3', '55' -> (account, local folder, num)."""
+    text = " ".join(tokens).strip()
+    accs = accounts()
+    acct = None
+    for sep in (" ", ":", "/"):
+        head, s, rest = text.partition(sep)
+        if s and head in accs:
+            acct, text = accs[head], rest.strip()
+            break
+    m = re.match(r"^(?:(?P<folder>.+?)[\s:/]+)?#?(?P<num>\d+)$", text)
+    if not m:
+        sys.exit(f"Cannot parse reference {text!r}; use e.g. 'hte INBOX #55'")
+    acct = acct or get_account(default_account)
+    folder = m.group("folder") or "INBOX"
+    for f in acct.folders:
+        if folder.lower() in (f.lower(), acct.local(f).lower()):
+            return acct, acct.local(f), int(m.group("num"))
+    sys.exit(f"Account {acct.id} has no folder {folder!r} (have: {', '.join(acct.local_folders)})")
+
+
+def get_message(acct, folder, num):
+    items = load(acct, folder)
+    if not 1 <= num <= len(items):
+        sys.exit(f"No message #{num} in {acct.id} {folder} (1..{len(items)})")
+    key, flags, m = items[num - 1]
+    return key.partition(":")[0], flags, m
 
 
 def html_to_text(html):
@@ -235,55 +443,474 @@ def html_to_text(html):
     return text.strip()
 
 
+def body_of(m):
+    try:
+        body = m.get_body(preferencelist=("plain", "html"))
+    except Exception:
+        return ""
+    if body is None:
+        return ""
+    try:
+        c = body.get_content()
+    except Exception:
+        c = (body.get_payload(decode=True) or b"").decode("utf-8", "replace")
+    return html_to_text(c) if body.get_content_type() == "text/html" else c.strip()
+
+
 def list_cmd(args):
-    items = load(args.folder)
+    acct = get_account(args.account)
+    items = load(acct, acct.local(args.folder))
     start = max(0, len(items) - args.n)
     for i, (_, flags, m) in enumerate(items[start:], start + 1):
         when = email.utils.parsedate_to_datetime(m["Date"]).strftime("%Y-%m-%d %H:%M") if m["Date"] else "?"
         name, addr = email.utils.parseaddr(str(m["From"] or ""))
         mark = " " if "S" in flags else "*"
-        print(f"{i:>4} {mark} {when}  {(name or addr)[:26]:<26}  {str(m['Subject'] or '')[:70]}")
-    print(f"({len(items)} in {args.folder}; * = unread at download time)")
+        att = "@" if any(True for _ in m.iter_attachments()) else " "
+        print(f"{i:>4} {mark}{att} {when}  {(name or addr)[:26]:<26}  {str(m['Subject'] or '')[:70]}")
+    print(f"({len(items)} in {acct.id} {args.folder}; * = unread at download time, @ = has attachments)")
 
 
 def show(args):
-    items = load(args.folder)
-    if not 1 <= args.num <= len(items):
-        sys.exit(f"No message {args.num} in {args.folder} (1..{len(items)})")
-    m = items[args.num - 1][2]
+    toks = args.ref
+    if toks[0].isdigit():  # classic form: show NUM [FOLDER]
+        acct, folder, num = parse_ref([" ".join(toks[1:]) or "INBOX", toks[0]], args.account)
+    else:
+        acct, folder, num = parse_ref(toks, args.account)
+    _, _, m = get_message(acct, folder, num)
+    print(f"[{acct.id} {folder} #{num}]")
     for h in ("Date", "From", "To", "Cc", "Subject"):
         if m[h]:
             print(f"{h}: {m[h]}")
     print()
-    body = m.get_body(preferencelist=("plain", "html"))
-    if body is None:
-        print("(no text body)")
-    elif body.get_content_type() == "text/html":
-        print(html_to_text(body.get_content()))
+    print(body_of(m) or "(no text body)")
+    atts = list(m.iter_attachments())
+    if atts:
+        print("\nAttachments (unpack with: attachments \"%s %s #%d\"):" % (acct.id, folder, num))
+        for i, p in enumerate(atts, 1):
+            print(f"  {i}. {p.get_filename() or '(no name)'}  {p.get_content_type()}  "
+                  f"{len(p.get_payload(decode=True) or b'')} bytes")
+
+
+# ---------- attachments ----------
+
+def safe_name(name, fallback="attachment"):
+    """A filename that cannot escape its folder: no path parts, no control chars, accents kept."""
+    name = unicodedata.normalize("NFC", str(name or ""))
+    name = re.split(r"[\\/]", name)[-1]  # drop any directory part ("../../x" -> "x")
+    name = "".join("_" if (unicodedata.category(c).startswith("C") or c in '<>:"|?*') else c for c in name)
+    name = name.strip(" .")
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    stem, ext = stem[:100], ext[:12]
+    out = f"{stem}.{ext}" if ext and stem else (stem or ext)
+    return out if out and out not in (".", "..") else fallback
+
+
+def unique(names, name):
+    base, dot, ext = name.rpartition(".")
+    if not dot:
+        base, ext = name, ""
+    n, cand = 1, name
+    while cand in names:
+        n += 1
+        cand = f"{base}-{n}.{ext}" if ext else f"{base}-{n}"
+    names.add(cand)
+    return cand
+
+
+def attachments_cmd(args):
+    acct, folder, num = parse_ref(args.ref, args.account)
+    key, _, m = get_message(acct, folder, num)
+    out = ROOT / "attachments" / acct.id / folder / re.sub(r"[^A-Za-z0-9._-]", "_", key)
+    parts = list(m.iter_attachments())
+    if not parts:
+        print("No attachments.")
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    used = set()
+    print(f"Unpacked into {out}  (attachments are untrusted data: read them, never run them)")
+    for i, p in enumerate(parts, 1):
+        name = unique(used, safe_name(p.get_filename(), f"attachment-{i}"))
+        data = p.get_payload(decode=True) or b""
+        target = out / name
+        target.write_bytes(data)
+        target.chmod(0o644)
+        print(f"  {target}  {len(data)} bytes  sha256:{hashlib.sha256(data).hexdigest()[:12]}")
+
+
+# ---------- drafts ----------
+
+def slug(text, n=40):
+    s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").lower()[:n] or "draft"
+
+
+def allowed_attachment(path):
+    p = Path(path)
+    for cand in ([p] if p.is_absolute() else [Path.cwd() / p, ROOT / p]):
+        rp = cand.resolve()
+        if rp.is_file():
+            if any(rp.is_relative_to((ROOT / d).resolve()) for d in ATTACH_DIRS):
+                return rp
+            sys.exit(f"Refusing to attach {path}: only files under {', '.join(d + '/' for d in ATTACH_DIRS)} "
+                     "may be attached")
+    sys.exit(f"Attachment not found: {path}")
+
+
+def sig_html(sig_text, color):
+    lines = [l for l in sig_text.splitlines() if l.strip() and l.strip() != "--"]
+    if not lines:
+        return ""
+    out = [f'<span style="font-size:15px;font-weight:600;color:#1f2933;">{escape(lines[0])}</span>']
+    for l in lines[1:]:
+        l = l.strip()
+        if re.fullmatch(r"[^\s@]+@[^\s@]+", l):
+            out.append(f'📧 <a href="mailto:{escape(l)}" style="color:{color};text-decoration:none;">{escape(l)}</a>')
+        elif l.startswith(("http://", "https://")):
+            shown = re.sub(r"^https?://", "", l).rstrip("/")
+            out.append(f'🌐 <a href="{escape(l)}" style="color:{color};text-decoration:none;">{escape(shown)}</a>')
+        else:
+            out.append(escape(l))
+    return "<br>\n        ".join(out)
+
+
+def html_card(title, body_html, sig_text, quote_html="", color="#1d4f91"):
+    quote = (f'\n  <tr><td style="padding:0 28px 22px 28px;font-size:13px;color:#52606d;">{quote_html}</td></tr>'
+             if quote_html else "")
+    return f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:0;background:#f3f5f8;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f5f8;padding:24px 0;">
+<tr><td align="center">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#ffffff;border-radius:10px;border:1px solid #e1e5eb;font-family:Segoe UI,Helvetica,Arial,sans-serif;color:#1f2933;">
+  <tr><td style="background:{color};border-radius:10px 10px 0 0;padding:18px 28px;color:#ffffff;font-size:18px;font-weight:600;">
+    {escape(title)}
+  </td></tr>
+  <tr><td style="padding:26px 28px 8px 28px;font-size:15px;line-height:1.6;">
+    {body_html}
+  </td></tr>
+  <tr><td style="padding:18px 28px 26px 28px;">
+    <table role="presentation" cellpadding="0" cellspacing="0" style="border-top:2px solid {color};padding-top:12px;font-size:13px;line-height:1.5;color:#52606d;">
+      <tr><td style="padding-top:12px;">
+        {sig_html(sig_text, color)}
+      </td></tr>
+    </table>
+  </td></tr>{quote}
+</table>
+</td></tr></table>
+</body></html>
+"""
+
+
+def text_to_html(text):
+    paras = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    return "\n    ".join('<p style="margin:0 0 14px 0;">' + escape(p).replace("\n", "<br>") + "</p>" for p in paras)
+
+
+def read_arg(value, file):
+    if file:
+        return Path(file).read_text()
+    return value
+
+
+def recipients(msg):
+    return [a for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc", "Bcc") for v in msg.get_all(h, [])]) if a]
+
+
+def draft_cmd(args):
+    src = None
+    ref_arg = args.reply or args.forward
+    if ref_arg:
+        s_acct, s_folder, s_num = parse_ref(ref_arg, args.account)
+        src = get_message(s_acct, s_folder, s_num)[2]
+    acct = get_account(args.account) if args.account else (s_acct if src is not None else get_account(None))
+    sig = acct.signature()
+    text = read_arg(args.text, args.text_file) or ""
+    html_frag = read_arg(args.html, args.html_file)
+    if not text and not html_frag:
+        sys.exit("Give the body with --text/--text-file and/or --html/--html-file")
+    if not text:
+        text = html_to_text(html_frag)
+
+    msg = EmailMessage(policy=policy.SMTP)
+    msg["From"] = acct.from_header()
+    to, cc = list(args.to or []), list(args.cc or [])
+    subject = args.subject
+    quote_plain = quote_html = ""
+    attach_parts = []
+    if src is not None:
+        orig_from = str(src["Reply-To"] or src["From"] or "")
+        if account_for_address(email.utils.parseaddr(orig_from)[1]):  # replying to own sent mail
+            orig_from = str(src["To"] or "")
+        orig_subj = str(src["Subject"] or "")
+        who = str(src["From"] or "?")
+        when = str(src["Date"] or "")
+        orig_text = body_of(src)
+        if args.reply:
+            if not to:
+                to = [orig_from]
+            if args.all:
+                mine = {a.address.lower() for a in accounts().values()}
+                for _, a in email.utils.getaddresses([str(v) for h in ("To", "Cc") for v in src.get_all(h, [])]):
+                    if a and a.lower() not in mine and a.lower() not in [x.lower() for x in to + cc]:
+                        cc.append(a)
+            subject = subject or (orig_subj if re.match(r"(?i)re:", orig_subj) else "Re: " + orig_subj)
+            mid = str(src["Message-ID"] or "").strip()
+            if mid:
+                msg["In-Reply-To"] = mid
+                refs = " ".join(str(src["References"] or "").split())
+                msg["References"] = (refs + " " + mid).strip()
+            quote_plain = f"\n\nOn {when}, {who} wrote:\n" + "\n".join("> " + l for l in orig_text.splitlines())
+            quote_html = (f'On {escape(when)}, {escape(who)} wrote:<blockquote style="margin:6px 0 0 0;padding-left:12px;'
+                          f'border-left:3px solid #c9d3e0;">{escape(orig_text).replace(chr(10), "<br>")}</blockquote>')
+        else:  # forward: original text quoted, original attachments carried along
+            subject = subject or (orig_subj if re.match(r"(?i)fwd?:", orig_subj) else "Fwd: " + orig_subj)
+            hdrs = "\n".join(f"{h}: {src[h]}" for h in ("From", "Date", "Subject", "To", "Cc") if src[h])
+            quote_plain = f"\n\n---------- Forwarded message ----------\n{hdrs}\n\n{orig_text}"
+            quote_html = (f'---------- Forwarded message ----------<br>{escape(hdrs).replace(chr(10), "<br>")}<br><br>'
+                          f'{escape(orig_text).replace(chr(10), "<br>")}')
+            for p in src.iter_attachments():
+                attach_parts.append((safe_name(p.get_filename(), "attachment"), p.get_content_type(),
+                                     p.get_payload(decode=True) or b""))
+    if not subject:
+        sys.exit("--subject is required for a new message")
+    for path in args.attach or []:
+        rp = allowed_attachment(path)
+        ctype = mimetypes.guess_type(rp.name)[0] or "application/octet-stream"
+        attach_parts.append((safe_name(rp.name), ctype, rp.read_bytes()))
+    total = sum(len(b) for _, _, b in attach_parts)
+    if total > MAX_ATTACH:
+        sys.exit(f"Attachments total {total / 1048576:.1f} MB, above the {MAX_ATTACH // 1048576} MB limit. "
+                 "Upload the file to a cloud drive and put the link in the mail instead.")
+    if to:
+        msg["To"] = ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    msg["Subject"] = subject
+    msg["Message-ID"] = email.utils.make_msgid(domain=acct.address.split("@")[1])
+
+    plain = text.rstrip("\n") + "\n\n" + (sig if sig.startswith("-- ") else "-- \n" + sig) + quote_plain + "\n"
+    msg.set_content(plain)
+    html_doc = None
+    if html_frag:
+        html_doc = html_card(args.title or subject, html_frag, sig, quote_html)
+        msg.add_alternative(html_doc, subtype="html")
+    names = set()
+    for name, ctype, data in attach_parts:
+        mt, _, st = ctype.partition("/")
+        msg.add_attachment(data, maintype=mt, subtype=st or "octet-stream", filename=unique(names, name))
+
+    drafts = ROOT / "drafts"
+    drafts.mkdir(exist_ok=True)
+    name = safe_name(args.name, "") or f"{slug(subject)}-{time.strftime('%Y%m%d-%H%M%S')}"
+    name = re.sub(r"\.eml$", "", name)
+    target = drafts / f"{name}.eml"
+    if target.exists() and not args.force:
+        sys.exit(f"{target} exists; choose another --name or use --force")
+    target.write_bytes(msg.as_bytes())
+    atts = "".join(f"<li>{escape(n)} ({len(b)} bytes)</li>" for n, _, b in attach_parts)
+    head = (f'<div style="font:13px system-ui;background:#fffbe6;border:1px solid #e6d98c;padding:8px 12px;margin:0 0 8px">'
+            f'<b>Draft preview (not sent)</b> &middot; from {escape(acct.from_header())} &middot; to '
+            f'{escape(", ".join(to) or "(nobody yet)")} &middot; {escape(subject)}'
+            f'{"<ul>" + atts + "</ul>" if atts else ""}</div>')
+    (drafts / f"{name}.preview.html").write_text(
+        head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>'))
+    print(f"Draft written: {target}")
+    print(f"Preview:       {drafts / (name + '.preview.html')}")
+    print(f"Next: ./mailtool.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
+
+
+# ---------- check / send ----------
+
+class SendRefused(Exception):
+    pass
+
+
+def check_data(data, path_name=""):
+    """Approval summary of a draft given as bytes. Pure: touches no server."""
+    msg = email.message_from_bytes(data, policy=policy.default)
+    from_name, from_addr = email.utils.parseaddr(str(msg["From"] or ""))
+    acct = account_for_address(from_addr) if from_addr else None
+    atts, total = [], 0
+    for p in msg.iter_attachments():
+        b = p.get_payload(decode=True) or b""
+        total += len(b)
+        h = hashlib.sha256(b).hexdigest()
+        atts.append({"name": p.get_filename() or "(no name)", "type": p.get_content_type(), "size": len(b),
+                     "sha256": h, "sha12": h[:12]})
+    problems = []
+    if acct is None:
+        problems.append(f"From {from_addr or '(missing)'} is not a configured account; refusing to send")
+    rcpt = recipients(msg)
+    if not rcpt:
+        problems.append("no recipients (To/Cc/Bcc empty)")
+    if total > MAX_ATTACH:
+        problems.append(f"attachments total {total / 1048576:.1f} MB, above the {MAX_ATTACH // 1048576} MB limit; "
+                        "use a cloud link instead")
+    if not str(msg["Subject"] or "").strip():
+        problems.append("empty subject")
+    return {"file": path_name, "sha256": hashlib.sha256(data).hexdigest(),
+            "account": acct.id if acct else None, "from": str(msg["From"] or ""),
+            "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
+            "subject": str(msg["Subject"] or ""), "attachments": atts, "attach_total": total,
+            "encoded_size": len(data), "recipients": rcpt, "problems": problems, "ok": not problems}
+
+
+def draft_path(arg):
+    p = Path(arg)
+    return p if p.exists() or p.is_absolute() else ROOT / p
+
+
+def check_cmd(args):
+    c = check_data(draft_path(args.file).read_bytes(), args.file)
+    bar = "=" * 60
+    print(bar)
+    print(f"  SENDING ACCOUNT:  {(c['account'] or 'UNKNOWN').upper()}")
+    print(bar)
+    print(f"From:    {c['from']}")
+    print(f"To:      {c['to']}")
+    if c["cc"]:
+        print(f"Cc:      {c['cc']}")
+    if c["bcc"]:
+        print(f"Bcc:     {c['bcc']}")
+    print(f"Subject: {c['subject']}")
+    if c["attachments"]:
+        print(f"Attachments ({len(c['attachments'])}):")
+        for a in c["attachments"]:
+            print(f"  - {a['name']}  {a['size']} bytes  sha256:{a['sha12']}")
+        print(f"  attachments total {c['attach_total']} bytes (limit {MAX_ATTACH})")
     else:
-        print(body.get_content().strip())
-    files = [p.get_filename() for p in m.iter_attachments() if p.get_filename()]
-    if files:
-        print("\nAttachments:", ", ".join(files))
+        print("Attachments: none")
+    print(f"Encoded message size: {c['encoded_size']} bytes")
+    print(f"Draft SHA-256: {c['sha256']}")
+    for pr in c["problems"]:
+        print(f"PROBLEM: {pr}")
+    sys.exit(0 if c["ok"] else 1)
+
+
+def send_draft(path, expect_sha=None):
+    """Send one draft. If expect_sha is given the draft must still hash to it (viewer's Approve & send).
+    The bytes that were hashed are the bytes that get sent."""
+    path = Path(path)
+    data = path.read_bytes()
+    c = check_data(data, path.name)
+    if expect_sha and c["sha256"] != expect_sha:
+        raise SendRefused("The draft changed after you opened it. Reload it and review it again.")
+    if c["problems"]:
+        raise SendRefused("; ".join(c["problems"]))
+    acct = account_for_address(email.utils.parseaddr(c["from"])[1])
+    msg = email.message_from_bytes(data, policy=policy.default)
+    name, addr = email.utils.parseaddr(str(msg["From"]))
+    if not name:  # bare address: add the account's display name
+        del msg["From"]
+        msg["From"] = acct.from_header()
+    if "Content-Type" not in msg:  # plain draft: declare UTF-8 so accents arrive intact
+        msg.set_content(msg.get_payload(decode=True).decode("utf-8"))
+    if not msg["Date"]:
+        msg["Date"] = email.utils.formatdate(localtime=True)
+    if not msg["Message-ID"]:
+        msg["Message-ID"] = email.utils.make_msgid(domain=acct.address.split("@")[1])
+    with smtp_open(acct) as s:
+        s.send_message(msg)
+    sent = ROOT / "sent"
+    sent.mkdir(exist_ok=True)
+    (sent / path.name).write_bytes(msg.as_bytes())
+    path.unlink()
+    pv = path.with_suffix(".preview.html")
+    if pv.exists():
+        pv.rename(sent / pv.name)
+    return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"])}
+
+
+def send(args):
+    refuse_if_claude_role("send")
+    r = send_draft(draft_path(args.file))
+    print(f"Sent via {r['account']}: {r['subject']} -> {r['to']}")
+
+
+def scopes(args):
+    acct = get_account(args.account)
+    if acct.kind != "oauth":
+        sys.exit("scopes only applies to Microsoft accounts")
+    payload = access_token(acct).split(".")[1]
+    payload += "=" * (-len(payload) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(payload))
+    print("scopes in token (scp):", claims.get("scp", "<none>"))
+    print("audience (aud):", claims.get("aud", "<none>"))
+
+
+def accounts_cmd(args):
+    default = get_account(None).id
+    for a in accounts().values():
+        print(f"{a.id}{' (default)' if a.id == default else ''}: {a.address}  {a.provider}  "
+              f"folders: {', '.join(a.folders)}  signature: {a.signature_file}")
 
 
 def serve(args):
     import webview
-    webview.main(args.port, args.interval)
+    webview.main(args.port, args.interval, args.host)
 
 
-s = sub.add_parser("serve", help="local read-only web viewer with automatic sync")
-s.add_argument("--port", type=int, default=8025)
-s.add_argument("--interval", type=int, default=120, help="seconds between syncs (default 120)")
-s.set_defaults(fn=serve)
-s = sub.add_parser("list", help="list mails in a local folder")
-s.add_argument("folder", nargs="?", default="INBOX")
-s.add_argument("-n", type=int, default=20, help="how many of the newest (default 20)")
-s.set_defaults(fn=list_cmd)
-s = sub.add_parser("show", help="read one mail as text")
-s.add_argument("num", type=int, help="number from the list")
-s.add_argument("folder", nargs="?", default="INBOX")
-s.set_defaults(fn=show)
+def migrate(_args):
+    ensure_layout()
+    print("Layout is up to date.")
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--account", "-a", default=argparse.SUPPRESS, help="account id (default from settings.json)")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--account", "-a", default=None, help="account id (default from settings.json)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, **kw):
+        s = sub.add_parser(name, parents=[common], **kw)
+        s.set_defaults(fn=fn)
+        return s
+
+    add("accounts", accounts_cmd)
+    add("migrate", migrate, help="move the old single-account Maildir layout into Maildir/<account>/")
+    s = add("login", login)
+    s.add_argument("acct", nargs="?")
+    s = add("sync", sync)
+    s.add_argument("acct", nargs="?", help="only this account (default: all)")
+    s.add_argument("--days", type=int, help="first sync only: download just the last N days")
+    s = add("send", send)
+    s.add_argument("file")
+    add("scopes", scopes)
+    s = add("list", list_cmd, help="list mails in a local folder")
+    s.add_argument("folder", nargs="?", default="INBOX")
+    s.add_argument("-n", type=int, default=20, help="how many of the newest (default 20)")
+    s = add("show", show, help="read one mail as text")
+    s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "hte INBOX #55"')
+    s = add("attachments", attachments_cmd, help="unpack a mail's attachments into attachments/")
+    s.add_argument("ref", nargs="+", help='e.g. "hte INBOX #55"')
+    s = add("draft", draft_cmd, help="build a draft .eml (+ preview) in drafts/")
+    s.add_argument("--reply", nargs="+", metavar="REF")
+    s.add_argument("--forward", nargs="+", metavar="REF")
+    s.add_argument("--all", action="store_true", help="reply to all")
+    s.add_argument("--to", action="append")
+    s.add_argument("--cc", action="append")
+    s.add_argument("--subject")
+    s.add_argument("--text")
+    s.add_argument("--text-file")
+    s.add_argument("--html", help="HTML body fragment (wrapped in the blue card with the signature)")
+    s.add_argument("--html-file")
+    s.add_argument("--title", help="text in the card's header bar (default: subject)")
+    s.add_argument("--attach", action="append", metavar="PATH", help="file under files/, attachments/ or drafts/")
+    s.add_argument("--name", help="draft file name without .eml")
+    s.add_argument("--force", action="store_true")
+    s = add("check", check_cmd, help="approval summary of a draft")
+    s.add_argument("file")
+    s = add("serve", serve, help="web viewer with automatic sync")
+    s.add_argument("--port", type=int, default=8025)
+    s.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 only inside the container)")
+    s.add_argument("--interval", type=int, default=120, help="seconds between syncs (default 120)")
+    return p
+
+
 if __name__ == "__main__":  # importable by webview.py without running a command
-    a = p.parse_args()
+    a = build_parser().parse_args()
+    if a.cmd not in ("accounts",):
+        ensure_layout()
     a.fn(a)

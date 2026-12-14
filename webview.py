@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Local, read-only web viewer for the downloaded mail. Start it with ./mailtool.py serve.
+"""Local web viewer for the downloaded mail of all accounts. Start it with ./mailtool.py serve.
 
-- Listens on 127.0.0.1 only and accepts only localhost Host headers.
+- Binds 127.0.0.1 by default (0.0.0.0 only inside the container, where compose publishes it on
+  127.0.0.1) and accepts only the allowed Host headers (DNS-rebinding protection).
 - Runs `mailtool.py sync` every --interval seconds (that sync is read-only on the server).
-- Never sends mail and never changes anything on the server; read/unread marks made in
-  the browser stay in the browser.
+- The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
+  of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
+- Read/unread marks made in the browser stay in the browser.
+- /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
-import email, email.utils, hashlib, json, os, re, subprocess, sys, threading, time
+import email, email.utils, hashlib, json, os, re, select, socket, subprocess, sys, threading, time
 from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,38 +18,42 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import mailtool
 
-ROOT = mailtool.ROOT
-MAILDIR = ROOT / "Maildir"
+ROOT, CODE = mailtool.ROOT, mailtool.CODE
 DRAFTS = "Drafts"
-FOLDERS = [f.replace("/", "_") for f in mailtool.CFG["folders"]]
-INDEX = ROOT / "web" / "index.html"
+INDEX = CODE / "web" / "index.html"
+MAX_UPLOAD = mailtool.MAX_ATTACH
 REMOTE = re.compile(r"""(?:src|background)\s*=\s*["']?\s*(?:https?:)?//|url\(\s*["']?\s*(?:https?:)?//""", re.I)
 URL = re.compile(r"https?://[^\s<>&\"']+")
+SEND_LOCK = threading.Lock()  # one send at a time: a double click cannot send twice
 
 _cache, _lock = {}, threading.Lock()
 
 
+def accts():
+    return mailtool.accounts()
+
+
+def acct_of(a):
+    try:
+        return accts()[a]
+    except KeyError:
+        raise KeyError(a)
+
+
 # ---------- reading the local folders ----------
 
-def files_of(folder):
+def files_of(a, folder):
     """[(key, path, flags)] of one folder, straight from disk. Keys match mailbox.Maildir's."""
     if folder == DRAFTS:
         return [(p.name, p, "S") for p in sorted((ROOT / "drafts").glob("*.eml"))]
-    if folder not in FOLDERS:
+    acct = acct_of(a)
+    if folder not in acct.local_folders:
         raise KeyError(folder)
-    out = []
-    for sub in ("new", "cur"):
-        d = MAILDIR / folder / sub
-        if d.is_dir():
-            for e in os.scandir(d):
-                if e.is_file() and not e.name.startswith("."):
-                    key, _, info = e.name.partition(":")
-                    out.append((key, Path(e.path), info[2:] if info.startswith("2,") else ""))
-    return out
+    return mailtool.maildir_entries(acct.dir / folder)
 
 
-def find(folder, key):
-    for k, p, f in files_of(folder):
+def find(a, folder, key):
+    for k, p, f in files_of(a, folder):
         if k == key:
             return p, f
     raise KeyError(key)
@@ -81,7 +88,7 @@ def body_text(m):
     return mailtool.html_to_text(c) if b.get_content_type() == "text/html" else c
 
 
-def summary(folder, key, path, flags):
+def summary(a, folder, key, path, flags):
     st = path.stat()
     ck = (str(path), st.st_mtime_ns)
     with _lock:
@@ -91,10 +98,7 @@ def summary(folder, key, path, flags):
          "unread": "S" not in flags, "att": False, "_text": ""}
     try:
         m = parse(path)
-        try:  # same date logic as mailtool.load, so the numbers match `show NUM`
-            s["ts"] = email.utils.parsedate_to_datetime(m["Date"]).timestamp()
-        except (TypeError, ValueError):
-            pass
+        s["ts"] = mailtool.msg_ts(m)  # same date logic as mailtool.load, so the numbers match `show NUM`
         if not s["ts"] and folder == DRAFTS:
             s["ts"] = st.st_mtime
         name, addr = email.utils.parseaddr(hdr(m, "From"))
@@ -112,22 +116,32 @@ def summary(folder, key, path, flags):
     return s
 
 
-def listing(folder, q=""):
+def numbered(a, folder):
     """Messages oldest first with their 1-based number (the same NUM as mailtool.py show)."""
-    items = sorted((summary(folder, k, p, f) for k, p, f in files_of(folder)),
+    items = sorted((summary(a, folder, k, p, f) for k, p, f in files_of(a, folder)),
                    key=lambda s: (s["ts"], s["key"]))
+    return [{**{k: v for k, v in s.items() if k != "_text"}, "num": n, "_text": s["_text"]}
+            for n, s in enumerate(items, 1)]
+
+
+def listing(a, folder, q=""):
     words = q.lower().split()
-    out = []
-    for n, s in enumerate(items, 1):
-        if all(w in s["_text"] for w in words):
-            out.append({**{k: v for k, v in s.items() if k != "_text"}, "num": n})
-    return out
+    if a == "*":  # all inboxes: every account's INBOX, merged by date
+        out = []
+        for acct in accts().values():
+            if "INBOX" in acct.local_folders:
+                out += [{**s, "account": acct.id, "folder": "INBOX"} for s in numbered(acct.id, "INBOX")]
+        out.sort(key=lambda s: (s["ts"], s["key"]))
+    else:
+        out = [{**s, "account": a, "folder": folder} for s in numbered(a, folder)]
+    return [{k: v for k, v in s.items() if k != "_text"} for s in out
+            if all(w in s["_text"] for w in words)]
 
 
-def message(folder, key):
-    path, flags = find(folder, key)
+def message(a, folder, key):
+    path, flags = find(a, folder, key)
     m = parse(path)
-    num = next(s["num"] for s in listing(folder) if s["key"] == key)
+    num = next((s["num"] for s in numbered(a, folder) if s["key"] == key), 0)
     atts = []
     for i, part in enumerate(m.iter_attachments()):
         atts.append({"i": i, "name": part.get_filename() or f"attachment-{i + 1}",
@@ -137,16 +151,19 @@ def message(folder, key):
     except Exception:
         b = None
     is_html = b is not None and b.get_content_type() == "text/html"
-    return {"key": key, "num": num, "folder": folder, "unread": "S" not in flags,
-            "headers": {h: hdr(m, h) for h in ("Subject", "From", "To", "Cc", "Date",
-                                                 "In-Reply-To") if hdr(m, h)},
-            "attachments": atts, "html": is_html,
-            "remote_images": bool(is_html and REMOTE.search(content(b)))}
+    out = {"key": key, "num": num, "account": a, "folder": folder, "unread": "S" not in flags,
+           "headers": {h: hdr(m, h) for h in ("Subject", "From", "To", "Cc", "Date", "In-Reply-To")
+                       if hdr(m, h)},
+           "attachments": atts, "html": is_html,
+           "remote_images": bool(is_html and REMOTE.search(content(b)))}
+    if folder == DRAFTS:
+        out["check"] = mailtool.check_data(path.read_bytes(), path.name)
+    return out
 
 
-def render(folder, key):
+def render(a, folder, key):
     """The message body as a standalone HTML document (served sandboxed, scripts off)."""
-    m = parse(find(folder, key)[0])
+    m = parse(find(a, folder, key)[0])
     try:
         b = m.get_body(preferencelist=("html", "plain"))
     except Exception:
@@ -156,7 +173,7 @@ def render(folder, key):
         return head + "<p><i>(no text body)</i></p>"
     if b.get_content_type() == "text/html":
         doc = re.sub(r"(?<=[\"'=(])\s*cid:([^\"'\s)>]+)",
-                     lambda x: f"/api/cid?f={quote(folder)}&k={quote(key)}&c={quote(x.group(1))}",
+                     lambda x: f"/api/cid?a={quote(a)}&f={quote(folder)}&k={quote(key)}&c={quote(x.group(1))}",
                      content(b), flags=re.I)
         return head + doc
     text = URL.sub(lambda x: f'<a href="{x.group(0)}">{x.group(0)}</a>', escape(content(b), quote=False))
@@ -164,8 +181,8 @@ def render(folder, key):
             'font:14px/1.55 system-ui,sans-serif;color:#1f2328">' + text + "</pre>")
 
 
-def part_bytes(folder, key, i=None, cid=None):
-    m = parse(find(folder, key)[0])
+def part_bytes(a, folder, key, i=None, cid=None):
+    m = parse(find(a, folder, key)[0])
     if i is not None:
         part = list(m.iter_attachments())[int(i)]
     else:
@@ -192,7 +209,7 @@ class Syncer:
     def run_once(self):
         self.st.update(running=True, next=None)
         try:
-            r = subprocess.run([sys.executable, str(ROOT / "mailtool.py"), "sync"], cwd=ROOT,
+            r = subprocess.run([sys.executable, str(CODE / "mailtool.py"), "sync"], cwd=ROOT,
                                capture_output=True, text=True, timeout=900)
             ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
         except subprocess.TimeoutExpired:
@@ -200,7 +217,7 @@ class Syncer:
         except Exception as e:
             ok, out = False, str(e)
         if not ok and "login" in out.lower():
-            out += "\n→ run ./mailtool.py login in a terminal"
+            out += "\n-> sign in: docker compose run --rm mail login <account>  (or ./mailtool.py login <account>)"
         self.st.update(running=False, last=time.time(), ok=ok, msg=out[-600:])
         print(time.strftime("%H:%M:%S"), "sync", "ok" if ok else "FAILED", "|",
               out.replace("\n", "; ")[:300], flush=True)
@@ -210,23 +227,68 @@ SYNC = None
 
 
 def state():
-    h, unread, drafts = hashlib.sha1(), {}, 0
-    for f in FOLDERS + [DRAFTS]:
-        fs = sorted(files_of(f), key=lambda x: x[0])
-        for k, p, fl in fs:
-            h.update(f"{f}/{p.name}/{p.stat().st_mtime_ns if f == DRAFTS else ''}\n".encode())
-        if f == DRAFTS:
-            drafts = len(fs)
-        else:
+    h, accounts_out, drafts = hashlib.sha1(), [], 0
+    for acct in accts().values():
+        unread = {}
+        for f in acct.local_folders:
+            try:
+                fs = sorted(files_of(acct.id, f), key=lambda x: x[0])
+            except KeyError:
+                fs = []
+            for k, p, fl in fs:
+                h.update(f"{acct.id}/{f}/{k}/{fl}\n".encode())
             unread[f] = [k for k, p, fl in fs if "S" not in fl]
-    return {"version": h.hexdigest(), "folders": FOLDERS, "unread": unread, "drafts": drafts,
-            "sync": SYNC.st, "now": time.time()}
+        accounts_out.append({"id": acct.id, "address": acct.address, "name": acct.name,
+                             "folders": acct.local_folders, "unread": unread})
+    dr = files_of("", DRAFTS)
+    drafts = len(dr)
+    for k, p, fl in dr:
+        h.update(f"drafts/{p.name}/{p.stat().st_mtime_ns}\n".encode())
+    files = sorted((ROOT / "files").glob("*")) if (ROOT / "files").is_dir() else []
+    for p in files:
+        h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
+    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts,
+            "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
+            "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("MAILTOOL_TTYD")),
+            "max_upload": MAX_UPLOAD}
+
+
+def write_current(a, folder, key):
+    """state/current.json: the mail open in the viewer, so "reply to this one" works."""
+    if folder == DRAFTS:
+        cur = {"kind": "draft", "draft": f"drafts/{key}"}
+        path, _ = find(a, folder, key)
+        cur["subject"] = hdr(parse(path), "Subject")
+    else:
+        msg = message(a, folder, key)
+        cur = {"kind": "mail", "account": a, "folder": folder, "num": msg["num"], "key": key,
+               "ref": f"{a} {folder} #{msg['num']}", "subject": msg["headers"].get("Subject", ""),
+               "from": msg["headers"].get("From", ""), "date": msg["headers"].get("Date", "")}
+    cur["opened"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    d = ROOT / "state"
+    d.mkdir(exist_ok=True)
+    tmp = d / ".current.tmp"
+    tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+    tmp.replace(d / "current.json")
+    return cur
 
 
 # ---------- HTTP ----------
 
 PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
-            "img-src 'self' data:; frame-src 'self'; frame-ancestors 'none'")
+            "img-src 'self' data:; frame-src 'self'; frame-ancestors 'none'; connect-src 'self'")
+
+
+def ttyd_target():
+    t = os.environ.get("MAILTOOL_TTYD", "")  # host:port of ttyd in the claude container
+    if not t:
+        return None
+    host, _, port = t.rpartition(":")
+    cred = ""
+    cf = os.environ.get("MAILTOOL_TTYD_CRED")
+    if cf and Path(cf).exists():
+        cred = Path(cf).read_text().strip()
+    return host, int(port), cred
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -253,24 +315,136 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def local(self):
-        # Only localhost Host headers: blocks DNS-rebinding pages from reading the mail.
+        # Only the allowed Host headers: blocks DNS-rebinding pages from reading the mail.
         return self.headers.get("Host", "") in self.server.hosts
 
-    def do_POST(self):
+    def origin_ok(self, required=False):
         origin = self.headers.get("Origin")
-        if not self.local() or (origin and urlsplit(origin).netloc not in self.server.hosts):
+        if required and not origin:
+            return False
+        return not origin or urlsplit(origin).netloc in self.server.hosts
+
+    def body_bytes(self, limit):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise OverflowError
+        return self.rfile.read(n)
+
+    # ----- terminal proxy (ttyd in the claude container) -----
+    def proxy_term(self):
+        t = ttyd_target()
+        if not t:
+            return self.reply(404, {"error": "terminal not configured"})
+        host, port, cred = t
+        if not self.origin_ok():
             return self.reply(403, {"error": "forbidden"})
-        if urlsplit(self.path).path == "/api/sync":
-            SYNC.wake.set()
-            return self.reply(200, {"ok": True})
+        try:
+            up = socket.create_connection((host, port), timeout=10)
+        except OSError as e:
+            return self.reply(502, f"Claude terminal is not reachable: {e}", "text/plain")
+        import base64
+        skip = {"authorization", "connection"}
+        upgrade = "upgrade" in self.headers.get("Connection", "").lower()
+        lines = [f"{self.command} {self.path} HTTP/1.1"]
+        lines += [f"{k}: {v}" for k, v in self.headers.items() if k.lower() not in skip]
+        lines.append("Connection: " + ("Upgrade" if upgrade else "close"))
+        if cred:
+            lines.append("Authorization: Basic " + base64.b64encode(cred.encode()).decode())
+        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            up.sendall(self.rfile.read(n))
+        self.close_connection = True
+        self.wfile.flush()
+        cli = self.connection
+        up.settimeout(None)
+        try:
+            socks = [cli, up]
+            while True:
+                r, _, _ = select.select(socks, [], [], 3600)
+                if not r:
+                    break
+                for s in r:
+                    data = s.recv(65536)
+                    if not data:
+                        return
+                    (up if s is cli else cli).sendall(data)
+        except OSError:
+            pass
+        finally:
+            up.close()
+
+    def do_POST(self):
+        u = urlsplit(self.path)
+        if not self.local() or not self.origin_ok():
+            return self.reply(403, {"error": "forbidden"})
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            if u.path == "/api/sync":
+                SYNC.wake.set()
+                return self.reply(200, {"ok": True})
+            if u.path == "/api/current":
+                d = json.loads(self.body_bytes(10000) or b"{}")
+                return self.reply(200, write_current(d.get("a", ""), d.get("f", ""), d.get("k", "")))
+            if u.path == "/api/upload":
+                return self.upload(q)
+            if u.path == "/api/send":
+                return self.approve_and_send()
+        except OverflowError:
+            return self.reply(413, {"error": "too large"})
+        except (KeyError, StopIteration, FileNotFoundError):
+            return self.reply(404, {"error": "not found"})
+        except Exception as e:
+            return self.reply(500, {"error": str(e)})
         self.reply(404, {"error": "not found"})
+
+    def upload(self, q):
+        # needs the custom header (forces a CORS preflight for foreign pages) and an Origin
+        if self.headers.get("X-Mail-Upload") != "1" or not self.origin_ok(required=True):
+            return self.reply(403, {"error": "forbidden"})
+        name = mailtool.safe_name(q.get("name"), "upload")
+        data = self.body_bytes(MAX_UPLOAD)
+        d = ROOT / "files"
+        d.mkdir(exist_ok=True)
+        name = mailtool.unique({p.name for p in d.iterdir()}, name)
+        (d / name).write_bytes(data)
+        (d / name).chmod(0o644)
+        self.reply(200, {"name": name, "size": len(data)})
+
+    def approve_and_send(self):
+        """D1: the browser sends the SHA-256 it was shown; the server sends only if the draft is identical."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10000) or b"{}")
+        key, sha = str(d.get("draft", "")), str(d.get("sha256", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return self.reply(400, {"error": "missing sha256"})
+        path, _ = find("", DRAFTS, key)  # KeyError -> 404 (e.g. already sent)
+        if not SEND_LOCK.acquire(blocking=False):
+            return self.reply(409, {"error": "another send is in progress"})
+        try:
+            try:
+                r = mailtool.send_draft(path, sha)
+            except mailtool.SendRefused as e:
+                return self.reply(409, {"error": str(e)})
+            except SystemExit as e:  # mailtool reports login/auth problems via sys.exit
+                return self.reply(502, {"error": str(e)})
+            except Exception as e:
+                return self.reply(502, {"error": f"send failed: {e}"})
+        finally:
+            SEND_LOCK.release()
+        print(time.strftime("%H:%M:%S"), "SENT via", r["account"], "|", r["subject"], flush=True)
+        self.reply(200, {"ok": True, **r})
 
     def do_GET(self):
         if not self.local():
             return self.reply(403, "forbidden", "text/plain")
         u = urlsplit(self.path)
+        if u.path.startswith("/term"):
+            return self.proxy_term()
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        f, k = q.get("f", ""), q.get("k", "")
+        a, f, k = q.get("a", ""), q.get("f", ""), q.get("k", "")
         try:
             if u.path == "/":
                 return self.reply(200, INDEX.read_text(), "text/html",
@@ -278,18 +452,18 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/state":
                 return self.reply(200, state())
             if u.path == "/api/list":
-                return self.reply(200, listing(f, q.get("q", ""))[::-1])
+                return self.reply(200, listing(a, f, q.get("q", ""))[::-1])
             if u.path == "/api/msg":
-                return self.reply(200, message(f, k))
+                return self.reply(200, message(a, f, k))
             if u.path == "/api/body":
                 host = f"http://{self.headers['Host']}"
                 remote = " https: http:" if q.get("images") == "1" else ""
                 csp = ("sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
                        f"style-src 'unsafe-inline'{remote}; font-src data:{remote}; "
                        f"img-src {host} data:{remote}")
-                return self.reply(200, render(f, k), "text/html", {"Content-Security-Policy": csp})
+                return self.reply(200, render(a, f, k), "text/html", {"Content-Security-Policy": csp})
             if u.path in ("/api/att", "/api/cid"):
-                part, data = part_bytes(f, k, q.get("i"), q.get("c"))
+                part, data = part_bytes(a, f, k, q.get("i"), q.get("c"))
                 ctype = part.get_content_type()
                 if u.path == "/api/cid" and ctype.startswith("image/") and ctype != "image/svg+xml":
                     return self.reply(200, data, ctype)
@@ -302,15 +476,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {"error": str(e)})
         self.reply(404, {"error": "not found"})
 
+    do_HEAD = do_GET
 
-def main(port=8025, interval=120):
+
+def main(port=8025, interval=120, host="127.0.0.1"):
     global SYNC
+    mailtool.ensure_layout()
     SYNC = Syncer(interval)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
-    srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    extra = os.environ.get("MAILTOOL_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker
+    srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *[h for h in extra.split(",") if h]}
     threading.Thread(target=SYNC.loop, daemon=True).start()
-    print(f"Mail viewer: http://localhost:{port}  (sync every {interval}s; Ctrl+C stops)", flush=True)
+    print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "
+          f"(sync every {interval}s; Ctrl+C stops)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
