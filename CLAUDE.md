@@ -5,7 +5,7 @@
   1. **In the viewer**: my click on **Approve & send** is the approval (the server sends only if the
      draft is byte-identical to the summary I was shown). This is the normal way.
   2. **On the host, in chat**: Claude may run `./inkmate.py send drafts/<file>.eml` only after showing me the final
-     draft (account, To, Cc, Subject, body, attachments) and I answered yes to that exact draft in this conversation.
+     draft (account, To, Cc, Bcc, Subject, body, attachments) and I answered yes to that exact draft in this conversation.
 - **Claude inside the Docker stack cannot send at all** (no credentials, no mail-server network, `send` disabled).
   After writing a draft it tells me to review it in the viewer's Drafts tab. It never claims a mail was sent.
 - One approval = one email. Approval never carries over to another email, to a changed draft (also a changed
@@ -25,7 +25,10 @@
 - Outlook / Microsoft 365 needs my own app registration: tenant (`organizations` or `common`) and a client ID, both asked
   for; no client ID is shipped. Gmail uses an app password; `imap` is any IMAP/SMTP server with a password.
 - Host mode: `<data>` is `./data` (git-ignored; override with `INKMATE_ROOT`). Docker stack: the `inkmate-data-ro` volume
-  (mail rw, Claude read-only: Claude sees accounts and signatures but cannot change them). Adding an account needs no
+  (mail rw, Claude read-only: Claude sees accounts and signatures but cannot change them) and the `inkmate-data-rw`
+  volume (drafts, attachments, `files/`: both rw). **Claude may create and edit files in `files/`** (e.g. a document
+  to attach) when I ask, but never deletes or overwrites my files unless I ask. `files/` can be a folder of my own
+  (`docker-compose.files.yml`, see README). Adding an account needs no
   image rebuild; the mail container's firewall picks up the new hosts within about 20 seconds.
 - Mail lives in `Maildir/<account>/<folder>/`; sync state in `Maildir/<account>/.state.json`. Each folder has an index
   (`.inkmate-index.json`: date, sender, subject, preview, search text per mail), so `list`/`show`/`draft` stay fast
@@ -49,14 +52,14 @@
   builds the `.eml` + `.preview.html` in `drafts/`.
 - `draft --update drafts/<file>.eml [changed options]`: change that draft in place (same file); when I ask to change a
   draft, update it, never create a new one. The viewer reloads an open draft when it changes. **I may have edited the
-  draft by hand in the viewer** (To, Cc, Subject, body text, attachments; autosaved into the same file), so
+  draft by hand in the viewer** (To, Cc, Bcc, Subject, body text, attachments; autosaved into the same file), so
   **re-read it first** (`check drafts/<file>.eml`, or show it) and build on what is there now, not on your last version.
   Options you do not pass are kept, including my hand edits. `--drop-attach NAME` leaves a forwarded attachment out.
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. **Only after my approval (see top).**
-- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Subject/body/attachments with
-  autosave, address suggestions from the downloaded mail in To/Cc, rendered preview, **Delete** (asks first) and an
+- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Bcc/Subject/body/attachments with
+  autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward start drafts, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-import.sh`, `./stack-backup.sh`, `./stack-restore.sh`. See

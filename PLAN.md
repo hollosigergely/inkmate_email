@@ -1,6 +1,8 @@
 # Plan: multiple accounts, attachments, and Claude inside the mail viewer
 
-Status: approved 2026-12-14; implemented 2026-12-14 (see "Implementation status" at the end). D1–D5 accepted as recommended; D6 deferred (accounts are added later, from the command line).
+Status: approved 2026-12-14; implemented 2026-12-14. D1–D5 accepted as recommended; D6 deferred (accounts are added later,
+from the command line). The architecture below is the **current** one; the phases after it are the original plan, and the
+"Implementation status" and "Follow-up" sections at the end record what was built and every later decision.
 
 ## Goal
 
@@ -17,23 +19,22 @@ docker compose up -d
 ┌─ mail ──────────────────────────────────┐    ┌─ claude ─────────────────────────────┐
 │ sync: every account, every 2 min,       │    │ Claude Code (your subscription),     │
 │   read-only IMAP                        │    │   shown in the viewer through ttyd   │
-│ viewer :8025 (+ Claude pane, upload)    │    │ inkmate list/show/attachments/      │
+│ viewer :8025 (+ Claude pane, upload)    │    │ inkmate list/show/attachments/       │
 │ send + "Approve & send" button          │    │   draft/check (no sync, no send)     │
 │ tokens/passwords: volume `secrets`      │    │ no tokens, no `secrets` volume       │
 │ network: mail servers + their login     │    │ network: Anthropic only (firewall)   │
 └─────────────────────────────────────────┘    └──────────────────────────────────────┘
- shared folders (host bind mounts, so they stay in this project folder):
-   Maildir/       mail: rw     claude: ro
-   files/         mail: rw     claude: ro    (your uploads for outgoing mail)
-   state/         mail: rw     claude: ro    (the mail open in the viewer)
-   drafts/        mail: rw     claude: rw
-   attachments/   mail: rw     claude: rw    (unpacked incoming attachments)
-   code+config    both: ro
-   sent/          mail only
+ named volumes (no bind mounts; the code is baked into the images):
+   inkmate-data-ro   maildir, sent, state, config (accounts, signatures)   mail: rw   claude: ro
+   inkmate-data-rw   drafts, attachments, files                            mail: rw   claude: rw
+   inkmate-secrets                                                         mail only
+   inkmate-claude-secrets, inkmate-claude-home                             claude only
+ optional: a folder of your own mounted as files/ in both (docker-compose.files.yml)
 ```
 
-Both containers run as your UID, read-only root filesystem, `cap_drop: ALL`,
-`no-new-privileges`, ports bound to 127.0.0.1 only.
+Both containers run as the fixed uid 10001, read-only root filesystem, `cap_drop: ALL`,
+`no-new-privileges`; only the viewer is published, on 127.0.0.1. (The first version of this plan used bind mounts of
+this project folder and your own uid; replaced by the self-contained stack, see the follow-ups.)
 
 ## Multiple accounts
 
@@ -185,7 +186,7 @@ draft blocks the button until reload); the open mail goes to `state/current.json
 **Phase 5 tests: partly done.** `tests/test_inkmate.py` (offline, mock SMTP) and `tests/stack_smoke.sh` (firewall, secrets,
 capabilities). Verified on a throw-away copy of the stack with fake accounts: example.com blocked and api.anthropic.com
 reachable from `claude`; `claude` cannot reach any mail host; `mail` reaches only its configured hosts; `claude` has no
-`/secrets`, uid 1000, empty capability set, read-only Maildir. Hash mismatch / wrong account / size limit / Hungarian and
+`/secrets`, an unprivileged uid (then 1000, now the fixed 10001), empty capability set, read-only Maildir. Hash mismatch / wrong account / size limit / Hungarian and
 `../../evil.txt` filenames covered by the unit tests. Still to do by hand (needs the user's logins and a real Claude):
 injection test with a hostile mail and PDF, a 20 MB attachment round trip, a test mail from each real account.
 
@@ -200,7 +201,7 @@ an error after the mail had gone out; now `shutil.move` and best-effort. Consequ
 
 ### Follow-up: volume layout (2026-12-14)
 Data volumes are now exactly `mail-data-ro` (maildir, sent, files, state; mail rw, claude read-only, so Claude may read sent/) and
-`mail-data-rw` (drafts, attachments; both rw), plus `secrets` (mail only), `claude-secrets` and `claude-home` (claude only). The `ttyd`
+`mail-data-rw` (drafts, attachments; both rw) (`files/` moved to the rw volume later, see the last follow-up), plus `secrets` (mail only), `claude-secrets` and `claude-home` (claude only). The `ttyd`
 volume is gone: the terminal credential is `mail-data-rw/.ttyd/cred` (mode 600). The mail entrypoint creates the subfolders; `claude`
 `depends_on` `mail` being healthy. Import/backup/restore operate on the two data volumes (secrets only with `--with-secrets`).
 
@@ -233,3 +234,37 @@ else escaped); a hand edit replaces Claude's HTML with the standard card. Each s
 file changed. Browser: no unsaved typing -> show the new version; unsaved typing or 409 -> "Claude changed this draft. Use Claude's
 version, or keep yours?". New: `draft --drop-attach NAME`, sidecar keys `forwarded`/`drop`. Tests: unit (`test_draft_edit_endpoint`,
 `test_marks_to_html`), the GreenMail e2e (hand edit then send), and `tests/browser_draft.mjs` (headless Chrome over the DevTools protocol).
+
+### Follow-up: daily-use features and decisions since (2026-12-14)
+Decisions (the user's intent; keep them):
+- **Approval stays absolute**: nothing is sent without the user's approval of that exact draft (viewer click, or a yes in
+  chat on the host). Bcc is shown in every approval summary and in the send dialog.
+- **Claude may create and edit files in `files/`** (moved to `inkmate-data-rw`; old uploads were moved once by the mail
+  entrypoint). Claude Code's permissions live in the image's managed settings (`/etc/claude-code/managed-settings.json`):
+  `inkmate send/sync/login/account add|remove` denied, edits in `files/` allowed.
+- `files/` can be **a folder of the user's own**, read-write for both containers (`docker-compose.files.yml`,
+  `INKMATE_FILES=...`; ACLs for uid 10001, see README). The entrypoints never change the owner of anything mounted below a volume.
+- **Drafts are plain text by default**; HTML (the house card) only when the user asks Claude for a styled mail. A draft
+  keeps its format when edited.
+- A changed draft is **updated in place** (`draft --update`, or the editor's autosave), never written as a new draft.
+- The UTF-8 locale in both images; bash is the terminal shell.
+
+Viewer features:
+- Mail: **New mail** (empty draft; asks the account when there are several), **Reply / Reply all / Forward** (start a
+  draft; an empty body blocks sending), slim two-row header with the buttons on the right.
+- Drafts: slim form, **Cc / Bcc on demand** (hidden while empty), **address suggestions** in To/Cc/Bcc from the
+  downloaded mail (index v2 stores From/To/Cc addresses; people the user wrote to rank first; accents ignored),
+  **Delete** (asks; asks again if Claude changed it meanwhile). The subject is saved exactly as typed in the editor.
+- Attachments: **PDF and images open in a new tab**, decided only from the file's first bytes (disguised HTML/SVG only
+  downloads), served with a no-script CSP, nosniff and no opener; a download arrow next to them.
+- Big mailboxes: a **per-folder index** (`.inkmate-index.json`; each mail parsed once; sync and viewer start keep it
+  current; Claude's read-only container only reads it; a newer index version is accepted by older code) and a
+  **virtual mail list** (only the visible rows are in the page). 4600 mails: `show` 8.5 s -> 0.3 s, selecting a mail
+  500 ms -> 40-80 ms, dragging a divider 250 ms -> 2 ms.
+
+Design preferences (the user's taste; keep when changing the UI):
+- Light, white theme (mint/cyan accent `#0b9a70`), sleek and modern; the Claude terminal pane stays dark.
+- Compact: small fonts (13 px body), tight list rows and headers; the mail content gets the space.
+- A quiet animated background (drifting envelopes, never distracting, paused in hidden tabs, off for reduced motion;
+  no on/off switch).
+- Movable dividers; the terminal pane can sit at the side or the bottom. Ink-drop favicon and app icon.

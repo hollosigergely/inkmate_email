@@ -1,14 +1,18 @@
 # Inkmate
 
 Inkmate downloads your mail (read-only IMAP) from several accounts, shows it in a local web viewer, and lets an AI
-assistant (Claude) read it and write reply drafts with attachments. **Claude never sends**: you read the draft summary in the
-viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you saw. No account is
-built in; you add your own.
+assistant (Claude) read it and write reply drafts with attachments. **Nothing is sent without your approval**: you read the
+draft summary in the viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you
+saw. Claude in the Docker stack cannot send at all; on the host it may run `send` only after you said yes in chat to that
+exact draft. No account is built in; you add your own.
 
 - Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
-- Drafts are editable in the viewer (To, Cc, Subject, body, attachments; autosave; Claude's concurrent changes are
-  detected and you choose whose version to keep). Drafts are plain text unless you ask Claude for a styled HTML mail. Reply / Reply all / Forward buttons on every mail.
-  PDF and image attachments open in a new tab.
+- Viewer: all accounts and "All inboxes", search, sync every 2 minutes, **New mail**, Reply / Reply all / Forward on every
+  mail, PDF and image attachments open in a new tab, upload into `files/`, and the Claude terminal beside or below.
+- Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments; autosave; address suggestions from your mail;
+  **Delete**). Claude's concurrent changes are detected and you choose whose version to keep. Drafts are plain text
+  unless you ask Claude for a styled HTML mail.
+- Stays fast with thousands of mails (a small index per folder; the mail list draws only the visible rows).
 - Python standard library only on the host. Optional Docker stack: mail container (sync, viewer, send, secrets) + Claude
   container (terminal in the viewer; no secrets, no send, network only to Anthropic).
 - Data (mail, drafts, accounts) stays on your machine: `./data` (git-ignored) in host mode, Docker volumes in the stack.
