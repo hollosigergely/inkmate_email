@@ -2,111 +2,255 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inkmate</title>
 <style>
-  :root { --blue:#1d4f91; --line:#e3e6eb; --muted:#6b7280; --sel:#e8f0fb; --bg:#f5f6f8; }
-  * { box-sizing:border-box; }
+  :root {
+    --bg1:#eef2f9; --bg2:#e5e9f3;
+    --pane:rgba(255,255,255,.76); --solid:#fff;
+    --line:rgba(15,23,42,.08); --line2:rgba(15,23,42,.15);
+    --text:#0f172a; --muted:#5b6578; --faint:#94a3b8;
+    --accent:#4157d8; --accent2:#7c3aed; --soft:rgba(65,87,216,.10);
+    --hover:rgba(15,23,42,.045); --ok:#16a34a; --bad:#c0261a; --warn:#fff6e0;
+    --shadow:0 1px 2px rgba(15,23,42,.04), 0 10px 30px rgba(15,23,42,.07);
+    --env:rgba(65,87,216,.16); --radius:14px; --gap:8px;
+    --nav-w:220px; --list-w:380px; --term-w:460px; --term-h:300px;
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg1:#0a0f1f; --bg2:#0e1430;
+      --pane:rgba(18,24,46,.74); --solid:#141b38;
+      --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.15);
+      --text:#e7eaf3; --muted:#9aa5bd; --faint:#6b7690;
+      --accent:#8ea2ff; --accent2:#b892ff; --soft:rgba(142,162,255,.14);
+      --hover:rgba(255,255,255,.045); --warn:rgba(250,204,21,.10);
+      --shadow:0 1px 2px rgba(0,0,0,.3), 0 12px 34px rgba(0,0,0,.35);
+      --env:rgba(142,162,255,.16); color-scheme:dark;
+    }
+  }
+  * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
+  [hidden] { display:none !important; }
   html, body { height:100%; margin:0; }
-  body { font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; color:#1f2328; background:var(--bg);
-         display:grid; grid-template-rows:auto 1fr; }
-  header { background:var(--blue); color:#fff; display:flex; align-items:center; gap:14px; padding:8px 14px; }
-  header h1 { font-size:16px; margin:0; font-weight:600; white-space:nowrap; }
-  #search { flex:1; max-width:520px; padding:6px 10px; border:0; border-radius:6px; font:inherit; }
-  #sync { font-size:12.5px; opacity:.92; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #sync.bad { background:#b42318; padding:3px 8px; border-radius:5px; opacity:1; }
-  header button { background:rgba(255,255,255,.16); color:#fff; border:0; border-radius:6px; padding:6px 10px;
-                  font:inherit; cursor:pointer; white-space:nowrap; }
-  header button:hover { background:rgba(255,255,255,.28); }
+  body { font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text);
+         display:flex; flex-direction:column; padding:0 var(--gap) var(--gap); overflow:hidden;
+         background:radial-gradient(1100px 600px at 8% -12%, rgba(99,102,241,.16), transparent 62%),
+                    radial-gradient(900px 520px at 108% 112%, rgba(168,85,247,.13), transparent 60%),
+                    linear-gradient(180deg, var(--bg1), var(--bg2)); }
+  button { font:inherit; color:inherit; }
+
+  /* ---------- ambient background: a few faint envelopes drifting up ---------- */
+  #bg { position:fixed; inset:0; z-index:0; pointer-events:none; overflow:hidden; }
+  #bg .env { position:absolute; bottom:-90px; left:var(--x); color:var(--env); opacity:var(--o);
+             animation:rise var(--d) linear var(--delay) infinite; will-change:transform; }
+  #bg .env svg { display:block; animation:sway var(--sd) ease-in-out infinite alternate; }
+  @keyframes rise { to { transform:translateY(calc(-100vh - 200px)); } }
+  @keyframes sway { from { transform:translateX(-22px) rotate(-9deg); } to { transform:translateX(22px) rotate(9deg); } }
+  body.paused #bg * { animation-play-state:paused; }
+  body.still #bg { display:none; }
+  @media (prefers-reduced-motion: reduce) { #bg { display:none; } }
+
+  /* ---------- top bar ---------- */
+  header { position:relative; z-index:1; display:flex; align-items:center; gap:8px; height:58px; padding:0 4px; flex:none; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:680; font-size:16.5px; letter-spacing:-.015em; margin-right:10px; }
+  .logo { width:32px; height:32px; border-radius:10px; display:grid; place-items:center; color:#fff;
+          background:linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow:0 6px 16px rgba(79,70,229,.32); }
+  .search { position:relative; display:flex; align-items:center; color:var(--faint); }
+  .search svg { position:absolute; left:12px; pointer-events:none; }
+  #search { width:min(460px, 34vw); padding:8px 14px 8px 36px; border-radius:999px; border:1px solid var(--line);
+            background:var(--pane); color:var(--text); font:inherit; outline:none; backdrop-filter:blur(14px);
+            transition:border-color .15s, box-shadow .15s; }
+  #search:focus { border-color:var(--accent); box-shadow:0 0 0 4px var(--soft); }
+  #search::placeholder { color:var(--faint); }
   .spacer { flex:1; }
-  main { display:grid; grid-template-columns:190px 400px 1fr; min-height:0; }
-  nav { background:#fff; border-right:1px solid var(--line); padding:10px 0; overflow:auto; }
-  nav a { display:flex; justify-content:space-between; padding:8px 16px; color:inherit; text-decoration:none; cursor:pointer; }
-  nav a:hover { background:#f2f4f7; }
-  nav a.on { background:var(--sel); color:var(--blue); font-weight:600; border-left:3px solid var(--blue); padding-left:13px; }
-  nav .n { background:var(--blue); color:#fff; border-radius:9px; padding:0 7px; font-size:12px; font-weight:600; }
-  nav .n.grey { background:#9aa3af; }
-  #list { background:#fff; border-right:1px solid var(--line); overflow:auto; }
-  #list .info { padding:10px 14px; color:var(--muted); font-size:12.5px; border-bottom:1px solid var(--line); }
-  .row { padding:9px 14px 10px 22px; border-bottom:1px solid var(--line); cursor:pointer; position:relative; }
-  .row:hover { background:#f7f9fc; }
-  .row.on { background:var(--sel); }
-  .row.unread::before { content:""; position:absolute; left:8px; top:15px; width:7px; height:7px; border-radius:50%; background:var(--blue); }
-  .row .top { display:flex; gap:8px; align-items:baseline; }
-  .row .who { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .row.unread .who, .row.unread .subj { font-weight:650; }
-  .row .when { color:var(--muted); font-size:12px; white-space:nowrap; }
-  .row .subj { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px; }
-  .row .snip { color:var(--muted); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px; }
-  .row .num { color:#9aa3af; font-size:11.5px; font-variant-numeric:tabular-nums; }
-  #reader { display:flex; flex-direction:column; min-width:0; min-height:0; }
-  #reader .empty { margin:auto; color:var(--muted); }
-  .head { background:#fff; border-bottom:1px solid var(--line); padding:14px 20px; }
-  .head h2 { margin:0 0 8px; font-size:18px; font-weight:600; }
+  #sync { display:inline-flex; align-items:center; gap:7px; font-size:12.5px; color:var(--muted); white-space:nowrap;
+          padding:5px 11px; border-radius:999px; border:1px solid var(--line); background:var(--pane); backdrop-filter:blur(14px); }
+  #sync::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 3px rgba(22,163,74,.16); }
+  #sync.run::before { background:var(--accent); animation:pulse 1.2s ease-in-out infinite; }
+  #sync.bad { color:var(--bad); border-color:rgba(192,38,26,.3); }
+  #sync.bad::before { background:var(--bad); box-shadow:0 0 0 3px rgba(192,38,26,.16); }
+  @keyframes pulse { 50% { opacity:.3; } }
+  .ibtn { display:inline-flex; align-items:center; gap:7px; height:36px; padding:0 13px; border-radius:11px; cursor:pointer;
+          border:1px solid var(--line); background:var(--pane); backdrop-filter:blur(14px); white-space:nowrap;
+          transition:background .15s, border-color .15s, color .15s, transform .1s; }
+  .ibtn:hover { background:var(--solid); border-color:var(--line2); }
+  .ibtn:active { transform:translateY(1px); }
+  .ibtn.icon { width:36px; padding:0; justify-content:center; }
+  .ibtn.off { color:var(--faint); }
+  .ibtn.primary { color:#fff; border-color:transparent; background:linear-gradient(135deg, var(--accent), var(--accent2));
+                  box-shadow:0 6px 16px rgba(79,70,229,.28); }
+  .ibtn.primary:hover { filter:brightness(1.07); }
+  .ibtn.primary.on { box-shadow:0 0 0 3px var(--soft), 0 6px 16px rgba(79,70,229,.28); }
+
+  /* ---------- layout: panes + draggable splitters ---------- */
+  #app { position:relative; z-index:1; flex:1; min-height:0; display:flex; }
+  #app.bottom { flex-direction:column; }
+  #work { flex:1; min-width:0; min-height:0; display:flex; }
+  .pane { background:var(--pane); border:1px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow);
+          backdrop-filter:blur(18px) saturate(1.15); min-width:0; min-height:0; overflow:hidden; }
+  #folders { width:var(--nav-w); flex:none; overflow:auto; padding:8px; }
+  #list { width:var(--list-w); flex:none; overflow:auto; }
+  #reader { flex:1; min-width:260px; display:flex; flex-direction:column; }
+  #termpane { display:none; flex:none; flex-direction:column; background:#0b0f1a; border-color:rgba(255,255,255,.07); }
+  #app.side #termpane { width:var(--term-w); }
+  #app.bottom #termpane { height:var(--term-h); }
+  #app.open #termpane { display:flex; }
+  .split { flex:none; width:var(--gap); position:relative; cursor:col-resize; touch-action:none; }
+  .split::after { content:""; position:absolute; left:50%; top:50%; width:3px; height:40px; border-radius:3px;
+                  transform:translate(-50%,-50%); background:transparent; transition:background .15s, height .15s; }
+  .split:hover::after, .split.active::after { background:var(--accent); height:64px; opacity:.55; }
+  #tsplit { display:none; }
+  #app.open #tsplit { display:block; }
+  #app.bottom #tsplit { width:auto; height:var(--gap); cursor:row-resize; }
+  #app.bottom #tsplit::after { width:40px; height:3px; }
+  #app.bottom #tsplit:hover::after, #app.bottom #tsplit.active::after { width:64px; height:3px; }
+  body.dragging, body.dragging * { user-select:none; }
+  body.dragging iframe { pointer-events:none; }
+  body.dragging.col { cursor:col-resize; } body.dragging.row { cursor:row-resize; }
+
+  /* ---------- Claude terminal pane ---------- */
+  .termbar { display:flex; align-items:center; gap:6px; height:40px; padding:0 6px 0 14px; flex:none;
+             color:#cbd5e1; font-size:12.5px; font-weight:600; border-bottom:1px solid rgba(255,255,255,.07); }
+  .termbar .live { width:7px; height:7px; border-radius:50%; background:#22c55e; box-shadow:0 0 0 3px rgba(34,197,94,.18); }
+  .termbar .t { flex:1; display:flex; align-items:center; gap:8px; }
+  .termbar .t small { color:#64748b; font-weight:500; }
+  .tbtn { width:30px; height:30px; display:grid; place-items:center; border:0; border-radius:8px; background:transparent;
+          color:#8b95a8; cursor:pointer; }
+  .tbtn:hover { background:rgba(255,255,255,.08); color:#fff; }
+  #term { flex:1; min-height:0; background:#000; }
+  #term iframe { display:block; width:100%; height:100%; border:0; }
+
+  /* ---------- navigation ---------- */
+  #folders a { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:9px; color:var(--text);
+               text-decoration:none; cursor:pointer; font-size:13.5px; transition:background .12s; }
+  #folders a svg { color:var(--faint); flex:none; }
+  #folders a:hover { background:var(--hover); }
+  #folders a.on { background:var(--soft); color:var(--accent); font-weight:600; }
+  #folders a.on svg { color:var(--accent); }
+  #folders .lbl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #folders .n { font-size:11.5px; font-weight:650; min-width:22px; text-align:center; padding:1px 7px; border-radius:999px;
+                background:var(--accent); color:#fff; }
+  #folders .n.grey { background:var(--line2); color:var(--muted); }
+  #folders .acct { padding:16px 10px 6px; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em;
+                   color:var(--faint); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #folders .acct b { display:block; color:var(--text); font-size:13px; text-transform:none; letter-spacing:0; }
+  #folders .acct span { text-transform:none; letter-spacing:0; font-weight:500; }
+  #folders .sub a { padding-left:16px; }
+
+  /* ---------- message list ---------- */
+  #list .info { position:sticky; top:0; z-index:1; padding:12px 16px; font-size:12px; font-weight:500; color:var(--muted);
+                border-bottom:1px solid var(--line); background:var(--pane); backdrop-filter:blur(18px); }
+  .row { position:relative; padding:11px 16px 12px 26px; border-bottom:1px solid var(--line); cursor:pointer; transition:background .12s; }
+  .row:hover { background:var(--hover); }
+  .row.on { background:var(--soft); }
+  .row.on::after { content:""; position:absolute; left:0; top:9px; bottom:9px; width:3px; border-radius:0 3px 3px 0; background:var(--accent); }
+  .row.unread::before { content:""; position:absolute; left:11px; top:17px; width:7px; height:7px; border-radius:50%;
+                        background:var(--accent); box-shadow:0 0 0 3px var(--soft); }
+  .row .top { display:flex; gap:8px; align-items:center; }
+  .row .who { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550; }
+  .row .when { color:var(--faint); font-size:12px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .row .num { color:var(--faint); font-size:11px; font-variant-numeric:tabular-nums; }
+  .row .clip { color:var(--faint); display:inline-flex; }
+  .row .subj { margin-top:2px; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .snip { margin-top:2px; color:var(--muted); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row.unread .who, .row.unread .subj { font-weight:680; }
+  .chip { font-size:10.5px; font-weight:650; background:var(--soft); color:var(--accent); border-radius:6px; padding:1px 7px; white-space:nowrap; }
+
+  /* ---------- reader ---------- */
+  #reader .empty { margin:auto; color:var(--faint); text-align:center; font-size:13.5px; padding-top:74px;
+                   background:no-repeat top center/56px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round' opacity='.55'%3E%3Cpath d='M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z'/%3E%3Cpath d='M22 6l-10 7L2 6'/%3E%3C/svg%3E"); }
+  .head { padding:20px 24px 14px; flex:none; }
+  .head h2 { margin:0 0 10px; font-size:20px; font-weight:680; letter-spacing:-.015em; line-height:1.3; }
   .head table { border-collapse:collapse; font-size:13px; }
   .head td { padding:1px 0; vertical-align:top; }
-  .head td:first-child { color:var(--muted); padding-right:10px; white-space:nowrap; }
-  .ref { margin-top:8px; font-size:12.5px; color:var(--muted); }
-  .ref code { background:#eef2f7; color:var(--blue); padding:1px 6px; border-radius:4px; cursor:pointer; }
-  .banner { padding:8px 20px; font-size:13px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:center; }
-  .banner.img { background:#fff8e6; }
-  .banner.draft { background:#eef4ff; color:#1d3f75; }
-  .banner button { font:inherit; font-size:12.5px; padding:3px 10px; border:1px solid #c9b77a; background:#fff; border-radius:5px; cursor:pointer; }
-  .atts { padding:8px 20px; background:#fff; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:8px; }
-  .atts a { font-size:12.5px; border:1px solid var(--line); border-radius:6px; padding:4px 10px; color:var(--blue); text-decoration:none; background:#fafbfc; }
-  .atts a:hover { border-color:var(--blue); }
-  iframe { flex:1; width:100%; border:0; background:#fff; }
-  #offline { display:none; position:fixed; bottom:14px; left:50%; transform:translateX(-50%); background:#b42318; color:#fff;
-             padding:8px 14px; border-radius:6px; font-size:13px; }
-  .toast { position:fixed; bottom:14px; right:14px; background:#1f2328; color:#fff; padding:8px 14px; border-radius:6px; font-size:13px; }
+  .head td:first-child { color:var(--faint); padding-right:14px; white-space:nowrap; }
+  .ref { margin-top:10px; font-size:12px; color:var(--muted); }
+  .ref code { background:var(--soft); color:var(--accent); padding:2px 8px; border-radius:6px; cursor:pointer;
+              font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .banner { margin:0 16px 10px; padding:9px 14px; border-radius:10px; font-size:13px; display:flex; gap:10px; align-items:center;
+            border:1px solid var(--line); flex:none; }
+  .banner.img { background:var(--warn); }
+  .banner.draft { background:var(--soft); color:var(--accent); }
+  .banner.stale { background:rgba(192,38,26,.08); color:var(--bad); }
+  .banner button { margin-left:auto; font-size:12.5px; padding:4px 12px; border:1px solid var(--line2); background:var(--solid);
+                   border-radius:999px; cursor:pointer; white-space:nowrap; }
+  .atts { padding:0 16px 10px; display:flex; flex-wrap:wrap; gap:8px; flex:none; }
+  .atts a { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; border:1px solid var(--line);
+            background:var(--solid); border-radius:999px; padding:5px 12px; color:var(--text); text-decoration:none; transition:border-color .15s, color .15s; }
+  .atts a svg { color:var(--faint); }
+  .atts a .sz { color:var(--faint); }
+  .atts a:hover { border-color:var(--accent); color:var(--accent); }
+  #reader > iframe { flex:1; min-height:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:10px; background:#fff; }
 
-  main { grid-template-columns:210px 400px 1fr; }
-  main.term { grid-template-columns:210px 340px 1fr 440px; }
-  nav .acct { padding:12px 16px 4px; font-size:11.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
-  nav .acct b { color:#1f2328; text-transform:none; letter-spacing:0; font-size:13px; display:block; }
-  nav .sub a { padding-left:26px; }
-  nav .sub a.on { padding-left:23px; }
-  .chip { font-size:11px; background:#eef2f7; color:var(--blue); border-radius:4px; padding:0 6px; margin-right:6px; white-space:nowrap; }
-  #term { display:none; border-left:1px solid var(--line); background:#000; min-width:0; }
-  main.term #term { display:block; }
-  #term iframe { width:100%; height:100%; border:0; }
-  .sumbox { background:#fff; border-bottom:1px solid var(--line); padding:12px 20px; font-size:13px; }
-  .sumbox .big { display:inline-block; background:var(--blue); color:#fff; font-size:20px; font-weight:700; letter-spacing:.04em;
-                 padding:4px 14px; border-radius:6px; margin-bottom:8px; text-transform:uppercase; }
-  .sumbox .big.bad { background:#b42318; }
-  .sumbox table { border-collapse:collapse; } .sumbox td { padding:1px 10px 1px 0; vertical-align:top; }
-  .sumbox td:first-child { color:var(--muted); }
-  .sumbox .prob { color:#b42318; font-weight:600; margin-top:6px; }
-  .sumbox .hash { color:var(--muted); font:11.5px ui-monospace,monospace; margin-top:6px; word-break:break-all; }
-  .sumbox .send { margin-top:10px; background:#1a7f37; color:#fff; border:0; border-radius:6px; padding:8px 16px; font:inherit; font-weight:600; cursor:pointer; }
-  .sumbox .send:disabled { background:#9aa3af; cursor:not-allowed; }
-  .banner.stale { background:#fdecea; color:#912018; }
-  dialog { border:0; border-radius:10px; padding:20px 24px; max-width:560px; box-shadow:0 10px 40px rgba(0,0,0,.35); }
-  dialog::backdrop { background:rgba(0,0,0,.45); }
-  dialog h3 { margin:0 0 10px; } dialog pre { background:#f5f6f8; padding:10px; border-radius:6px; white-space:pre-wrap; font:12.5px/1.45 ui-monospace,monospace; }
-  dialog .btns { display:flex; gap:10px; justify-content:flex-end; margin-top:14px; }
-  dialog button { font:inherit; padding:7px 16px; border-radius:6px; border:1px solid #c5ccd6; background:#fff; cursor:pointer; }
-  dialog button.go { background:#1a7f37; color:#fff; border-color:#1a7f37; font-weight:600; }
-  #drop { display:none; position:fixed; inset:0; background:rgba(29,79,145,.85); color:#fff; font-size:26px; align-items:center; justify-content:center; z-index:9; }
+  /* ---------- draft approval summary ---------- */
+  .sumbox { margin:0 16px 10px; padding:14px 16px; border-radius:12px; background:var(--solid); border:1px solid var(--line); font-size:13px; flex:none; }
+  .sumbox .big { display:inline-block; color:#fff; font-size:17px; font-weight:720; letter-spacing:.03em; text-transform:uppercase;
+                 padding:6px 14px; border-radius:9px; margin-bottom:10px; background:linear-gradient(135deg, var(--accent), var(--accent2)); }
+  .sumbox .big.bad { background:var(--bad); }
+  .sumbox table { border-collapse:collapse; } .sumbox td { padding:1px 12px 1px 0; vertical-align:top; }
+  .sumbox td:first-child { color:var(--faint); }
+  .sumbox .muted { color:var(--muted); margin-top:6px; }
+  .sumbox .prob { color:var(--bad); font-weight:600; margin-top:6px; }
+  .sumbox .hash { color:var(--faint); font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace; margin-top:8px; word-break:break-all; }
+  .sumbox .send { display:inline-flex; align-items:center; gap:7px; margin-top:12px; color:#fff; border:0; border-radius:10px;
+                  padding:9px 18px; font-weight:650; cursor:pointer; background:linear-gradient(180deg, #22a559, #15803d);
+                  box-shadow:0 6px 16px rgba(21,128,61,.28); }
+  .sumbox .send:hover { filter:brightness(1.06); }
+  .sumbox .send:disabled { background:var(--line2); color:var(--faint); box-shadow:none; cursor:not-allowed; filter:none; }
+
+  /* ---------- dialog, toasts, overlays ---------- */
+  dialog { border:1px solid var(--line); border-radius:16px; padding:22px 24px; max-width:560px; color:var(--text);
+           background:var(--solid); box-shadow:0 24px 70px rgba(15,23,42,.35); }
+  dialog::backdrop { background:rgba(15,23,42,.38); backdrop-filter:blur(3px); }
+  dialog h3 { margin:0 0 12px; font-size:17px; }
+  dialog pre { background:var(--hover); border:1px solid var(--line); padding:10px 12px; border-radius:10px; white-space:pre-wrap;
+               font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  dialog .btns { display:flex; gap:10px; justify-content:flex-end; margin-top:16px; }
+  dialog button { padding:8px 16px; border-radius:10px; border:1px solid var(--line2); background:var(--solid); cursor:pointer; }
+  dialog button.go { background:linear-gradient(180deg, #22a559, #15803d); color:#fff; border-color:transparent; font-weight:650; }
+  .toast { position:fixed; z-index:20; bottom:18px; right:18px; background:rgba(15,23,42,.92); color:#fff; padding:10px 16px;
+           border-radius:12px; font-size:13px; box-shadow:0 12px 30px rgba(15,23,42,.3); animation:pop .18s ease-out; }
+  @keyframes pop { from { opacity:0; transform:translateY(6px); } }
+  #offline { display:none; position:fixed; z-index:20; bottom:18px; left:50%; transform:translateX(-50%); background:var(--bad);
+             color:#fff; padding:10px 16px; border-radius:12px; font-size:13px; box-shadow:0 12px 30px rgba(0,0,0,.25); }
+  #drop { display:none; position:fixed; z-index:30; inset:12px; border-radius:20px; border:2px dashed rgba(255,255,255,.7);
+          background:rgba(65,87,216,.78); backdrop-filter:blur(6px); color:#fff; font-size:24px; font-weight:650;
+          align-items:center; justify-content:center; }
 </style>
 </head>
 <body>
+<div id="bg" aria-hidden="true"></div>
 <header>
-  <h1>✉ Inkmate</h1>
-  <input id="search" type="search" placeholder="Search this folder  ( / )" autocomplete="off">
+  <div class="brand"><span class="logo" data-icon="mail"></span>Inkmate</div>
+  <label class="search"><span data-icon="search"></span>
+    <input id="search" type="search" placeholder="Search this folder   /" autocomplete="off"></label>
   <span class="spacer"></span>
   <span id="sync">…</span>
-  <button id="upload" title="Upload a file for outgoing mail (goes to files/)">⬆ Upload</button>
+  <button id="upload" class="ibtn" data-icon="upload" title="Upload a file for outgoing mail (goes to files/)">Upload</button>
   <input id="pick" type="file" multiple hidden>
-  <button id="claude" title="Claude terminal" hidden>🤖 Claude</button>
-  <button id="syncnow" title="Download new mail now (read-only)">⟳ Sync now</button>
-  <button id="bell" title="Desktop notification on new mail">🔔</button>
+  <button id="syncnow" class="ibtn" data-icon="sync" title="Download new mail now (read-only)">Sync</button>
+  <button id="bell" class="ibtn icon" data-icon="bell" title="Desktop notification on new mail"></button>
+  <button id="bgtoggle" class="ibtn icon" data-icon="sparkle" title="Background animation on/off"></button>
+  <button id="claude" class="ibtn primary" data-icon="terminal" title="Claude terminal" hidden>Claude</button>
 </header>
-<main>
-  <nav id="folders"></nav>
-  <section id="list"></section>
-  <section id="reader"><div class="empty">Select a message</div></section>
-  <section id="term"></section>
-</main>
+<div id="app" class="side">
+  <div id="work">
+    <nav id="folders" class="pane"></nav>
+    <div class="split" data-k="nav" title="Drag to resize · double-click to reset"></div>
+    <section id="list" class="pane"></section>
+    <div class="split" data-k="list" title="Drag to resize · double-click to reset"></div>
+    <section id="reader" class="pane"><div class="empty">Select a message</div></section>
+  </div>
+  <div class="split" id="tsplit" data-k="term" title="Drag to resize · double-click to reset"></div>
+  <section id="termpane" class="pane">
+    <div class="termbar">
+      <span class="t"><span class="live"></span>Claude <small>terminal</small></span>
+      <button class="tbtn" id="torient" title="Move the terminal to the bottom"></button>
+      <button class="tbtn" id="tclose" title="Close the terminal pane"></button>
+    </div>
+    <div id="term"></div>
+  </section>
+</div>
 <div id="drop">Drop files to upload to files/</div>
 <dialog id="dlg"></dialog>
 <div id="offline">Viewer server is not reachable. Is the viewer (<b>docker compose up</b> or <b>./inkmate.py serve</b>) running?</div>
@@ -120,6 +264,34 @@ const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const label = f => f === "INBOX" ? "Inbox" : f.replace(/^\[Gmail\]_/, "");
 const rk = (a, f, k) => `${a}/${f}/${k}`;
+
+/* ---------- line icons (stroke, currentColor) ---------- */
+const ICONS = {
+  mail: ["M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z", "M22 6l-10 7L2 6"],
+  inbox: ["M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"],
+  all: ["M12 2 2 7l10 5 10-5-10-5z", "M2 17l10 5 10-5", "M2 12l10 5 10-5"],
+  sent: ["M22 2 11 13", "M22 2 15 22 11 13 2 9 22 2z"],
+  draft: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"],
+  files: ["M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"],
+  clip: ["M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"],
+  search: ["M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "M21 21l-4.35-4.35"],
+  sync: ["M23 4v6h-6", "M1 20v-6h6", "M3.51 9a9 9 0 0 1 14.85-3.36L23 10", "M1 14l4.64 4.36A9 9 0 0 0 20.49 15"],
+  upload: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M17 8l-5-5-5 5", "M12 3v12"],
+  bell: ["M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9", "M13.73 21a2 2 0 0 1-3.46 0"],
+  sparkle: ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z", "M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7z"],
+  terminal: ["M4 17l6-6-6-6", "M12 19h8"],
+  side: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M15 3v18"],
+  bottom: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 15h18"],
+  x: ["M18 6 6 18", "M6 6l12 12"],
+  check: ["M20 6 9 17l-5-5"],
+};
+function icon(name, size = 16, sw = 1.8) {
+  const t = document.createElement("template");
+  t.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" ` +
+    `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name].map(d => `<path d="${d}"/>`).join("")}</svg>`;
+  return t.content.firstChild;
+}
+document.querySelectorAll("[data-icon]").forEach(e => e.prepend(icon(e.dataset.icon, e.classList.contains("logo") ? 18 : 16)));
 
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);
@@ -152,31 +324,108 @@ function toast(msg, ms = 2200) {
   document.body.append(t); setTimeout(() => t.remove(), ms);
 }
 
+/* ---------- ambient background ---------- */
+function buildBg() {
+  const bg = $("bg"), r = (a, b) => a + Math.random() * (b - a);
+  for (let i = 0; i < 13; i++) {
+    const d = r(55, 120), s = Math.round(r(16, 44));
+    const e = el("span", { class: "env" }, icon("mail", s, 1.4));
+    for (const [k, v] of [["--x", r(0, 98) + "%"], ["--d", d + "s"], ["--delay", -r(0, d) + "s"], ["--sd", r(7, 14) + "s"], ["--o", r(.45, 1)]])
+      e.style.setProperty(k, v);
+    bg.append(e);
+  }
+}
+function bgState() {
+  const off = localStorage.getItem("bg") === "off";
+  document.body.classList.toggle("still", off);
+  $("bgtoggle").classList.toggle("off", off);
+}
+$("bgtoggle").onclick = () => { localStorage.setItem("bg", localStorage.getItem("bg") === "off" ? "on" : "off"); bgState(); };
+document.addEventListener("visibilitychange", () => document.body.classList.toggle("paused", document.hidden));
+
+/* ---------- layout: sizes, terminal position, splitters ---------- */
+const DEF = { nav: 220, list: 380, termW: 460, termH: 300, orient: "side", open: false };
+const L = { ...DEF, ...JSON.parse(localStorage.getItem("layout") || "{}") };
+const saveLayout = () => localStorage.setItem("layout", JSON.stringify(L));
+function applyLayout() {
+  const app = $("app"), st = app.style;
+  st.setProperty("--nav-w", L.nav + "px"); st.setProperty("--list-w", L.list + "px");
+  st.setProperty("--term-w", L.termW + "px"); st.setProperty("--term-h", L.termH + "px");
+  app.classList.toggle("side", L.orient === "side"); app.classList.toggle("bottom", L.orient === "bottom");
+  const next = L.orient === "side" ? "bottom" : "side";
+  $("torient").replaceChildren(icon(next, 15)); $("torient").title = `Move the terminal to the ${next === "side" ? "right side" : "bottom"}`;
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function maxFor(k) {  // keep at least ~300px for the reader
+  const W = innerWidth, H = innerHeight, term = L.open && L.orient === "side" ? L.termW : 0;
+  if (k === "nav") return clamp(W - L.list - term - 340, 160, 420);
+  if (k === "list") return clamp(W - L.nav - term - 340, 240, 800);
+  if (k === "termW") return clamp(W - L.nav - L.list - 340, 300, W * .8);
+  return H * .8;  // termH
+}
+document.querySelectorAll(".split").forEach(sp => {
+  sp.addEventListener("pointerdown", e => {
+    e.preventDefault(); sp.setPointerCapture(e.pointerId);
+    const kind = sp.dataset.k === "term" ? (L.orient === "side" ? "termW" : "termH") : sp.dataset.k;
+    const row = kind === "termH", start = { x: e.clientX, y: e.clientY, v: L[kind] };
+    document.body.classList.add("dragging", row ? "row" : "col"); sp.classList.add("active");
+    const move = ev => {
+      const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+      const v = kind === "termW" ? start.v - dx : kind === "termH" ? start.v - dy : start.v + dx;
+      L[kind] = Math.round(clamp(v, kind === "termH" ? 140 : kind === "nav" ? 160 : kind === "list" ? 240 : 300, maxFor(kind)));
+      applyLayout();
+    };
+    const up = () => {
+      sp.removeEventListener("pointermove", move); sp.removeEventListener("pointerup", up); sp.removeEventListener("pointercancel", up);
+      document.body.classList.remove("dragging", "row", "col"); sp.classList.remove("active"); saveLayout();
+    };
+    sp.addEventListener("pointermove", move); sp.addEventListener("pointerup", up); sp.addEventListener("pointercancel", up);
+  });
+  sp.addEventListener("dblclick", () => {
+    const kind = sp.dataset.k === "term" ? (L.orient === "side" ? "termW" : "termH") : sp.dataset.k;
+    L[kind] = DEF[kind]; applyLayout(); saveLayout();
+  });
+});
+addEventListener("resize", () => {
+  for (const k of ["termW", "list", "nav"]) L[k] = Math.round(clamp(L[k], 0, maxFor(k)));
+  applyLayout();
+});
+
+/* ---------- Claude terminal pane ---------- */
+function setTerm(open) {
+  L.open = open; saveLayout();
+  $("app").classList.toggle("open", open); $("claude").classList.toggle("on", open);
+  if (open && !$("term").firstChild) $("term").append(el("iframe", { src: "/term/", title: "Claude terminal" }));
+}
+$("claude").onclick = () => setTerm(!L.open);
+$("tclose").append(icon("x", 15)); $("tclose").onclick = () => setTerm(false);
+$("torient").onclick = () => { L.orient = L.orient === "side" ? "bottom" : "side"; applyLayout(); saveLayout(); };
+
 /* ---------- navigation, title, sync status ---------- */
 function unreadCount(a, f) {
   const acc = S.state?.accounts.find(x => x.id === a);
   return (acc?.unread[f] || []).filter(k => !read.has(rk(a, f, k))).length;
 }
 const totalInbox = () => (S.state?.accounts || []).reduce((n, a) => n + unreadCount(a.id, "INBOX"), 0);
-function navItem(icon, text, count, on, click, grey) {
-  return el("a", { class: on ? "on" : "", onclick: click }, el("span", {}, icon + " " + text),
+function navItem(ic, text, count, on, click, grey) {
+  return el("a", { class: on ? "on" : "", onclick: click }, icon(ic), el("span", { class: "lbl" }, text),
     count ? el("span", { class: "n" + (grey ? " grey" : "") }, String(count)) : null);
 }
 function renderFolders() {
   if (!S.state) return;
   const nav = $("folders"); nav.replaceChildren();
-  nav.append(navItem("📥", "All inboxes", totalInbox(), S.acct === "*", () => openFolder("*", "INBOX")));
+  nav.append(navItem("all", "All inboxes", totalInbox(), S.acct === "*", () => openFolder("*", "INBOX")));
   for (const a of S.state.accounts) {
-    nav.append(el("div", { class: "acct" }, el("b", {}, a.id), a.address));
+    nav.append(el("div", { class: "acct", title: a.address }, el("b", {}, a.id), el("span", {}, a.address)));
     const sub = el("div", { class: "sub" });
     for (const f of a.folders)
-      sub.append(navItem(f === "INBOX" ? "📥" : "📤", label(f), unreadCount(a.id, f), S.acct === a.id && S.folder === f,
+      sub.append(navItem(f === "INBOX" ? "inbox" : "sent", label(f), unreadCount(a.id, f), S.acct === a.id && S.folder === f,
         () => openFolder(a.id, f)));
     nav.append(sub);
   }
   nav.append(el("div", { class: "acct" }, "Outgoing"));
-  nav.append(navItem("📝", "Drafts", S.state.drafts, S.acct === "" && S.folder === "Drafts", () => openFolder("", "Drafts"), true));
-  nav.append(navItem("📁", "Uploaded files", S.state.files.length, S.acct === "" && S.folder === "Files", () => openFolder("", "Files"), true));
+  nav.append(navItem("draft", "Drafts", S.state.drafts, S.acct === "" && S.folder === "Drafts", () => openFolder("", "Drafts"), true));
+  nav.append(navItem("files", "Uploaded files", S.state.files.length, S.acct === "" && S.folder === "Files", () => openFolder("", "Files"), true));
   const n = totalInbox();
   document.title = (n ? `(${n}) ` : "") + "Inkmate";
 }
@@ -185,10 +434,10 @@ function renderSync() {
   if (!s) return;
   const skew = Date.now() / 1000 - S.state.now;
   const hm = t => new Date((t + skew) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  box.className = s.ok === false ? "bad" : "";
+  box.className = s.running ? "run" : s.ok === false ? "bad" : "";
   box.title = s.msg || "";
   if (s.running) box.textContent = "Syncing…";
-  else if (s.ok === false) box.textContent = "⚠ Sync failed at " + hm(s.last) + " (hover for details)";
+  else if (s.ok === false) box.textContent = "Sync failed at " + hm(s.last) + " · hover for details";
   else if (s.last) {
     const left = Math.max(0, Math.round(s.next - S.state.now - (Date.now() / 1000 - S.fetched)));
     box.textContent = `Synced ${hm(s.last)} · next in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
@@ -200,8 +449,11 @@ async function poll() {
   try {
     const st = await api("/api/state");
     $("offline").style.display = "none";
+    const first = !S.state;
     S.state = st; S.fetched = Date.now() / 1000;
     $("claude").hidden = !st.terminal;
+    if (first && st.terminal && L.open) setTerm(true);
+    if (!st.terminal && L.open) $("app").classList.remove("open");
     if (st.version !== S.version) {
       S.version = st.version;
       checkNew(st.accounts.flatMap(a => (a.unread.INBOX || []).map(k => a.id + "/" + k)));
@@ -234,6 +486,7 @@ async function checkStale() {  // an open draft that changed on disk must be rel
 }
 
 /* ---------- list ---------- */
+const emptyReader = text => $("reader").replaceChildren(el("div", { class: "empty" }, text));
 async function loadList() {
   const { acct, folder } = S;
   if (folder === "Files") { S.list = []; renderFiles(); return; }
@@ -241,16 +494,16 @@ async function loadList() {
   if (acct !== S.acct || folder !== S.folder) return;
   S.list = list; renderList();
   if (S.sel && !list.some(m => m.key === S.sel)) {  // e.g. a draft that has been sent
-    if (!S.q) { S.sel = null; S.shown = null; $("reader").replaceChildren(el("div", { class: "empty" }, "Select a message")); }
+    if (!S.q) { S.sel = null; S.shown = null; emptyReader("Select a message"); }
   }
 }
 function renderFiles() {
   const box = $("list"); box.replaceChildren();
   const fs = S.state?.files || [];
-  box.append(el("div", { class: "info" }, `${fs.length} files in files/. Drop files anywhere or use ⬆ Upload. ` +
+  box.append(el("div", { class: "info" }, `${fs.length} files in files/. Drop files anywhere or use Upload. ` +
     `Tell Claude e.g. “attach files/${fs[0]?.name || "name.pdf"} to the draft”.`));
   for (const f of fs) box.append(el("div", { class: "row" }, el("div", { class: "top" },
-    el("span", { class: "who" }, "📎 " + f.name), el("span", { class: "when" }, fmtSize(f.size)))));
+    el("span", { class: "clip" }, icon("clip", 14)), el("span", { class: "who" }, f.name), el("span", { class: "when" }, fmtSize(f.size)))));
 }
 function renderList() {
   const box = $("list"); const top = box.scrollTop; box.replaceChildren();
@@ -262,7 +515,7 @@ function renderList() {
       el("div", { class: "top" },
         all ? el("span", { class: "chip" }, m.account) : null,
         el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
-        m.att ? el("span", { title: "attachment" }, "📎") : null,
+        m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
         el("span", { class: "when" }, fmtDate(m.ts)),
         el("span", { class: "num" }, "#" + m.num)),
       el("div", { class: "subj" }, m.subject || "(no subject)"),
@@ -273,7 +526,7 @@ function renderList() {
 function openFolder(a, f) {
   if (a === S.acct && f === S.folder) return;
   S.acct = a; S.folder = f; S.sel = null; S.shown = null; S.list = [];
-  $("reader").replaceChildren(el("div", { class: "empty" }, f === "Files" ? "Uploaded files are available to Claude under files/" : "Select a message"));
+  emptyReader(f === "Files" ? "Uploaded files are available to Claude under files/" : "Select a message");
   $("list").scrollTop = 0;
   renderFolders(); loadList();
 }
@@ -284,7 +537,7 @@ function renderStale() {
   const b = document.querySelector("button.send"); if (b) b.disabled = true;
   if (!S.stale) return;
   const sum = document.querySelector(".sumbox");
-  if (sum) sum.after(el("div", { class: "banner stale" }, "⚠ This draft changed after you opened it. Sending is blocked until you reload it.",
+  if (sum) sum.after(el("div", { class: "banner stale" }, "This draft changed after you opened it. Sending is blocked until you reload it.",
     el("button", { onclick: () => openMsg({ account: "", folder: "Drafts", key: S.sel }) }, "Reload draft")));
 }
 function summaryBox(c) {
@@ -292,14 +545,15 @@ function summaryBox(c) {
   const box = el("div", { class: "sumbox" },
     el("div", { class: "big" + (c.account ? "" : " bad") }, "Sending account: " + (c.account || "UNKNOWN")),
     el("table", {}, ...rows.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", {}, v)))));
-  if (c.attachments.length) box.append(el("div", { style: "margin-top:6px" },
+  if (c.attachments.length) box.append(el("div", { class: "muted" },
     `Attachments (${c.attachments.length}, ${fmtSize(c.attach_total)} total):`,
     ...c.attachments.map(a => el("div", {}, `• ${a.name} — ${fmtSize(a.size)} — sha256 ${a.sha12}…`))));
-  else box.append(el("div", { style: "margin-top:6px;color:#6b7280" }, "No attachments"));
+  else box.append(el("div", { class: "muted" }, "No attachments"));
   for (const p of c.problems) box.append(el("div", { class: "prob" }, "⚠ " + p));
   box.append(el("div", { class: "hash" }, `Draft SHA-256 ${c.sha256} · ${fmtSize(c.encoded_size)} encoded`));
-  box.append(el("button", { class: "send", disabled: c.problems.length ? "" : null, onclick: () => confirmSend(c) }, "✔ Approve & send"));
-  if (!c.problems.length) box.querySelector("button.send").removeAttribute("disabled");
+  const btn = el("button", { class: "send", onclick: () => confirmSend(c) }, icon("check", 16, 2.2), "Approve & send");
+  btn.disabled = c.problems.length > 0;
+  box.append(btn);
   return box;
 }
 function confirmSend(c) {
@@ -316,7 +570,7 @@ function confirmSend(c) {
           const r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ draft: S.sel, sha256: snapshot.sha256 }) });
           dlg.close(); toast(`Sent via ${r.account}: ${r.subject}`, 5000);
-          S.sel = null; S.shown = null; $("reader").replaceChildren(el("div", { class: "empty" }, "Sent."));
+          S.sel = null; S.shown = null; emptyReader("Sent.");
           S.version = null; poll();
         } catch (e) { dlg.close(); alert("Not sent: " + e.message); }
       } }, "Send")));
@@ -343,7 +597,7 @@ async function openMsg(item) {
     el("div", { class: "ref" }, folder === "Drafts" ? "Draft file " : `Account ${a} · ask Claude about this one as `, code)));
   if (folder === "Drafts") {
     rd.append(summaryBox(m.check));
-    rd.append(el("div", { class: "banner draft" }, "📝 Draft, not sent. Only the Approve & send button above sends it, and only this exact version."));
+    rd.append(el("div", { class: "banner draft" }, icon("draft", 15), "Draft, not sent. Only the Approve & send button above sends it, and only this exact version."));
   }
   const imgKey = rk(a, folder, key), showImg = S.images.has(imgKey);
   if (m.remote_images && !showImg)
@@ -352,7 +606,7 @@ async function openMsg(item) {
   if (m.attachments.length)
     rd.append(el("div", { class: "atts" }, ...m.attachments.map(x =>
       el("a", { href: `/api/att?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&i=${x.i}`, download: x.name },
-        `📎 ${x.name} (${fmtSize(x.size)})`))));
+        icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size))))));
   rd.append(el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
     src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
 }
@@ -377,12 +631,6 @@ addEventListener("dragleave", () => { if (--dragN <= 0) { dragN = 0; $("drop").s
 addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => { e.preventDefault(); dragN = 0; $("drop").style.display = "none"; uploadFiles([...e.dataTransfer.files]); });
 
-/* ---------- Claude terminal pane ---------- */
-$("claude").onclick = () => {
-  const main = document.querySelector("main"), open = main.classList.toggle("term");
-  if (open && !$("term").firstChild) $("term").append(el("iframe", { src: "/term/", title: "Claude terminal" }));
-};
-
 /* ---------- controls ---------- */
 let qTimer;
 $("search").oninput = e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim(); loadList(); }, 250); };
@@ -390,7 +638,7 @@ $("syncnow").onclick = async () => {
   try { await api("/api/sync", { method: "POST" }); toast("Sync started"); setTimeout(poll, 800); }
   catch (e) { toast("Sync request failed"); }
 };
-function bellState() { $("bell").style.opacity = localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted" ? 1 : .55; }
+function bellState() { $("bell").classList.toggle("off", !(localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted")); }
 $("bell").onclick = async () => {
   if (!("Notification" in window)) return toast("This browser has no notifications");
   if (localStorage.getItem("notify") === "1") { localStorage.setItem("notify", "0"); toast("Notifications off"); }
@@ -409,7 +657,7 @@ document.addEventListener("keydown", e => {
   document.querySelector(`.row[data-key="${CSS.escape(S.list[n].key)}"]`)?.scrollIntoView({ block: "nearest" });
 });
 
-bellState();
+buildBg(); bgState(); dispatchEvent(new Event("resize")); bellState();
 poll();
 setInterval(poll, 5000);
 setInterval(renderSync, 1000);
