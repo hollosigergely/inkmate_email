@@ -155,6 +155,11 @@
   #folders .acct b { display:block; color:var(--text); font-size:11.5px; text-transform:none; letter-spacing:0; }
   #folders .acct span { text-transform:none; letter-spacing:0; font-weight:500; }
   #folders .sub a { padding-left:14px; }
+  #folders .sentfail { display:flex; align-items:center; gap:6px; margin:2px 0 2px 14px; padding:4px 8px; border-radius:5px;
+                       font-size:11px; color:var(--bad); background:rgba(192,38,26,.08); }
+  #folders .sentfail .lbl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #folders .sentfail button { font:inherit; font-size:10.5px; border:1px solid currentColor; border-radius:4px; background:none;
+                              color:inherit; padding:1px 6px; cursor:pointer; }
 
   /* ---------- message list ---------- */
   #list .info { position:sticky; top:0; z-index:1; padding:7px 14px; font-size:10px; font-weight:550; letter-spacing:.08em; text-transform:uppercase; color:var(--faint);
@@ -432,6 +437,7 @@ const ICONS = {
   side: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M15 3v18"],
   bottom: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 15h18"],
   x: ["M18 6 6 18", "M6 6l12 12"],
+  alert: ["M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z", "M12 9v4", "M12 17h.01"],
   check: ["M20 6 9 17l-5-5"],
   reply: ["M9 17 4 12l5-5", "M20 18v-2a4 4 0 0 0-4-4H4"],
   replyall: ["M7 17 2 12l5-5", "M12 17l-5-5 5-5", "M22 18v-2a4 4 0 0 0-4-4H7"],
@@ -583,6 +589,16 @@ function renderFolders() {
     for (const f of a.folders)
       sub.append(navItem(f === "INBOX" ? "inbox" : "sent", label(f), unreadCount(a.id, f), S.acct === a.id && S.folder === f,
         () => openFolder(a.id, f)));
+    // copies of sent mail that could not be saved in the server's Sent folder yet (the mail itself was sent)
+    const failed = (a.sent_pending || []).filter(x => x.error);
+    if (failed.length)
+      sub.append(el("div", { class: "sentfail", title: failed.map(x => `${x.subject || "(no subject)"}: ${x.error}`).join("\n") },
+        icon("alert", 13), el("span", { class: "lbl" }, `${failed.length} sent mail not copied to Sent`),
+        el("button", { title: "Try again to save the copy in the server's Sent folder (the mail itself was sent)", onclick: async ev => {
+          ev.currentTarget.disabled = true;
+          try { await api("/api/sent-copy/retry", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); toast("Trying again…"); }
+          catch (e) { toast("Could not retry: " + e.message, 4000); }
+        } }, "Retry")));
     nav.append(sub);
   }
   nav.append(el("div", { class: "acct" }, "Outgoing"));
@@ -956,7 +972,7 @@ function confirmSend(c) {
         try {
           const r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ draft: S.sel, sha256: snapshot.sha256 }) });
-          dlg.close(); toast(`Sent via ${r.account}: ${r.subject}`, 5000);
+          dlg.close(); toast(`Sent via ${r.account}: ${r.subject}` + (r.sent_copy ? " · saving a copy in Sent…" : ""), 5000);
           S.sel = null; S.shown = null; D = null; emptyReader("Sent.");
           S.version = null; poll();
         } catch (e) { dlg.close(); alert("Not sent: " + e.message); }

@@ -438,7 +438,8 @@ class SeenPusher:
                 todo = [(name, fn, msg) for name, fn, msg in (
                     (inkmate.PENDING_FILE, inkmate.push_seen, "marked {n} read on the server"),
                     (inkmate.FLAG_FILE, inkmate.push_flags, "changed {n} stars on the server"),
-                    (inkmate.DELETE_FILE, inkmate.push_deletes, "moved {n} deleted to the Trash on the server"))
+                    (inkmate.DELETE_FILE, inkmate.push_deletes, "moved {n} deleted to the Trash on the server"),
+                    (inkmate.SENT_FILE, inkmate.push_sent, "saved {n} sent mail in the Sent folder"))
                     if (acct.dir / name).exists()]
                 if not todo:
                     continue
@@ -461,6 +462,8 @@ class SeenPusher:
                                 continue
                             if n:
                                 print(time.strftime("%H:%M:%S"), msg.format(n=n), f"({acct.id})", flush=True)
+                                if fn is inkmate.push_sent and SYNC:
+                                    SYNC.request(acct.id)  # bring the copy into the viewer's Sent folder now
                 except (Exception, SystemExit) as e:
                     print(time.strftime("%H:%M:%S"), f"could not change the server ({acct.id}): {e}; "
                           "the next sync retries", flush=True)
@@ -498,8 +501,11 @@ def state():
                 h.update(f"{acct.id}/{f}/{k}/{fl}\n".encode())
             unread[f] = [k for k, p, fl in fs if "S" not in fl]
             starred += sum(1 for k, p, fl in fs if "F" in fl)
+        pend = [{"subject": x.get("subject", ""), "error": x.get("error"), "tries": x.get("tries", 0)}
+                for x in inkmate.sent_pending(acct)]
+        h.update(json.dumps(pend, sort_keys=True).encode())
         accounts_out.append({"id": acct.id, "address": acct.address, "name": acct.name,
-                             "folders": acct.local_folders, "unread": unread})
+                             "folders": acct.local_folders, "unread": unread, "sent_pending": pend})
     dr = files_of("", DRAFTS)
     drafts = len(dr)
     for k, p, fl in dr:
@@ -667,6 +673,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.delete_mail()
             if u.path == "/api/star":
                 return self.star()
+            if u.path == "/api/sent-copy/retry":
+                return self.retry_sent_copy()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -815,6 +823,15 @@ class Handler(BaseHTTPRequestHandler):
             inkmate.draft_delete(d.get("draft"), base)
         self.reply(200, {"ok": True})
 
+    def retry_sent_copy(self):
+        """Retry button for a copy of a sent mail that could not be saved in the server's Sent folder. It only wakes
+        the background pusher (push_sent); it never sends. Same checks as /api/seen."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        SEEN.wake.set()
+        self.reply(200, {"ok": True})
+
     def approve_and_send(self):
         """D1: the browser sends the SHA-256 it was shown; the server sends only if the draft is identical."""
         if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
@@ -840,6 +857,10 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             SEND_LOCK.release()
         print(time.strftime("%H:%M:%S"), "SENT via", r["account"], "|", r["subject"], flush=True)
+        if r.get("sent_copy"):
+            SEEN.wake.set()  # push_sent: the copy into the server's Sent folder, then a sync of that account
+        elif SYNC:
+            threading.Timer(10, SYNC.request, args=(r["account"],)).start()  # copy off: a server that files its own
         self.reply(200, {"ok": True, **r})
 
     def do_GET(self):

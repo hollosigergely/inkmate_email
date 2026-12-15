@@ -48,12 +48,15 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
   state and stars over. The viewer runs it every 10 minutes, and for one account as soon as its push connection (IMAP
-  IDLE on INBOX, opened read-only) reports a change. **Inkmate changes only three things on a mail server, all only on my action:** the read flag
+  IDLE on INBOX, opened read-only) reports a change. **Inkmate changes only four things on a mail server, all only on my action:** the read flag
   (`\Seen`) of a mail I open in the viewer (`/api/seen`, queued in `Maildir/<account>/.seen-pending.json`), the star
   (`\Flagged`, Outlook's flag / Gmail's star) I set or clear in the viewer (`/api/star`, queued in `.flag-pending.json`),
   and a mail I delete is moved to the account's Trash (`/api/delete` or `inkmate delete`, after a question; queued in
-  `.delete-pending.json`; in the Trash itself: deleted for good). All happen locally at once and are pushed in the
-  background or by the next sync. Nothing else is moved, deleted or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
+  `.delete-pending.json`; in the Trash itself: deleted for good), and a mail I send (my Approve & send) gets a copy in
+  the account's Sent folder, like Thunderbird's "Place a copy in: Sent" (`APPEND`, marked read, exactly the sent mail;
+  the folder the server marks `\Sent`; queued in `.sent-pending.json`; per account `inkmate account sent-copy ID
+  on|off`, on by default). All happen locally at once and are pushed in the background or by the next sync. Nothing
+  else is moved, deleted, added or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
   container cannot reach a mail server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing

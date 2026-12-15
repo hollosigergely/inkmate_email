@@ -32,26 +32,11 @@
   `X-GM-MSGID`; never sync "All Mail". Read/unread is synced both ways now (a full FLAGS fetch each sync);
   make it cheaper with CONDSTORE/QRESYNC where the server has it, and follow deletions too. Optionally
   headers only for old mail, the body on demand.
-- **Sent mail in the server's Sent folder.** Found 2026-12-15: Inkmate sends by SMTP and keeps a copy only in the
-  local `sent/` folder; there is no IMAP `APPEND`. Microsoft 365 (HTE, VIK) and Gmail file SMTP-sent mail in Sent by
-  themselves; a plain IMAP/SMTP server (TMIT) does not, so mail sent from Inkmate never shows in TMIT's Sent folder
-  (two so far, 2026-12-14 17:17 and 2026-12-15 14:34, only in `sent/`). Two parts:
-  - **Sync Sent right after sending (cheap, nothing changes on the server):** after Approve & send, request a sync of
-    that account, and again ~30 s later (Microsoft files the copy with a short delay). Today the copy reaches the viewer
-    only at the next full sync (up to 10 min; push watches INBOX only).
-  - **Upload a copy to Sent where the server does not (needs my decision):** a per-account setting, by default "server
-    saves" for outlook/gmail (an upload would make two copies) and "upload" for imap; `APPEND` to the account's Sent
-    folder with `\Seen`, then the sync picks it up. This is a fourth change Inkmate makes on a mail server, so
-    CLAUDE.md's "only three things" list must be updated with it. Optionally upload the earlier TMIT mails from `sent/`.
-  - **Detect the setting instead of asking me:** after a send, sync that account's Sent folder and look for the mail's
-    Message-ID. Found within ~2 minutes: the server files sent mail itself, remember "server" for that account and
-    never upload. Not found: upload the copy and remember "upload"; from then on upload right after each send without
-    waiting. Learned once per account (first send after the feature exists), kept with the account's sync state,
-    shown in `account list` (`sent copy: server|upload`) and overridable by hand. A server that files its copy later
-    than the wait gives one duplicate, once; then fix the setting. Seed from what we know (2026-12-15): HTE server
-    (its 16:24 mail appeared in Sent Items), VIK server (same Microsoft 365; confirm on its first send), TMIT upload
-    (two mails, neither in Sent). Gmail files sent mail itself and merges an uploaded copy with the same Message-ID
-    (no duplicate); Microsoft 365 would show a duplicate.
+- **Sent mail in the server's Sent folder.** Done (2026-12-15), like Thunderbird: a per-account "copy to Sent" flag (on
+  by default, `inkmate account sent-copy ID on|off`); after each send the exact mail is `APPEND`ed to the folder the
+  server marks `\Sent`, then that account is synced. Microsoft 365 and Gmail merge it with their own copy (checked on
+  HTE: 28 Thunderbird-sent mails, one copy each). A failed copy stays queued, shown with Retry. Not done on purpose:
+  the two earlier TMIT mails in `sent/` (not wanted).
 - **Starring (important mails).** Done (2026-12-15): `\Flagged` both ways, star on rows / open mail / `s` key, a
   Starred view and filter, `is:starred` in search, `!` in `list`; Claude reads stars but never sets them.
 - **Search inside attachments.** Text of PDFs and Office files (`pdftotext`, `pandoc`) into the same full-text index.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests (stdlib unittest). Everything runs in a temp INKMATE_ROOT with fake accounts and a MOCK
 SMTP; nothing touches real mail or the network.   Run: python3 tests/test_inkmate.py"""
-import email, email.utils, hashlib, json, mailbox, os, subprocess, sys, tempfile, threading, time, unittest
+import email, email.utils, hashlib, imaplib, json, mailbox, os, subprocess, sys, tempfile, threading, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -21,7 +21,8 @@ for i, (prov, extra) in enumerate((("imap", {"imap_host": "i.test", "smtp_host":
     n = ("alpha", "beta")[i]
     (R / f"config/accounts/{n}.json").write_text(json.dumps({
         "provider": prov, "address": f"{n}@example.test", "name": n.title(),
-        "folders": ["INBOX", "Sent Items"] if i == 0 else ["INBOX", "[Gmail]/Sent Mail"], **extra}))
+        "folders": ["INBOX", "Sent Items"] if i == 0 else ["INBOX", "[Gmail]/Sent Mail"],
+        "sent_copy": False, **extra}))  # the default is on; off here so the tests' sends never reach for a server (test_sent_copy)
     (R / f"config/signatures/{n}.txt").write_text(f"-- \n{n.title()} Tester\n{n}@example.test\nhttps://{n}.example.test\n")
 
 
@@ -472,6 +473,130 @@ class T(unittest.TestCase):
         finally:
             (R / "drafts").unlink()
             real.rename(R / "drafts")
+
+    def test_sent_copy(self):  # like Thunderbird's "Place a copy in: Sent folder", on by default
+        class FakeAppend:
+            def __init__(s, lines=None, ok=True):
+                s.lines = lines if lines is not None else [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Sent) "/" "Elk\xc3\xbcld\xc3\xb6tt"'.replace(b"\xc3\xbc", b"u").replace(b"\xc3\xb6", b"o")]
+                s.ok, s.appended, s.log = ok, [], []
+            def list(s):
+                s.log.append("LIST"); return "OK", s.lines
+            def append(s, mbox, flags, date, data):
+                s.log.append("APPEND")
+                if not s.ok:
+                    return "NO", [b"quota exceeded"]
+                s.appended.append((mbox, flags, date, data)); return "OK", [b"APPEND completed"]
+            def logout(s):
+                s.log.append("LOGOUT")
+
+        self.assertTrue(inkmate.Account("x", {"provider": "gmail", "address": "x@example.org"}).sent_copy)  # on by default
+        self.assertFalse(inkmate.Account("x", {"provider": "gmail", "address": "x@example.org", "sent_copy": False}).sent_copy)
+        orig, n_sent = inkmate.imap_open, len(SENT)
+        self.assertEqual(run("account", "sent-copy", "beta", "on").returncode, 0)
+        beta = inkmate.accounts()["beta"]
+        (beta.dir / inkmate.SENT_FILE).unlink(missing_ok=True)
+        try:
+            fake = FakeAppend()
+            inkmate.imap_open = lambda a: fake
+            self.draft("--reply", "beta", "INBOX", "1", "--text", "hello", "--bcc", "hidden@example.org", "--name", "sc1")
+            p = R / "drafts" / "sc1.eml"
+            r = inkmate.send_draft(p, hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertTrue(r["sent_copy"])
+            q = inkmate.sent_pending(beta)
+            self.assertEqual([(x["file"], x["subject"]) for x in q], [("sent/sc1.eml", "Re: Beta")])
+            self.assertEqual(inkmate.push_sent(beta), 1)
+            (mbox, flags, date, data), = fake.appended
+            self.assertEqual(mbox, '"Elkuldott"')  # the folder the server marks \Sent, whatever its name
+            self.assertEqual(flags, "(\\Seen)")
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""))  # CRLF only
+            self.assertEqual(data.replace(b"\r\n", b"\n"), (R / "sent" / "sc1.eml").read_bytes())  # exactly what was sent
+            self.assertIn(b"Bcc: hidden@example.org", data)  # kept in the Sent copy, like Thunderbird
+            sent_date = email.utils.parsedate_to_datetime(email.message_from_bytes(data)["Date"])
+            self.assertEqual(date, imaplib.Time2Internaldate(sent_date.timestamp()))
+            self.assertEqual(inkmate.sent_pending(beta), [])
+            self.assertEqual(inkmate.push_sent(beta), 0)  # nothing left: no connection at all
+            self.assertEqual(fake.log, ["LIST", "APPEND", "LOGOUT"])
+
+            # no \Sent mark: the configured folder named like Sent; the account's own sent_folder setting wins
+            fake2 = FakeAppend(lines=[b'(\\HasNoChildren) "/" "INBOX"'])
+            self.assertEqual(inkmate.sent_target(inkmate.accounts()["alpha"], fake2), '"Sent Items"')
+            self.assertEqual(inkmate.sent_target(beta, fake2), '"[Gmail]/Sent Mail"')
+            beta.sent_folder_setting = "Mine/Sent"
+            self.assertEqual(inkmate.sent_target(beta, fake), '"Mine/Sent"')
+            beta.sent_folder_setting = None
+
+            # refused, or no connection: stays queued with the error; a later try saves it
+            fake.ok = False
+            self.draft("--to", "x@example.org", "--subject", "Two", "--text", "t", "--account", "beta", "--name", "sc2")
+            p = R / "drafts" / "sc2.eml"
+            inkmate.send_draft(p, hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual(inkmate.push_sent(beta), 0)
+            (it,) = inkmate.sent_pending(beta)
+            self.assertEqual((it["subject"], it["tries"]), ("Two", 1))
+            self.assertIn("quota exceeded", it["error"])
+            def down(a):
+                raise OSError("network is unreachable")
+            inkmate.imap_open = down
+            with self.assertRaises(OSError):
+                inkmate.push_sent(beta)
+            (it,) = inkmate.sent_pending(beta)
+            self.assertEqual((it["tries"], it["error"]), (2, "network is unreachable"))
+            fake.ok = True
+            inkmate.imap_open = lambda a: fake
+            self.assertEqual(inkmate.push_sent(beta), 1)
+            self.assertEqual(inkmate.sent_pending(beta), [])
+            self.assertEqual(len(fake.appended), 2)
+
+            # off: nothing queued, nothing saved
+            r = run("account", "sent-copy", "beta", "off")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("beta: copy of sent mail to the Sent folder off", r.stdout)
+            self.assertIs(json.loads((R / "config/accounts/beta.json").read_text())["sent_copy"], False)
+            self.assertIn("copy to Sent: off", run("account", "list").stdout)
+            self.draft("--to", "x@example.org", "--subject", "Three", "--text", "t", "--account", "beta", "--name", "sc3")
+            p = R / "drafts" / "sc3.eml"
+            self.assertFalse(inkmate.send_draft(p, hashlib.sha256(p.read_bytes()).hexdigest())["sent_copy"])
+            self.assertEqual(inkmate.sent_pending(beta), [])
+            r = subprocess.run([sys.executable, str(HERE / "inkmate.py"), "account", "sent-copy", "beta", "on"], capture_output=True,
+                               text=True, input="", env={**os.environ, "INKMATE_ROOT": TMP, "INKMATE_NO_SEND": "1"})
+            self.assertNotEqual(r.returncode, 0)  # Claude's container cannot change it
+            self.assertIs(json.loads((R / "config/accounts/beta.json").read_text())["sent_copy"], False)
+            self.assertEqual(run("account", "sent-copy", "beta", "on").returncode, 0)
+            self.assertIn("copy to Sent: on", run("account", "list").stdout)
+        finally:
+            run("account", "sent-copy", "beta", "off")
+            inkmate.imap_open = orig
+            del SENT[n_sent:]  # the mock outbox is shared
+
+    def test_sent_copy_viewer(self):  # a copy that failed is shown with a Retry button; Retry never sends
+        port = 8051
+        webview.Syncer.run_once = lambda self, account=None: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+
+        def req(path, method="GET", data=None, h=None):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+
+        alpha = inkmate.accounts()["alpha"]
+        (alpha.dir / inkmate.SENT_FILE).write_text(json.dumps({"sent": [
+            {"file": "sent/gone.eml", "subject": "Hello", "error": "no Sent folder found on the server", "tries": 2}]}))
+        try:
+            st = req("/api/state")[1]
+            a = next(x for x in st["accounts"] if x["id"] == "alpha")
+            self.assertEqual(a["sent_pending"], [{"subject": "Hello", "error": "no Sent folder found on the server", "tries": 2}])
+            JSON = {"Content-Type": "application/json"}
+            n = len(SENT)
+            self.assertEqual(req("/api/sent-copy/retry", "POST", b"{}", JSON)[0], 200)
+            self.assertEqual(req("/api/sent-copy/retry", "POST", b"{}", {"Content-Type": "text/plain"})[0], 403)
+            self.assertEqual(req("/api/sent-copy/retry", "POST", b"{}", {**JSON, "Origin": "http://evil.test"})[0], 403)
+            self.assertEqual(len(SENT), n)  # never sends
+            time.sleep(0.5)  # the pusher drops the entry whose file is gone (nothing to copy)
+            self.assertTrue(any(True for _ in range(50) if not inkmate.sent_pending(alpha) or time.sleep(0.1)), inkmate.sent_pending(alpha))
+        finally:
+            (alpha.dir / inkmate.SENT_FILE).unlink(missing_ok=True)
 
     def test_draft_new_endpoint(self):  # Reply / Reply all / Forward buttons
         port = 8043

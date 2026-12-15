@@ -81,7 +81,16 @@ docker compose exec -u 10001 mail inkmate account add imap --non-interactive --i
 
 ### `account list`
 
-Lists the accounts: id, `(default)`, address, provider, whether it is signed in, folders.
+Lists the accounts: id, `(default)`, address, provider, whether it is signed in, folders, and whether sent mail is
+copied to the server's Sent folder (and which folder, as found at the last sync).
+
+### `account sent-copy ID on|off`
+
+Like Thunderbird's "Place a copy in: Sent folder": with `on` (the default for every account) each mail you send gets a
+copy in the account's Sent folder on the server. The folder is the one the server marks `\Sent` (RFC 6154); without
+such a mark, the configured folder named like "Sent"; a `"sent_folder"` entry in the account's config overrides both.
+Servers that file sent mail themselves (Microsoft 365, Gmail) merge the copy with their own (same Message-ID), so it
+does not appear twice; if a server ever shows two, turn it `off` for that account. Refused in the Claude container.
 
 ### `account default ID`
 
@@ -129,8 +138,8 @@ like read marks they are yours, in the viewer.
 Read state: every sync takes the server's read/unread state over (a mail read in Outlook or on the phone shows as read
 here too). A mail you open in the viewer is marked read here at once and on the server in the background; if the
 server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.json`) and the next sync sends it. **The
-read flag, the stars you set in the viewer and the mails you delete (see `delete`) are the only things Inkmate changes on
-a mail server**: nothing else is moved, deleted or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
+read flag, the stars you set in the viewer, the mails you delete (see `delete`) and the copy of each mail you send (see
+`send`) are the only things Inkmate changes on a mail server**: nothing else is moved, deleted, added or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
 `<folder>/.inkmate-uids.json`; mails downloaded before that are linked once by their Message-ID.
 `--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs by itself: new mail in
 INBOX by push (one IMAP IDLE connection per account, INBOX opened read-only; the server says when a mail arrives,
@@ -243,7 +252,10 @@ This is what you review before sending.
 ### `send drafts/X.eml`
 
 Sends that one draft through its account's SMTP server and moves it to `sent/`. It refuses a From that is not a
-configured account. **This is your command, not Claude's**: Claude never runs it. The usual way to send is the viewer's
+configured account. With `account sent-copy` on (the default) it then puts a copy into the account's Sent folder on the
+server (`APPEND`, marked read, exactly the mail that was sent, Bcc included). If that fails the mail is still sent: the
+copy stays queued (`Maildir/<account>/.sent-pending.json`), the viewer shows "not copied to Sent" with **Retry** under
+the account, and every sync tries again. **This is your command, not Claude's**: Claude never runs it. The usual way to send is the viewer's
 **Approve & send**, which sends only if the draft is byte-identical to the summary you approved.
 
 ## The viewer

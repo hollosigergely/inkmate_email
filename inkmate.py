@@ -95,6 +95,8 @@ class Account:
             sys.exit(f"Account {id}: plaintext (security: none) is only allowed in the test stack (INKMATE_ALLOW_INSECURE=1)")
         self.tenant, self.client_id = cfg.get("tenant"), cfg.get("client_id")
         self.folders = cfg.get("folders") or ["INBOX"]
+        self.sent_copy = cfg.get("sent_copy", True) is not False  # like Thunderbird's "Place a copy in: Sent", on by default
+        self.sent_folder_setting = cfg.get("sent_folder")  # the copy's folder if the server marks the wrong one (rare)
         self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
         if not self.imap_host or not self.smtp_host:
             sys.exit(f"Account {id}: imap_host and smtp_host are required")
@@ -340,6 +342,7 @@ def ensure_dirs():
 # next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
 
 UIDS_FILE, PENDING_FILE, DELETE_FILE = ".inkmate-uids.json", ".seen-pending.json", ".delete-pending.json"
+SENT_FILE = ".sent-pending.json"  # copies of sent mail not yet in the server's Sent folder: {"sent": [{file, ...}]}
 FLAG_FILE = ".flag-pending.json"  # stars (\Flagged) not yet on the server: {local folder: {key: true|false}}
 UIDS_JOURNAL = ".inkmate-uids.journal"  # "uidvalidity key uid" per downloaded mail, written at once (see sync_account)
 TRASH_NAMES = ("Deleted Items", "Trash", "[Gmail]/Trash", "INBOX.Trash", "Deleted Messages", "Deleted")
@@ -654,6 +657,91 @@ def _trash_folder(M):
     return next((names[n.lower()] for n in TRASH_NAMES if n.lower() in names), None)
 
 
+def _folders(M):
+    """[(attributes in lower case, quoted IMAP name)] from LIST."""
+    typ, data = M.list()
+    out = []
+    for line in data or []:
+        if not isinstance(line, bytes):
+            continue
+        m = re.match(rb'\(([^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (.+)$', line)
+        if m:
+            name = m.group(2).decode("ascii", "replace").strip()
+            out.append((m.group(1).lower(), name if name.startswith('"') else f'"{name}"'))
+    return out
+
+
+def sent_target(acct, M):
+    """The folder a copy of a sent mail goes into, as a quoted IMAP name, like Thunderbird: the account's `sent_folder`
+    setting if given; else the folder the server marks \\Sent (RFC 6154); else the configured folder named like Sent;
+    else None."""
+    if acct.sent_folder_setting:
+        return '"%s"' % acct.sent_folder_setting
+    for attrs, name in _folders(M):
+        if b"\\sent" in attrs.split():
+            return name
+    return next(('"%s"' % f for f in acct.folders if re.search(r"sent", f, re.I)), None)
+
+
+def queue_sent_copy(acct, path):
+    """After a send: remember to put a copy of this sent mail (a file in sent/) into the account's Sent folder."""
+    msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
+    with _queue(acct, SENT_FILE) as q:
+        q.setdefault("sent", []).append({"file": f"sent/{path.name}", "subject": str(msg["Subject"] or "")[:200],
+                                         "msgid": str(msg["Message-ID"] or ""), "queued": time.time()})
+
+
+def push_sent(acct, M=None):
+    """Put the queued copies of sent mail into the account's Sent folder (APPEND, marked read, dated like the mail):
+    exactly the mail that was sent, Bcc included (as Thunderbird does). A copy that fails stays queued with its error,
+    for a retry. Returns how many were saved."""
+    with _queue(acct, SENT_FILE) as q:
+        q["sent"] = [it for it in q.get("sent", []) if (ROOT / it["file"]).is_file()]  # its file is gone: nothing to copy
+        work = list(q["sent"])
+    if not work:
+        return 0
+    own, done, result = M is None, 0, {}  # result: file -> None (done, or its file is gone) | error text
+    try:
+        M = M or imap_open(acct)
+        target = sent_target(acct, M)
+        for it in work:
+            p = ROOT / it["file"]
+            if not p.is_file():
+                result[it["file"]] = None
+                continue
+            if not target:
+                result[it["file"]] = "no Sent folder found on the server"
+                continue
+            data = p.read_bytes()
+            msg = email.message_from_bytes(data, policy=policy.default)
+            when = msg_ts(msg) or p.stat().st_mtime
+            typ, resp = M.append(target, "(\\Seen)", imaplib.Time2Internaldate(when), re.sub(rb"\r?\n", b"\r\n", data))
+            if typ == "OK":
+                result[it["file"]], done = None, done + 1
+            else:
+                result[it["file"]] = f"the server refused it: {b' '.join(x for x in resp if isinstance(x, bytes)).decode(errors='replace')}"
+    except (Exception, SystemExit) as e:
+        for it in work:
+            result.setdefault(it["file"], str(e) or e.__class__.__name__)
+        raise
+    finally:
+        with _queue(acct, SENT_FILE) as q:
+            q["sent"] = [{**it, "error": result[it["file"]], "tries": it.get("tries", 0) + 1} if result.get(it["file"]) else it
+                         for it in q.get("sent", []) if not (it["file"] in result and result[it["file"]] is None)]
+        if own and M is not None:
+            with contextlib.suppress(Exception):
+                M.logout()
+    return done
+
+
+def sent_pending(acct):
+    """The copies of sent mail not yet in the server's Sent folder (with an "error" once a try failed)."""
+    try:
+        return json.loads((acct.dir / SENT_FILE).read_text()).get("sent", [])
+    except (OSError, ValueError):
+        return []
+
+
 def push_deletes(acct, M=None):
     """Move the deleted mails to the server's Trash (UID MOVE; without MOVE: COPY + \\Deleted + UID EXPUNGE of just
     those mails). Mails deleted in the Trash itself are removed for good there. Returns how many were done."""
@@ -828,6 +916,15 @@ def sync_account(acct, days, deadline=None):
             print(f"{acct.id}: moved {n} deleted to the Trash on the server")
     except Exception as e:
         print(f"{acct.id}: could not delete mails on the server ({e}); will retry")
+    try:
+        target = sent_target(acct, M)
+        state["sent_folder"] = target.strip('"') if target else None  # shown by `account list`
+        save()
+        n = push_sent(acct, M) if acct.sent_copy or sent_pending(acct) else 0
+        if n:
+            print(f"{acct.id}: saved {n} sent mail in {target}")
+    except Exception as e:
+        print(f"{acct.id}: could not save the copy of a sent mail in Sent ({e}); will retry")
     for folder in acct.folders:
         local = acct.local(folder)
         typ, _ = M.select(f'"{folder}"', readonly=True)  # read-only: downloading never changes the server
@@ -2409,13 +2506,24 @@ def send_draft(path, expect_sha=None):
         shutil.rmtree(draft_files_dir(path), ignore_errors=True)  # the draft's own attachments: they are in the sent mail
     except OSError as e:
         print(f"note: could not move the preview file: {e}", file=sys.stderr)
-    return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"])}
+    try:  # the copy for the server's Sent folder (push_sent: by the viewer at once, else by the next sync)
+        if acct.sent_copy:
+            queue_sent_copy(acct, sent / path.name)
+    except Exception as e:
+        print(f"note: could not queue the copy for Sent: {e}", file=sys.stderr)
+    return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"]), "sent_copy": acct.sent_copy}
 
 
 def send(args):
     refuse_if_claude_role("send")
     r = send_draft(draft_path(args.file))
     print(f"Sent via {r['account']}: {r['subject']} -> {r['to']}")
+    if r["sent_copy"]:
+        try:
+            n = push_sent(get_account(r["account"]))
+            print("Copy saved in the account's Sent folder." if n else "Copy for Sent: nothing saved (see `account list`).")
+        except (Exception, SystemExit) as e:
+            print(f"Sent, but the copy for the Sent folder failed ({e}); the next sync retries it.")
 
 
 def scopes(args):
@@ -2537,7 +2645,35 @@ def account_list(args):
     for a in accs.values():
         has = "" if os.environ.get("INKMATE_NO_SEND") else ("signed in  " if secret_get(a) else "NOT signed in  ")
         print(f"{a.id}{' (default)' if a.id == default else ''}: {a.address}  {a.provider}  {has}"
-              f"folders: {', '.join(a.folders)}")
+              f"folders: {', '.join(a.folders)}  {sent_copy_info(a)}")
+
+
+def sent_copy_info(a):
+    """`account list`: whether sent mail is copied to Sent, and where."""
+    if not a.sent_copy:
+        return "copy to Sent: off"
+    try:
+        folder = a.sent_folder_setting or json.loads((a.dir / ".state.json").read_text()).get("sent_folder")
+    except (OSError, ValueError):
+        folder = None
+    if not folder:
+        return "copy to Sent: on (folder known after the next sync)"
+    warn = "" if folder in a.folders else f"; not downloaded, add it to the account's folders to see the copies"
+    pend = sent_pending(a)
+    return f"copy to Sent: on ({folder}{warn})" + (f"  {len(pend)} copy not saved yet" if pend else "")
+
+
+def account_sent_copy(args):
+    """Turn the copy of sent mail into the server's Sent folder on or off for one account (my own command)."""
+    refuse_if_claude_role("account sent-copy")
+    a = get_account(args.id)
+    p = ROOT / "config" / "accounts" / f"{a.id}.json"
+    cfg = json.loads(p.read_text())
+    cfg["sent_copy"] = args.state == "on"
+    tmp = p.with_name(f".{p.name}.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+    print(f"{a.id}: copy of sent mail to the Sent folder {args.state}")
 
 
 def account_remove(args):
@@ -2676,6 +2812,10 @@ def build_parser():
     s.set_defaults(afn=account_rename)
     s.add_argument("old")
     s.add_argument("new")
+    s = asub.add_parser("sent-copy", help="put a copy of each sent mail into the server's Sent folder: on (default) or off")
+    s.add_argument("id")
+    s.add_argument("state", choices=("on", "off"))
+    s.set_defaults(afn=account_sent_copy)
     s = asub.add_parser("default", help="set the default account")
     s.set_defaults(afn=account_default)
     s.add_argument("id")
