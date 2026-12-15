@@ -181,13 +181,27 @@ def refuse_if_claude_role(what):
 
 # ---------- Outlook / Microsoft 365 OAuth2 ----------
 
-def post(url, data):
+def post(url, data, wait=0):
+    """POST a form, return the JSON answer (also of an HTTP error). Never hangs: the mail container's firewall drops
+    packets to hosts it does not allow yet (a just-added account's hosts are allowed at the next refresh, <= ~20 s),
+    so a connection gets a timeout; with wait=N it is retried for up to N seconds before giving up."""
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode())
-    try:
-        with urllib.request.urlopen(req, context=TLS) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        return json.load(e)
+    host = urllib.parse.urlsplit(url).hostname
+    deadline, told = time.monotonic() + wait, False
+    while True:
+        try:
+            with urllib.request.urlopen(req, context=TLS, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            return json.load(e)
+        except (urllib.error.URLError, OSError) as e:
+            if time.monotonic() >= deadline:
+                sys.exit(f"Cannot reach {host}: {getattr(e, 'reason', e)}. If the account was just added, the "
+                         f"firewall may not allow it yet: wait half a minute and try again.")
+            if not told:
+                print(f"Waiting for {host} (the firewall allows a new account's hosts within ~20 s)...", flush=True)
+                told = True
+            time.sleep(3)
 
 
 def auth_url(acct):
@@ -195,7 +209,7 @@ def auth_url(acct):
 
 
 def login_oauth(acct):
-    d = post(f"{auth_url(acct)}/devicecode", {"client_id": acct.client_id, "scope": SCOPES})
+    d = post(f"{auth_url(acct)}/devicecode", {"client_id": acct.client_id, "scope": SCOPES}, wait=60)
     if "device_code" not in d:
         sys.exit(f"Error: {d.get('error_description', d)}")
     print(d["message"], flush=True)
