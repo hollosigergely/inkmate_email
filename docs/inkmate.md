@@ -250,7 +250,8 @@ configured account. **This is your command, not Claude's**: Claude never runs it
 ### `serve [--port 8025] [--host 127.0.0.1] [--interval 120]`
 
 The web viewer: accounts and "All inboxes", search, conversations, drafts with **Approve & send**, upload, and the
-Claude terminal pane. It syncs every `--interval` seconds. The stack starts it in the mail container (published on
+Claude terminal pane. A draft's **Attach file…** keeps the file in `drafts/<draft>.files/` (for that draft only, not
+`files/`); it is removed when the draft is sent or deleted. It syncs every `--interval` seconds. The stack starts it in the mail container (published on
 http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
 
 ## Environment variables

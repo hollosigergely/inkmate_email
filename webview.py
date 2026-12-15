@@ -572,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.edit_draft()
             if u.path == "/api/draft/new":
                 return self.new_draft()
+            if u.path == "/api/draft/attach":
+                return self.attach_to_draft(q)
             if u.path == "/api/draft/delete":
                 return self.delete_draft()
             if u.path == "/api/seen":
@@ -604,6 +606,20 @@ class Handler(BaseHTTPRequestHandler):
         (d / name).write_bytes(data)
         (d / name).chmod(0o664)  # group-writable: keeps a host folder's ACL (docker-compose.files.yml) writable for you
         self.reply(200, {"name": name, "size": len(data)})
+
+    def attach_to_draft(self, q):
+        """"Attach file" in the draft editor: stores the file for that draft only (drafts/NAME.files/, not files/) and
+        returns its path; the editor then adds it to the draft's attachments and autosaves. Never sends. Same checks
+        as /api/upload."""
+        if self.headers.get("X-Mail-Upload") != "1" or not self.origin_ok(required=True):
+            return self.reply(403, {"error": "forbidden"})
+        data = self.body_bytes(MAX_UPLOAD)
+        with DRAFT_LOCK:
+            try:
+                out = inkmate.draft_add_file(q.get("draft"), q.get("name"), data)
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+        self.reply(200, out)
 
     def edit_draft(self):
         """Autosave of the draft editor. Only rewrites a draft in drafts/ (same builder as `draft --update`); it can

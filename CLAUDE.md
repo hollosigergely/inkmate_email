@@ -84,7 +84,9 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
-  mail, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
+  mail, upload, Claude terminal pane). A draft's **Attach file…** button (or dropping files on an open draft) attaches
+  a file to that draft only: it is kept in `drafts/<draft>.files/` (not `files/`) and removed when the draft is sent or
+  deleted. `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-backup.sh`, `./stack-restore.sh`. See
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).

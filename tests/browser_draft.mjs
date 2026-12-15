@@ -109,6 +109,7 @@ try {
   await until(`document.getElementById("dstate").textContent === "Saved"`, "subject autosave");
   m = await disk(); ok(m.edit.subject.endsWith("(edited)") && m.check.subject.endsWith("(edited)"), "subject saved and shown in the approval bar");
   ok(await ev(`document.querySelector(".apbar .info").textContent.includes("(edited)")`), "approval bar updated after the save");
+  await ev(`document.getElementById("add-cc").click()`);  // the Cc line is hidden until asked for
   await type("#d-cc", "cc.person@example.org");
   await until(`document.getElementById("dstate").textContent === "Saved"`, "cc autosave");
   m = await disk(); ok(m.check.cc.includes("cc.person@example.org"), "Cc saved");
@@ -128,6 +129,15 @@ try {
   await ev(`document.querySelector(".achip button").click()`);
   await until(`document.getElementById("dstate").textContent === "Saved"`, "attachment removal saved");
   m = await disk(); ok(m.check.attachments.length === 0, "attachment removed again");
+  ok(await ev(`!!document.querySelector(".achips .attbtn")`), "'Attach file…' button shown");
+  await ev(`attachToDraft([new File(["temp file body"], "temp note.txt", { type: "text/plain" })])`);
+  await until(`document.querySelectorAll(".achip").length === 1 && document.getElementById("dstate").textContent === "Saved"`, "temporary attachment saved");
+  m = await disk(); ok(m.check.attachments.length === 1 && m.check.attachments[0].name === "temp note.txt", "file from the computer attached to the draft");
+  ok(m.edit.attach[0].path.startsWith("drafts/"), "stored with the draft, not in files/");
+  ok(!(await ev(`S.state.files.some(f => f.name === "temp note.txt")`)), "files/ does not list it");
+  await ev(`document.querySelector(".achip button").click()`);
+  await until(`document.getElementById("dstate").textContent === "Saved"`, "temporary attachment removal saved");
+  m = await disk(); ok(m.check.attachments.length === 0, "temporary attachment removed again");
 
   console.log("== Claude changes the draft, no unsaved typing here");
   claude("Claude v2");

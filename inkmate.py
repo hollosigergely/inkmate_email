@@ -23,7 +23,7 @@ Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers)
 mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
+import os, re, secrets, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -2105,6 +2105,26 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc=""):
     return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
+def draft_files_dir(target):
+    """drafts/NAME.files/: files attached to one draft only (the viewer's "Attach file"), not kept in files/. Removed
+    with the draft when it is sent or deleted."""
+    return target.with_suffix(".files")
+
+
+def draft_add_file(name, filename, data):
+    """Store a file for one draft (drafts/NAME.files/<random>/<safe name>, so the name is kept as given) and return its
+    path relative to the data folder, for the draft's attach list. Does not change the draft itself: the editor adds the
+    path to its attachments and autosaves, the same way as a file from files/."""
+    target = draft_file(name)
+    if len(data) > MAX_ATTACH:
+        raise ValueError(f"larger than {MAX_ATTACH // 1048576} MB; use a cloud link instead")
+    d = draft_files_dir(target) / secrets.token_hex(4)
+    d.mkdir(parents=True)
+    fn = safe_name(filename, "attachment")
+    (d / fn).write_bytes(data)
+    return {"path": (d / fn).relative_to(ROOT).as_posix(), "name": fn, "size": len(data)}
+
+
 def draft_delete(name, base_sha):
     """Delete one draft (the .eml and its .args.json / .preview.html) from drafts/. Refuses (DraftStale) if the file no
     longer hashes to base_sha, so a version the user has not seen (e.g. Claude's update) is never deleted unseen."""
@@ -2115,6 +2135,7 @@ def draft_delete(name, base_sha):
     target.unlink()  # the .eml first: from here on it is no longer a draft
     for suffix in (".args.json", ".preview.html"):
         target.with_suffix(suffix).unlink(missing_ok=True)
+    shutil.rmtree(draft_files_dir(target), ignore_errors=True)
 
 
 def draft_blank(account_id=None):
@@ -2272,6 +2293,7 @@ def send_draft(path, expect_sha=None):
         if pv.exists():
             shutil.move(str(pv), str(sent / pv.name))  # move, not rename: drafts/ and sent/ may be different volumes
         path.with_suffix(".args.json").unlink(missing_ok=True)
+        shutil.rmtree(draft_files_dir(path), ignore_errors=True)  # the draft's own attachments: they are in the sent mail
     except OSError as e:
         print(f"note: could not move the preview file: {e}", file=sys.stderr)
     return {"account": acct.id, "subject": str(msg["Subject"]), "to": str(msg["To"])}

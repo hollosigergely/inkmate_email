@@ -397,6 +397,62 @@ class T(unittest.TestCase):
         self.assertEqual(cm.exception.code, 403)
         self.assertEqual(len(SENT), n_sent)  # editing never sends
 
+    def test_draft_attach_endpoint(self):  # "Attach file" in the draft editor: a file for that draft only
+        port = 8050
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+
+        def req(path, method="GET", data=None, h=None):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+
+        UP = {"X-Mail-Upload": "1", "Content-Type": "application/octet-stream"}
+        att = lambda draft, name, data, h=UP: req(f"/api/draft/attach?draft={draft}&name={urllib.parse.quote(name)}", "POST", data, h)
+        self.draft("--reply", "alpha", "INBOX", "1", "--text", "see attached", "--name", "at1")
+        path, n_sent = R / "drafts" / "at1.eml", len(SENT)
+        files_before = sorted(p.name for p in (R / "files").iterdir())
+        sha0 = hashlib.sha256(path.read_bytes()).hexdigest()
+        c, d = att("at1.eml", "../../Árvíz report.pdf", b"%PDF-1 hi")
+        self.assertEqual(c, 200, d)
+        self.assertEqual((d["name"], d["size"]), ("Árvíz report.pdf", 9))
+        self.assertTrue(d["path"].startswith("drafts/at1.files/"), d)
+        self.assertEqual((R / d["path"]).read_bytes(), b"%PDF-1 hi")
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), sha0)  # storing alone does not change the draft
+        c2, d2 = att("at1.eml", "Árvíz report.pdf", b"second")  # same name again: both kept, name unchanged
+        self.assertEqual((c2, d2["name"]), (200, "Árvíz report.pdf"))
+        self.assertNotEqual(d2["path"], d["path"])
+        self.assertEqual(sorted(p.name for p in (R / "files").iterdir()), files_before)  # files/ is not touched
+        # the editor adds the path and autosaves: the file is in the draft, and the CLI's --update keeps it
+        body = {"draft": "at1.eml", "base": sha0, "to": "bob@example.org", "cc": "", "subject": "Re: Plain",
+                "text": "see attached", "attach": [d["path"]], "drop": []}
+        c, e = req("/api/draft/edit", "POST", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        self.assertEqual(c, 200, e)
+        self.assertEqual([(a["name"], a["size"]) for a in e["edit"]["attach"]], [("Árvíz report.pdf", 9)])
+        self.assertEqual([p.get_filename() for p in self.parse("at1").iter_attachments()], ["Árvíz report.pdf"])
+        self.draft("--update", "drafts/at1.eml", "--text", "see attached (v2)")
+        self.assertEqual([p.get_filename() for p in self.parse("at1").iter_attachments()], ["Árvíz report.pdf"])
+        # refused: no header / foreign origin / bad or unknown draft / not a draft name
+        self.assertEqual(att("at1.eml", "x", b"x", {})[0], 403)
+        self.assertEqual(att("at1.eml", "x", b"x", {**UP, "Origin": "http://evil.test"})[0], 403)
+        for bad in ("../outside.eml", "sub/x.eml", "x.txt", "at1.files"):
+            self.assertIn(att(bad, "x", b"x")[0], (400, 404), bad)
+        self.assertEqual(att("nope.eml", "x", b"x")[0], 404)
+        self.assertFalse((R / "drafts" / "nope.files").exists())
+        # sending removes the draft's own files (they are in the sent mail)
+        inkmate.send_draft(path, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(len(SENT), n_sent + 1)
+        del SENT[n_sent:]  # the mock outbox is shared: test_send_rules expects it empty
+        self.assertFalse((R / "drafts" / "at1.files").exists())
+        # deleting a draft removes them too
+        self.draft("--to", "a@b.c", "--subject", "s", "--text", "x", "--name", "at2")
+        self.assertEqual(att("at2.eml", "y.txt", b"y")[0], 200)
+        p2 = R / "drafts" / "at2.eml"
+        inkmate.draft_delete("at2.eml", hashlib.sha256(p2.read_bytes()).hexdigest())
+        self.assertFalse((R / "drafts" / "at2.files").exists())
+
     def test_draft_new_endpoint(self):  # Reply / Reply all / Forward buttons
         port = 8043
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")

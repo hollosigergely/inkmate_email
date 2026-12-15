@@ -309,6 +309,9 @@
   .achip button:hover { background:rgba(192,38,26,.12); color:var(--bad); }
   .achips select { font:inherit; font-size:11.5px; color:var(--muted); background:var(--solid); border:1px dashed var(--line2);
                    border-radius:6px; padding:4px 10px; max-width:240px; cursor:pointer; }
+  .achips .attbtn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:11.5px; color:var(--accent);
+                    background:var(--solid); border:1px dashed var(--accent); border-radius:6px; padding:4px 10px; cursor:pointer; }
+  .achips .attbtn:hover { background:var(--soft); }
   .apbar { margin:0 10px 10px; padding:12px 16px; border-radius:10px; background:var(--solid); border:1px solid var(--line2);
            box-shadow:0 -8px 24px rgba(16,40,32,.07); flex:none; font-size:12px; }
   .apbar .row1 { display:flex; flex-wrap:wrap; align-items:center; gap:10px 18px; }
@@ -803,8 +806,26 @@ function renderChips() {
     const f = free.find(x => x.name === sel.value); if (!f) return;
     D.attach.push({ path: "files/" + f.name, name: f.name, size: f.size }); markDirty(); renderChips();
   };
-  box.append(sel);
+  const pick = el("input", { type: "file", multiple: true, hidden: true });
+  pick.onchange = () => { attachToDraft([...pick.files]); pick.value = ""; };
+  box.append(el("button", { class: "attbtn", title: "Attach a file from your computer to this draft only (it is not kept in files/)",
+    onclick: () => pick.click() }, icon("clip", 13), "Attach file…"), pick, sel);
 }
+async function attachToDraft(files) {  // stored beside this draft (drafts/NAME.files/), then added like a files/ file
+  if (!D?.edit?.editable) return;
+  const key = D.key;
+  for (const f of files) {
+    if (f.size > S.state.max_upload) { toast(`${f.name}: larger than ${fmtSize(S.state.max_upload)}, use a cloud link instead`, 5000); continue; }
+    try {
+      const r = await api(`/api/draft/attach?draft=${enc(key)}&name=${enc(f.name)}`, { method: "POST", body: f,
+        headers: { "Content-Type": "application/octet-stream", "X-Mail-Upload": "1" } });
+      if (D?.key !== key) return;
+      D.attach.push(r); markDirty(); renderChips();
+      toast(`Attached ${r.name}`);
+    } catch (e) { toast(`${f.name}: ${e.message}`, 5000); }
+  }
+}
+function draftOpen() { return !!(D?.edit?.editable && document.querySelector(".achips")); }
 function renderConflict() {
   const old = document.querySelector(".banner.conflict"); if (old) old.remove();
   updateSend();
@@ -1220,10 +1241,13 @@ async function uploadFiles(files) {
 $("upload").onclick = () => $("pick").click();
 $("pick").onchange = e => { uploadFiles([...e.target.files]); e.target.value = ""; };
 let dragN = 0;
-addEventListener("dragenter", e => { if (e.dataTransfer?.types?.includes("Files")) { dragN++; $("drop").style.display = "flex"; } });
+addEventListener("dragenter", e => { if (e.dataTransfer?.types?.includes("Files")) {
+  dragN++; $("drop").textContent = draftOpen() ? "Drop files to attach them to this draft" : "Drop files to upload to files/";
+  $("drop").style.display = "flex"; } });
 addEventListener("dragleave", () => { if (--dragN <= 0) { dragN = 0; $("drop").style.display = "none"; } });
 addEventListener("dragover", e => e.preventDefault());
-addEventListener("drop", e => { e.preventDefault(); dragN = 0; $("drop").style.display = "none"; uploadFiles([...e.dataTransfer.files]); });
+addEventListener("drop", e => { e.preventDefault(); dragN = 0; $("drop").style.display = "none";
+  const fs = [...e.dataTransfer.files]; if (draftOpen()) attachToDraft(fs); else uploadFiles(fs); });
 
 /* ---------- controls ---------- */
 let qTimer;
