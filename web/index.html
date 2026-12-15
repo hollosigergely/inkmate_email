@@ -902,7 +902,10 @@ async function openMsg(item) {
     el("div", { class: "acts" },
       ...[["reply", "Reply"], ["replyall", "Reply all"], ["forward", "Forward"]].map(([mode, label]) =>
         el("button", { class: "abtn", title: `${label}: start a draft (nothing is sent)`,
-          onclick: ev => startDraft(ev.currentTarget, { a, f: folder, k: key, mode }) }, icon(mode, 13), label))),
+          onclick: ev => startDraft(ev.currentTarget, { a, f: folder, k: key, mode }) }, icon(mode, 13), label)),
+      el("button", { class: "abtn del", id: "m-del", title: is_trash(folder) ? "Delete for good, also on the mail server (Del)"
+          : "Delete: moved to the Trash on the mail server (Del)",
+        onclick: ev => deleteMail(ev.currentTarget, { a, f: folder, k: key, subject: h.Subject }) }, icon("trash", 13), "Delete")),
     meta, el("div", { class: "ref" }, code)));
   const imgKey = rk(a, folder, key), showImg = S.images.has(imgKey);
   if (m.remote_images && !showImg)
@@ -989,6 +992,31 @@ async function deleteDraft(btn) {
   }
   if (S.sel === key) { S.sel = null; S.shown = null; D = null; emptyReader("Draft deleted."); }
   toast("Draft deleted"); S.version = null; poll();
+}
+
+/* Delete button / Del key of a mail: asks, removes it here, the server moves it to the Trash in the background (in a
+   Trash folder itself: deleted for good). Then the next mail of the list opens, like in other mail programs. */
+const is_trash = f => /trash|deleted/i.test(f);
+async function deleteMail(btn, m) {
+  const where = is_trash(m.f) ? "It is deleted from the mail server for good." : "It is moved to the Trash on the mail server.";
+  if (!confirm(`Delete “${m.subject || "(no subject)"}”?\n${where}`)) return;
+  if (btn) btn.disabled = true;
+  const i = S.list.findIndex(x => x.key === m.k && (x.account || S.acct) === m.a);
+  let r;
+  try {
+    r = await api("/api/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ a: m.a, f: m.f, k: m.k }) });
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    if (e.status !== 404) { toast("Not deleted: " + e.message, 5000); return; }  // 404: already gone
+  }
+  toast(r && !r.server ? "Deleted here (not found on the mail server: it stays there)" : "Deleted", r && !r.server ? 5000 : 2200);
+  S.list = S.list.filter((x, j) => j !== i);
+  const next = i >= 0 ? S.list[Math.min(i, S.list.length - 1)] : null;
+  if (S.sel === m.k && S.selAcct === m.a) {
+    S.sel = null; S.shown = null;
+    if (next) { await openMsg(next); scrollToRow(S.list.indexOf(next)); } else emptyReader("Select a message");
+  }
+  renderList(); S.version = null; poll();
 }
 
 /* Reply / Reply all / Forward: the server creates the draft (never sends); then it opens in the draft editor */
@@ -1110,6 +1138,7 @@ $("bell").onclick = async () => {
 document.addEventListener("keydown", e => {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) || document.querySelector("#term iframe:focus")) { if (e.key === "Escape") e.target.blur(); return; }
   if (e.key === "/") { e.preventDefault(); $("search").focus(); return; }
+  if (e.key === "Delete" && !D && S.sel && $("m-del")) { e.preventDefault(); $("m-del").click(); return; }
   if (!["j", "k", "ArrowDown", "ArrowUp"].includes(e.key) || !S.list.length) return;
   e.preventDefault();
   const i = S.list.findIndex(m => m.key === S.sel);

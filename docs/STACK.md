@@ -4,7 +4,7 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 
 | | `mail` | `claude` |
 |---|---|---|
-| does | sync (IMAP download; marks mails I open as read), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
+| does | sync (IMAP download; marks mails I open as read, moves mails I delete to the Trash), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
 | secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
 | data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
@@ -62,6 +62,8 @@ docker compose up -d claude
 - **New mail** (top bar) starts an empty draft (asks which account when there are several). In To and Cc, typing two or
   more letters suggests addresses from the downloaded mail (people you wrote to first, accents ignored: `kovacs` finds
   Kovács); arrows + Enter/Tab pick one, Escape closes.
+- **Delete** on a mail (or the Del key) asks, removes it here and moves it to the Trash on the mail server (in the Trash
+  itself: deleted for good); the next mail opens. Claude cannot delete mail.
 - **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked
   again; it never sends.
 - Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude

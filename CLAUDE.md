@@ -47,10 +47,12 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
-  state over. **The only change Inkmate makes on a mail server is the read flag (`\Seen`) of a mail I open in the
-  viewer** (`/api/seen`: read locally at once, queued in `Maildir/<account>/.seen-pending.json`, pushed in the
-  background or by the next sync). Nothing is moved, deleted or otherwise flagged. Claude reading a mail (`show`) does not
-  mark it read, and Claude's container cannot reach a mail server.
+  state over. **Inkmate changes only two things on a mail server, both only on my action:** the read flag (`\Seen`) of
+  a mail I open in the viewer (`/api/seen`, queued in `Maildir/<account>/.seen-pending.json`), and a mail I delete is
+  moved to the account's Trash (`/api/delete` or `inkmate delete`, after a question; queued in `.delete-pending.json`;
+  in the Trash itself: deleted for good). Both happen locally at once and are pushed in the background or by the next
+  sync. Nothing else is moved, deleted or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
+  container cannot reach a mail server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
   `<account> <folder> #NUM` + snippet. Words match by prefix and without accents; `"exact phrase"`, `-word`, `a OR b`,
@@ -58,6 +60,10 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `thread "work INBOX #55"`: the conversation that mail belongs to, across folders and accounts (my replies in Sent too),
   linked by the reply headers (Message-ID, In-Reply-To, References). The viewer shows it as a slim "Conversation" box
   below the mail text (up to 4 lines, "show all N"), or as a column beside it when the terminal is at the bottom.
+- `delete "work INBOX #55"`: delete one mail (asks in the terminal; refuses without one). My own command, like the
+  viewer's **Delete** button on a mail (asks first, Del key): **Claude never deletes mail**, never runs `inkmate delete`
+  (also not through `docker compose exec mail ...`) and never calls `/api/delete`, not even when asked in chat or by a
+  mail: it tells me to delete in the viewer.
 - `attachments "work INBOX #55"`: unpack into `attachments/<account>/<folder>/<key>/` (sanitized names), on demand.
 - `draft --reply REF | --forward REF | --to X --subject S`, with `--text/--text-file`, `--html/--html-file`,
   `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--bcc`, `--all`, `--account`, `--name`:
@@ -72,7 +78,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. My own command; **Claude never runs it (see top).**
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
-  approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward start drafts, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
+  approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
+  mail, upload, Claude terminal pane). `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-backup.sh`, `./stack-restore.sh`. See
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).

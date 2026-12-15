@@ -10,6 +10,7 @@
   inkmate show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
   inkmate thread "work INBOX #55"       the conversation that mail belongs to (all folders and accounts)
   inkmate attachments "work INBOX #55"   unpack its attachments into attachments/work/INBOX/<key>/
+  inkmate delete "work INBOX #55"       delete it (asks first): moved to the Trash on the server (the user's command)
   inkmate draft ...                     build a reply/forward/new draft (.eml + .preview.html) in drafts/
   inkmate check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
   inkmate send drafts/x.eml             send one draft (the user's own command; Claude never runs it)
@@ -332,12 +333,14 @@ def ensure_dirs():
         pass  # read-only mounts (claude container): the folders are prepared by the mail container
 
 
-# ---------- read state (the \Seen flag) between Inkmate and the mail server ----------
-# The only thing Inkmate changes on a mail server is the read flag: a mail opened in the viewer is marked read there
-# (queued in Maildir/<account>/.seen-pending.json, pushed right away or at the next sync), and every sync takes the
-# server's read/unread state over (read elsewhere = read here). Nothing is moved, deleted or otherwise flagged.
+# ---------- read state (the \Seen flag) and deleting, between Inkmate and the mail server ----------
+# Inkmate changes two things on a mail server, both only on my action: the read flag of a mail I open in the viewer
+# (queued in Maildir/<account>/.seen-pending.json), and a mail I delete (viewer or `inkmate delete`, after a question)
+# is moved to the account's Trash folder (queued in .delete-pending.json). Both queues are pushed right away or at the
+# next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
 
-UIDS_FILE, PENDING_FILE = ".inkmate-uids.json", ".seen-pending.json"
+UIDS_FILE, PENDING_FILE, DELETE_FILE = ".inkmate-uids.json", ".seen-pending.json", ".delete-pending.json"
+TRASH_NAMES = ("Deleted Items", "Trash", "[Gmail]/Trash", "INBOX.Trash", "Deleted Messages", "Deleted")
 
 
 def _uid_map(acct, local):
@@ -356,12 +359,12 @@ def _save_uid_map(acct, local, m):
 
 
 @contextlib.contextmanager
-def _pending(acct):
-    """The queue of read marks not yet on the server: {local folder: [keys]}, locked while used."""
+def _queue(acct, name):
+    """A queue of changes not yet on the server: {local folder: [items]}, locked while used."""
     acct.dir.mkdir(parents=True, exist_ok=True)
-    with open(acct.dir / ".seen-pending.lock", "w") as lf:
+    with open(acct.dir / name.replace(".json", ".lock"), "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
-        p = acct.dir / PENDING_FILE
+        p = acct.dir / name
         try:
             q = json.loads(p.read_text())
         except (OSError, ValueError):
@@ -370,9 +373,14 @@ def _pending(acct):
         yield q
         q = {f: ks for f, ks in q.items() if ks}
         if json.dumps(q, sort_keys=True) != before:
-            tmp = p.with_name(f".{PENDING_FILE}.{os.getpid()}.tmp")
+            tmp = p.with_name(f".{name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(q))
             os.replace(tmp, p)
+
+
+def _pending(acct):
+    """The queue of read marks not yet on the server: {local folder: [keys]}."""
+    return _queue(acct, PENDING_FILE)
 
 
 def _set_seen_local(acct, local, key, seen, entry=None):
@@ -487,6 +495,104 @@ def push_seen(acct, M=None):
     return done
 
 
+def is_trash(folder):
+    """A Trash-like folder by its name (deleting a mail there removes it from the server for good)."""
+    return bool(re.search(r"trash|deleted", folder, re.I))
+
+
+def delete_mail(acct, local, key):
+    """The user deleted this mail (viewer or `inkmate delete`, after a question): removed here at once, and queued to
+    be moved to the Trash on the server. Returns True if the server copy is known (else it is removed here only)."""
+    if local not in acct.local_folders:
+        raise KeyError(local)
+    entry = Folder(acct, local).find(key)
+    if entry is None:
+        raise KeyError(key)
+    umap = _uid_map(acct, local)
+    uid = umap["map"].pop(key, None)
+    if uid is not None:
+        with _queue(acct, DELETE_FILE) as q:
+            if [umap["uidvalidity"], uid] not in q.setdefault(local, []):
+                q[local].append([umap["uidvalidity"], uid])
+        _save_uid_map(acct, local, umap)
+    with _pending(acct) as q:  # a read mark still queued for it is moot
+        if key in q.get(local, []):
+            q[local].remove(key)
+    entry[0].unlink(missing_ok=True)
+    index_update(acct, local)
+    return uid is not None
+
+
+def _trash_folder(M):
+    """The server's Trash folder as a quoted IMAP name: the one LIST marks \\Trash (RFC 6154), else a usual name."""
+    typ, data = M.list()
+    names = {}
+    for line in data or []:
+        if not isinstance(line, bytes):
+            continue
+        m = re.match(rb'\(([^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (.+)$', line)
+        if not m:
+            continue
+        name = m.group(2).decode("ascii", "replace").strip()
+        if not name.startswith('"'):
+            name = f'"{name}"'
+        if b"\\trash" in m.group(1).lower():
+            return name
+        names[name.strip('"').lower()] = name
+    return next((names[n.lower()] for n in TRASH_NAMES if n.lower() in names), None)
+
+
+def push_deletes(acct, M=None):
+    """Move the deleted mails to the server's Trash (UID MOVE; without MOVE: COPY + \\Deleted + UID EXPUNGE of just
+    those mails). Mails deleted in the Trash itself are removed for good there. Returns how many were done."""
+    with _queue(acct, DELETE_FILE) as q:
+        work = {f: [list(x) for x in items] for f, items in q.items() if items}
+    if not work:
+        return 0
+    own = M is None
+    M = M or imap_open(acct)
+    done = 0
+    try:
+        caps = {c.upper() for c in getattr(M, "capabilities", ())}  # announced before login; ask again after it
+        with contextlib.suppress(Exception):
+            typ, data = M.capability()
+            if typ == "OK" and data and data[-1]:
+                caps |= {c.upper() for c in data[-1].decode("ascii", "replace").split()}
+        trash = _trash_folder(M)
+        for local, items in work.items():
+            folder = next((f for f in acct.folders if acct.local(f) == local), None)
+            if folder:
+                typ, _ = M.select(f'"{folder}"')  # read-write: needed to move or delete
+                if typ != "OK":
+                    continue
+                uidv = M.response("UIDVALIDITY")[1][0].decode()
+                uids = sorted({u for v, u in items if v == uidv})  # other UIDVALIDITY: those UIDs mean nothing now
+                in_trash = trash is not None and trash.strip('"').lower() == folder.lower()
+                if uids and not trash and not in_trash:
+                    raise RuntimeError("no Trash folder found on the server")
+                for i in range(0, len(uids), 200):
+                    seq = ",".join(map(str, uids[i:i + 200]))
+                    if not in_trash and "MOVE" in caps:
+                        ok = M.uid("MOVE", seq, trash)[0] == "OK"
+                    else:
+                        ok = in_trash or M.uid("COPY", seq, trash)[0] == "OK"
+                        ok = ok and M.uid("STORE", seq, "+FLAGS.SILENT", "(\\Deleted)")[0] == "OK"
+                        if ok and "UIDPLUS" in caps:  # only these mails; without UIDPLUS they stay marked \Deleted
+                            M.uid("EXPUNGE", seq)
+                    if not ok:
+                        raise RuntimeError(f"the server refused to delete mails in {folder}")
+                done += len(uids)
+            with _queue(acct, DELETE_FILE) as q:
+                q[local] = [x for x in q.get(local, []) if x not in items]
+    finally:
+        if own:
+            try:
+                M.logout()
+            except Exception:
+                pass
+    return done
+
+
 def _pull_seen(M, acct, local, umap):
     """Take the server's read/unread state over for the mails with a known UID (except marks still queued)."""
     if not umap["map"]:
@@ -518,6 +624,12 @@ def sync_account(acct, days):
             print(f"{acct.id}: marked {n} read on the server")
     except Exception as e:
         print(f"{acct.id}: could not mark mails read on the server ({e}); will retry")
+    try:
+        n = push_deletes(acct, M)
+        if n:
+            print(f"{acct.id}: moved {n} deleted to the Trash on the server")
+    except Exception as e:
+        print(f"{acct.id}: could not delete mails on the server ({e}); will retry")
     for folder in acct.folders:
         local = acct.local(folder)
         typ, _ = M.select(f'"{folder}"', readonly=True)  # read-only: downloading never changes the server
@@ -1301,6 +1413,39 @@ def unique(names, name):
         cand = f"{base}-{n}.{ext}" if ext else f"{base}-{n}"
     names.add(cand)
     return cand
+
+
+def delete_cmd(args):
+    """Delete one mail after a question in the terminal: removed here, moved to the Trash on the server."""
+    refuse_if_claude_role("delete")
+    acct, folder, num = parse_ref(args.ref, args.account)
+    key, _, m = get_message(acct, folder, num)
+    if not sys.stdin.isatty():
+        sys.exit("delete asks before it deletes: run it in a terminal (docker compose exec mail inkmate delete ...)")
+    print(f"[{acct.id} {folder} #{num}]")
+    for h in ("Date", "From", "Subject"):
+        print(f"{h}: {m[h] or ''}")
+    where = ("It is deleted from the mail server for good." if is_trash(folder)
+             else "It is moved to the Trash on the mail server.")
+    if input(f"Delete this mail? {where} [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Not deleted.")
+        return
+    on_server = delete_mail(acct, folder, key)
+    if not on_server:
+        print("Deleted here. Inkmate does not know this mail's place on the server: it stays there.")
+        return
+    with open(MAILDIR / ".sync.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Deleted here; a sync is running, it moves the mail to the Trash on the server.")
+            return
+        try:
+            push_deletes(acct)
+            print("Deleted (moved to the Trash on the server)." if not is_trash(folder)
+                  else "Deleted, also on the server.")
+        except (Exception, SystemExit) as e:
+            print(f"Deleted here; the server could not be reached ({e}). The next sync deletes it there.")
 
 
 def attachments_cmd(args):
@@ -2170,6 +2315,8 @@ def build_parser():
     s.add_argument("ref", nargs="+", help='e.g. "work INBOX #55"')
     s = add("show", show, help="read one mail as text")
     s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "work INBOX #55"')
+    s = add("delete", delete_cmd, help="delete one mail (asks first; moved to the Trash on the server)")
+    s.add_argument("ref", nargs="+", help='e.g. "work INBOX #55"')
     s = add("attachments", attachments_cmd, help="unpack a mail's attachments into attachments/")
     s.add_argument("ref", nargs="+", help='e.g. "work INBOX #55"')
     s = add("draft", draft_cmd, help="build a draft .eml (+ preview) in drafts/")

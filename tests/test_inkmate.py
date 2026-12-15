@@ -787,6 +787,169 @@ class T(unittest.TestCase):
         finally:
             inkmate.push_seen = orig
 
+    def test_delete_mail(self):  # removed here at once, moved to the Trash on the server; only the deleted mails
+        def raw(n):
+            m = EmailMessage(); m["From"] = f"P{n} <p{n}@example.org>"; m["Subject"] = f"del {n}"
+            m["Message-ID"] = f"<d{n}@x>"; m["Date"] = email.utils.formatdate(1795000000 + n * 1000)
+            m.set_content(f"body {n}")
+            return m.as_bytes()
+
+        class FakeIMAP:
+            def __init__(s, caps):
+                s.capabilities, s.log, s.ro, s.box = caps, [], True, None
+                s.boxes = {'"INBOX"': {1: raw(1), 2: raw(2), 3: raw(3)}, '"Deleted Items"': {}}
+                s.flags = {}
+            def capability(s): return "OK", [" ".join(s.capabilities).encode()]
+            def list(s):
+                return "OK", [b'(\\HasNoChildren) "/" INBOX', b'(\\HasNoChildren \\Trash) "/" "Deleted Items"',
+                              b'(\\HasNoChildren \\Sent) "/" "Sent Items"']
+            def select(s, box, readonly=False):
+                s.ro, s.box = readonly, box; s.log.append(("select", box, readonly)); return "OK", [b"3"]
+            def response(s, name): return name, [b"777"]
+            def logout(s): pass
+            def uid(s, cmd, *a):
+                if cmd in ("MOVE", "COPY", "STORE", "EXPUNGE"):
+                    assert not s.ro, f"{cmd} on a read-only folder"
+                    s.log.append((cmd, s.box) + a)
+                    uids = [int(u) for u in a[0].split(",")]
+                    if cmd in ("MOVE", "COPY"):
+                        for u in uids: s.boxes[a[1]][100 + u] = s.boxes[s.box][u]
+                    if cmd == "MOVE":
+                        for u in uids: del s.boxes[s.box][u]
+                    if cmd == "STORE":
+                        for u in uids: s.flags[(s.box, u)] = a[2]
+                    if cmd == "EXPUNGE":
+                        for u in uids: s.boxes[s.box].pop(u)
+                    return "OK", []
+                if cmd == "SEARCH":
+                    return "OK", [" ".join(str(u) for u in s.boxes[s.box]).encode()]
+                if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
+                    u = int(a[0]); body = s.boxes[s.box][u]
+                    return "OK", [(f"1 (UID {u} FLAGS () BODY[] {{{len(body)}}}".encode(), body), b")"]
+                if cmd == "FETCH" and "FLAGS" in a[1]:
+                    return "OK", [f"{u} (UID {u} FLAGS ())".encode() for u in s.boxes[s.box]]
+                raise AssertionError((cmd, a))
+
+        acct = inkmate.Account("delta", {"provider": "imap", "address": "delta@example.test", "imap_host": "i.test",
+                                         "smtp_host": "s.test", "folders": ["INBOX", "Deleted Items"]})
+        orig = inkmate.imap_open
+        try:
+            fake = FakeIMAP(("IMAP4REV1", "MOVE", "UIDPLUS"))
+            inkmate.imap_open = lambda a: fake
+            inkmate.sync_account(acct, None)
+            subj = lambda f="INBOX": sorted(r["subject"] for r in inkmate.folder_rows(acct, f))
+            key = lambda n, f="INBOX": next(r["key"] for r in inkmate.folder_rows(acct, f) if r["subject"] == f"del {n}")
+            self.assertEqual(subj(), ["del 1", "del 2", "del 3"])
+            self.assertFalse([l for l in fake.log if l[0] in ("MOVE", "COPY", "STORE", "EXPUNGE")])  # sync alone: nothing
+            # delete: gone here at once (index too), nothing on the server yet
+            k2 = key(2)
+            inkmate.mark_seen(acct, "INBOX", k2)
+            self.assertTrue(inkmate.delete_mail(acct, "INBOX", k2))
+            self.assertEqual(subj(), ["del 1", "del 3"])
+            self.assertNotIn(k2, inkmate._uid_map(acct, "INBOX")["map"])
+            with inkmate._pending(acct) as q:
+                self.assertNotIn(k2, q.get("INBOX", []))  # its read mark is moot
+            self.assertRaises(KeyError, inkmate.delete_mail, acct, "INBOX", k2)
+            self.assertRaises(KeyError, inkmate.delete_mail, acct, "Nope", k2)
+            self.assertIn(2, fake.boxes['"INBOX"'])
+            # pushed: only mail 2, moved to the folder LIST marks \\Trash, on the folder opened read-write
+            fake.log.clear()
+            self.assertEqual(inkmate.push_deletes(acct), 1)
+            self.assertEqual([l for l in fake.log if l[0] == "MOVE"], [("MOVE", '"INBOX"', "2", '"Deleted Items"')])
+            self.assertIn(("select", '"INBOX"', False), fake.log)
+            self.assertEqual(sorted(fake.boxes['"INBOX"']), [1, 3])
+            self.assertEqual(inkmate.push_deletes(acct), 0)  # queue empty: no connection
+            # the next sync downloads it into the local Trash (synced folder); the INBOX is not downloaded again
+            inkmate.sync_account(acct, None)
+            self.assertEqual(subj(), ["del 1", "del 3"])
+            self.assertEqual(subj("Deleted Items"), ["del 2"])
+            # deleting in the Trash itself: removed there for good (\\Deleted + UID EXPUNGE of just that mail)
+            fake.log.clear()
+            inkmate.delete_mail(acct, "Deleted Items", key(2, "Deleted Items"))
+            self.assertEqual(inkmate.push_deletes(acct), 1)
+            ops = [l for l in fake.log if l[0] in ("MOVE", "COPY", "STORE", "EXPUNGE")]
+            self.assertEqual(ops, [("STORE", '"Deleted Items"', "102", "+FLAGS.SILENT", "(\\Deleted)"),
+                                   ("EXPUNGE", '"Deleted Items"', "102")])
+            self.assertEqual(fake.boxes['"Deleted Items"'], {})
+            # a server without MOVE: COPY, \\Deleted and UID EXPUNGE of only that mail; done by the sync itself
+            fake.capabilities = ("IMAP4REV1", "UIDPLUS"); fake.log.clear()
+            inkmate.delete_mail(acct, "INBOX", key(3))
+            inkmate.sync_account(acct, None)
+            ops = [l for l in fake.log if l[0] in ("MOVE", "COPY", "STORE", "EXPUNGE")]
+            self.assertEqual(ops, [("COPY", '"INBOX"', "3", '"Deleted Items"'),
+                                   ("STORE", '"INBOX"', "3", "+FLAGS.SILENT", "(\\Deleted)"), ("EXPUNGE", '"INBOX"', "3")])
+            self.assertEqual(sorted(fake.boxes['"INBOX"']), [1])
+            # without UIDPLUS: no EXPUNGE at all (it would remove other mails marked \\Deleted too)
+            fake.capabilities = ("IMAP4REV1",); fake.log.clear()
+            inkmate.delete_mail(acct, "INBOX", key(1))
+            inkmate.push_deletes(acct)
+            self.assertEqual([l[0] for l in fake.log if l[0] in ("MOVE", "COPY", "STORE", "EXPUNGE")], ["COPY", "STORE"])
+            # a UID from before the folder was recreated (other UIDVALIDITY) is dropped, never applied
+            with inkmate._queue(acct, inkmate.DELETE_FILE) as q:
+                q["INBOX"] = [["111", 1]]
+            fake.log.clear()
+            self.assertEqual(inkmate.push_deletes(acct), 0)
+            self.assertFalse([l for l in fake.log if l[0] in ("MOVE", "COPY", "STORE", "EXPUNGE")])
+            self.assertFalse((acct.dir / inkmate.DELETE_FILE).exists() and json.loads((acct.dir / inkmate.DELETE_FILE).read_text()))
+            # a mail without a known UID: removed here only
+            box = mailbox.Maildir(acct.dir / "INBOX")
+            k9 = box.add(mailbox.MaildirMessage(raw(9)))
+            self.assertFalse(inkmate.delete_mail(acct, "INBOX", k9))
+            self.assertEqual(subj(), [])
+        finally:
+            inkmate.imap_open = orig
+        # the CLI asks in a terminal; without one (e.g. run by a program) it refuses before deleting anything
+        r = subprocess.run([sys.executable, str(HERE / "inkmate.py"), "delete", "alpha INBOX #1"], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, env={**os.environ})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("asks before it deletes", r.stderr)
+        r = subprocess.run([sys.executable, str(HERE / "inkmate.py"), "delete", "alpha INBOX #1"], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, env={**os.environ, "INKMATE_NO_SEND": "1"})
+        self.assertIn("disabled", r.stderr)
+        self.assertEqual(len(inkmate.folder_rows(inkmate.get_account("alpha"), "INBOX")), 2)
+
+    def test_delete_endpoint(self):
+        port = 8048
+        cfg = R / "config/accounts/omega.json"
+        cfg.write_text(json.dumps({"provider": "imap", "address": "omega@example.test", "imap_host": "i.test",
+                                   "smtp_host": "s.test", "folders": ["INBOX"]}))
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        pushed = []
+        orig = inkmate.push_deletes
+        inkmate.push_deletes = lambda acct, M=None: pushed.append(acct.id) or 0
+        try:
+            add("omega", "Gone", "Fay <fay@example.org>", n=1)
+            add("omega", "Stays", "Gus <gus@example.org>", n=2)
+            omega = inkmate.get_account("omega")
+            row = next(r for r in inkmate.folder_rows(omega, "INBOX") if r["subject"] == "Gone")
+            inkmate._save_uid_map(omega, "INBOX", {"uidvalidity": "5", "map": {row["key"]: 7}})
+            threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+
+            def post(h, d):
+                r = urllib.request.Request(f"http://localhost:{port}/api/delete", data=json.dumps(d).encode(),
+                                           method="POST", headers=h)
+                try:
+                    with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read())
+                except urllib.error.HTTPError as e: return e.code, None
+            body = {"a": "omega", "f": "INBOX", "k": row["key"]}
+            self.assertEqual(post({"Content-Type": "application/json"}, body)[0], 403)  # no Origin
+            self.assertEqual(post({"Origin": f"http://localhost:{port}"}, body)[0], 403)  # not JSON
+            self.assertEqual(post({"Origin": "http://evil.example", "Content-Type": "application/json"}, body)[0], 403)
+            self.assertEqual(len(inkmate.folder_rows(omega, "INBOX")), 2)  # nothing deleted by refused requests
+            ok = {"Origin": f"http://localhost:{port}", "Content-Type": "application/json"}
+            self.assertEqual(post(ok, {"a": "omega", "f": "Drafts", "k": "x.eml"})[0], 400)  # drafts: their own button
+            self.assertEqual(post(ok, body), (200, {"ok": True, "server": True}))
+            self.assertEqual([r["subject"] for r in inkmate.folder_rows(omega, "INBOX")], ["Stays"])
+            self.assertEqual(json.loads((omega.dir / inkmate.DELETE_FILE).read_text()), {"INBOX": [["5", 7]]})
+            for _ in range(20):
+                if pushed: break
+                time.sleep(0.1)
+            self.assertIn("omega", pushed)  # handed to the background pusher
+            self.assertEqual(post(ok, body)[0], 404)  # already gone
+        finally:
+            inkmate.push_deletes = orig
+            cfg.unlink()
+
     def test_search_command(self):
         r = run("search", "arvizturo")
         self.assertEqual(r.returncode, 0, r.stderr)

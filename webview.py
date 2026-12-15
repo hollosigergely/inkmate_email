@@ -317,8 +317,9 @@ SYNC = None
 
 
 class SeenPusher:
-    """Marks the mails opened in the viewer read on the mail server, in the background (inkmate.push_seen). Waits for
-    a running sync (one IMAP writer at a time); if the server cannot be reached, the queue stays for the next sync."""
+    """Pushes my changes to the mail servers in the background: read marks of the mails opened in the viewer
+    (inkmate.push_seen) and deleted mails, moved to the Trash (inkmate.push_deletes). Waits for a running sync (one
+    IMAP writer at a time); if the server cannot be reached, the queues stay for the next sync."""
 
     def __init__(self):
         self.wake = threading.Event()
@@ -328,7 +329,11 @@ class SeenPusher:
             self.wake.wait()
             self.wake.clear()
             for acct in accts().values():
-                if not (acct.dir / inkmate.PENDING_FILE).exists():
+                todo = [(name, fn, msg) for name, fn, msg in (
+                    (inkmate.PENDING_FILE, inkmate.push_seen, "marked {n} read on the server"),
+                    (inkmate.DELETE_FILE, inkmate.push_deletes, "moved {n} deleted to the Trash on the server"))
+                    if (acct.dir / name).exists()]
+                if not todo:
                     continue
                 try:
                     with open(inkmate.MAILDIR / ".sync.lock", "w") as lock:
@@ -340,11 +345,17 @@ class SeenPusher:
                                 time.sleep(5)
                         else:
                             continue
-                        n = inkmate.push_seen(acct)
-                    if n:
-                        print(time.strftime("%H:%M:%S"), f"marked {n} read on the server ({acct.id})", flush=True)
+                        for _, fn, msg in todo:
+                            try:
+                                n = fn(acct)
+                            except (Exception, SystemExit) as e:
+                                print(time.strftime("%H:%M:%S"), f"could not change the server ({acct.id}): {e}; "
+                                      "the next sync retries", flush=True)
+                                continue
+                            if n:
+                                print(time.strftime("%H:%M:%S"), msg.format(n=n), f"({acct.id})", flush=True)
                 except (Exception, SystemExit) as e:
-                    print(time.strftime("%H:%M:%S"), f"could not mark read on the server ({acct.id}): {e}; "
+                    print(time.strftime("%H:%M:%S"), f"could not change the server ({acct.id}): {e}; "
                           "the next sync retries", flush=True)
 
 
@@ -542,6 +553,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.delete_draft()
             if u.path == "/api/seen":
                 return self.seen()
+            if u.path == "/api/delete":
+                return self.delete_mail()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -605,6 +618,23 @@ class Handler(BaseHTTPRequestHandler):
         changed = inkmate.mark_seen(acct_of(a), f, k)
         SEEN.wake.set()
         return self.reply(200, {"ok": True, "changed": changed})
+
+    def delete_mail(self):
+        """Delete button / Del key of a mail (the browser asked first): removed here at once, moved to the Trash on the
+        mail server in the background. Never a draft (those have /api/draft/delete). Same checks as /api/seen."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
+        if f == DRAFTS:
+            raise ValueError("drafts are deleted with /api/draft/delete")
+        on_server = inkmate.delete_mail(acct_of(a), f, k)
+        print(time.strftime("%H:%M:%S"), f"deleted a mail ({a} {f})", flush=True)
+        SEEN.wake.set()
+        return self.reply(200, {"ok": True, "server": on_server})
 
     def new_draft(self):
         """Reply / Reply all / Forward buttons: start a new draft from a downloaded mail. Creates a file in drafts/

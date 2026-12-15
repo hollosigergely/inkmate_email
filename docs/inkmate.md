@@ -118,9 +118,9 @@ so an interrupted first sync continues where it stopped.
 
 Read state: every sync takes the server's read/unread state over (a mail read in Outlook or on the phone shows as read
 here too). A mail you open in the viewer is marked read here at once and on the server in the background; if the
-server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.json`) and the next sync sends it. **This
-read flag is the only thing Inkmate ever changes on a mail server**: nothing is moved, deleted or otherwise flagged,
-and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
+server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.json`) and the next sync sends it. **The
+read flag and the mails you delete (see `delete`) are the only things Inkmate changes on a mail server**: nothing else is
+moved, deleted or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
 `<folder>/.inkmate-uids.json`; mails downloaded before that are linked once by their Message-ID.
 `--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs every 2 minutes by
 itself.
@@ -171,6 +171,20 @@ inkmate show 55              # the default account's INBOX
 The conversation the mail belongs to, oldest first, across all folders and accounts (your replies in Sent too).
 Mails are linked by their reply headers (Message-ID, In-Reply-To, References); `>` marks the one asked for.
 Read each with `show`. The viewer shows the same as the "Conversation" box.
+
+### `delete REF`
+
+Deletes one mail after showing it (date, sender, subject) and asking `[y/N]` in the terminal; without a terminal it
+refuses, so no program can run it unattended. **Your command, not Claude's**, like the viewer's **Delete** button on a mail.
+The mail is removed here at once (file, index) and moved to the account's Trash on the server: the folder the server marks
+`\Trash`, else one named Deleted Items, Trash, ... (`UID MOVE`; without MOVE: copy, `\Deleted` and `UID EXPUNGE` of just
+that mail). A mail deleted in the Trash folder itself is deleted on the server for good. If the server cannot be reached
+the deletion is queued (`Maildir/<account>/.delete-pending.json`) and the next sync does it. A mail whose place on the
+server is unknown is removed here only (said so). If the Trash is a synced folder, the next sync downloads it there.
+
+```sh
+docker compose exec mail inkmate delete "work INBOX #55"
+```
 
 ### `attachments REF`
 
