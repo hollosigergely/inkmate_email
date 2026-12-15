@@ -53,7 +53,8 @@
          background:linear-gradient(180deg, var(--bg1), var(--bg2)); -webkit-font-smoothing:antialiased; }
   button { font:inherit; color:inherit; }
 
-  /* ---------- ambient background: a few faint envelopes drifting up ---------- */
+  /* ---------- ambient background: a few faint envelopes, still (an animation behind the blurred panes cost a
+     CPU core in the browser: every frame re-blurs all panes) ---------- */
   #bg { position:fixed; inset:0; z-index:0; pointer-events:none; overflow:hidden; }
   #bg::before { content:""; position:absolute; inset:0;
                 background-image:linear-gradient(var(--grid) 1px, transparent 1px),
@@ -63,13 +64,8 @@
                 mask-image:radial-gradient(ellipse 90% 75% at 50% 100%, #000 10%, transparent 75%); }
   #bg::after { content:""; position:absolute; left:-10%; right:-10%; bottom:-38%; height:70%;
                background:radial-gradient(ellipse at 50% 100%, var(--glow1), var(--glow2) 45%, transparent 72%); }
-  #bg .env { position:absolute; bottom:-90px; left:var(--x); color:var(--env); opacity:var(--o);
-             animation:rise var(--d) linear var(--delay) infinite; will-change:transform; }
-  #bg .env svg { display:block; animation:sway var(--sd) ease-in-out infinite alternate; }
-  @keyframes rise { to { transform:translateY(calc(-100vh - 200px)); } }
-  @keyframes sway { from { transform:translateX(-22px) rotate(-9deg); } to { transform:translateX(22px) rotate(9deg); } }
-  body.paused #bg * { animation-play-state:paused; }
-  @media (prefers-reduced-motion: reduce) { #bg .env { display:none; } }
+  #bg .env { position:absolute; left:var(--x); top:var(--y); color:var(--env); opacity:var(--o); transform:rotate(var(--r)); }
+  #bg .env svg { display:block; }
 
   /* ---------- top bar ---------- */
   header { position:relative; z-index:1; display:flex; align-items:center; gap:8px; height:56px; padding:0 4px; flex:none; }
@@ -497,14 +493,13 @@ function toast(msg, ms = 2200) {
 function buildBg() {
   const bg = $("bg"), r = (a, b) => a + Math.random() * (b - a);
   for (let i = 0; i < 13; i++) {
-    const d = r(55, 120), s = Math.round(r(16, 44));
+    const s = Math.round(r(16, 44));
     const e = el("span", { class: "env" }, icon("mail", s, 1.4));
-    for (const [k, v] of [["--x", r(0, 98) + "%"], ["--d", d + "s"], ["--delay", -r(0, d) + "s"], ["--sd", r(7, 14) + "s"], ["--o", r(.45, 1)]])
+    for (const [k, v] of [["--x", r(0, 98) + "%"], ["--y", r(4, 96) + "%"], ["--r", r(-9, 9) + "deg"], ["--o", r(.45, 1)]])
       e.style.setProperty(k, v);
     bg.append(e);
   }
 }
-document.addEventListener("visibilitychange", () => document.body.classList.toggle("paused", document.hidden));
 
 /* ---------- layout: sizes, terminal position, splitters ---------- */
 const DEF = { nav: 200, list: 360, termW: 460, termH: 300, orient: "side", open: false };
@@ -606,36 +601,37 @@ function renderSync() {
   const pushLines = push.map(([id, p]) => `${id}: ${p.mode === "idle" ? "new mail at once (push)" : p.mode === "poll"
     ? "checked every minute (the server has no push)" : "push lost, " + (p.msg || "reconnecting")}`);
   const left = s.next ? Math.max(0, Math.round(s.next - S.state.now - (Date.now() / 1000 - S.fetched))) : 0;
-  const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
-  box.className = s.running ? "run" : s.ok === false ? "bad" : "";
-  box.title = [s.msg || "", ...pushLines, s.next ? `Full sync of all folders every ${Math.round(s.interval / 60)} min, next in ${mmss}` : ""]
-    .filter(Boolean).join("\n");
-  if (s.running) box.textContent = "Syncing…";
-  else if (s.ok === false) box.textContent = "Sync failed at " + hm(s.last) + " · hover for details";
-  else if (s.last) box.textContent = `Synced ${hm(s.last)} · ` + (!push.length ? `next in ${mmss}`
-    : down.length ? `push off: ${down.map(([id]) => id).join(", ")}` : live.length ? "live" : `next in ${mmss}`);
-  else box.textContent = "Waiting for first sync…";
+  const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;  // shown only without push
+  const set = (k, v) => { if (box[k] !== v) box[k] = v; };  // runs every second: repaint only on a change
+  set("className", s.running ? "run" : s.ok === false ? "bad" : "");
+  set("title", [s.msg || "", ...pushLines, s.next ? `Full sync of all folders every ${Math.round(s.interval / 60)} min, next at ${hm(s.next)}` : ""]
+    .filter(Boolean).join("\n"));
+  set("textContent", s.running ? "Syncing…" : s.ok === false ? "Sync failed at " + hm(s.last) + " · hover for details"
+    : s.last ? `Synced ${hm(s.last)} · ` + (!push.length ? `next in ${mmss}`
+      : down.length ? `push off: ${down.map(([id]) => id).join(", ")}` : live.length ? "live" : `next in ${mmss}`)
+    : "Waiting for first sync…");
 }
 
 /* ---------- polling ---------- */
 async function poll() {
   try {
     const st = await api("/api/state");
-    $("offline").style.display = "none";
+    if ($("offline").style.display !== "none") $("offline").style.display = "none";  // no style writes when nothing changed
     const first = !S.state;
     S.state = st; S.fetched = Date.now() / 1000;
     const unread = new Set(st.accounts.flatMap(a => Object.entries(a.unread).flatMap(([f, ks]) => ks.map(k => rk(a.id, f, k)))));
     for (const id of read) if (!unread.has(id) && !marking.has(id)) read.delete(id);  // the server has it now
-    $("claude").hidden = !st.terminal;
+    if ($("claude").hidden !== !st.terminal) $("claude").hidden = !st.terminal;
     if (first && st.terminal && L.open) setTerm(true);
-    if (!st.terminal && L.open) $("app").classList.remove("open");
+    if (!st.terminal && L.open && $("app").classList.contains("open")) $("app").classList.remove("open");
     if (st.version !== S.version) {
       S.version = st.version;
       checkNew(st.accounts.flatMap(a => (a.unread.INBOX || []).map(k => a.id + "/" + k)));
       await loadList();
       await checkStale();
+      renderFolders();  // only on a change: rebuilding it repaints the blurred pane (the clicks that change it redraw it themselves)
     }
-    renderFolders(); renderSync();
+    renderSync();
   } catch (e) {
     $("offline").style.display = "block";
   }
