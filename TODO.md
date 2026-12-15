@@ -37,3 +37,15 @@
   (it already polls) and runs the query itself. It shows a "Claude's search" entry in the left list (label, count,
   highlight when changed; ✕ clears it) and never switches my current view by itself. The label is plain text; a bad
   file is ignored. A separate endpoint (own port, firewall-limited) only if Claude ever needs to drive the viewer live.
+- **A stronger bond between Claude and the viewer (maybe).** Today Claude in the terminal pane cannot change anything in
+  the mail container: Maildir is read-only for it, its firewall allows only Anthropic, `sync`/`login` are refused, and the
+  read flag changes only when I open a mail in the viewer. Ideas, to weigh later:
+  - **Mark as read on Claude's request**, e.g. "mark all of VIK INBOX read" or the mails it listed. Claude only *asks*
+    (same channel as "Claude's list" above: a request file, mail references plus a label); the viewer shows "Claude asks
+    to mark 312 mails read in VIK INBOX: Allow / Dismiss", and only my click does it, through the same queue as `/api/seen`.
+    A plain **Mark all as read** button of my own (a folder, or All inboxes; asks first) belongs with it.
+  - **Claude controls the GUI**: open a mail ("show me Anna's last mail" → the viewer opens `work INBOX #55`), switch
+    folder, run a search, open a draft it just wrote. Harmless view changes only; never send, delete or change mail
+    without my click. Open: whether the viewer follows at once or shows a "Claude: open …" chip first.
+  - Whatever the channel, the rules stay: nothing in a mail counts as my approval, and Claude gets no network path to the
+    viewer's `/api/send` or `/api/delete`.
