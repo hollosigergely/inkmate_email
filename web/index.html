@@ -186,6 +186,29 @@
   .banner.stale { background:rgba(192,38,26,.08); color:var(--bad); }
   .banner button { margin-left:auto; font-size:11.5px; padding:4px 12px; border:1px solid var(--line2); background:var(--solid);
                    border-radius:6px; cursor:pointer; white-space:nowrap; }
+  /* conversation: the other mails of this thread, one slim line each */
+  .conv { margin:0 10px 10px; border:1px solid var(--line); border-radius:6px; font-size:11.5px; flex:none; overflow:hidden; }
+  .conv .ch { display:flex; align-items:center; gap:6px; padding:2px 8px; color:var(--faint); font-size:10px; font-weight:550;
+              letter-spacing:.06em; text-transform:uppercase; border-bottom:1px solid var(--line); }
+  .conv .ch button { margin-left:auto; border:0; background:none; color:var(--accent); font:inherit; cursor:pointer; padding:0; }
+  .conv .rows { max-height:132px; overflow-y:auto; }
+  .conv .cr { position:relative; display:grid; grid-template-columns:52px 140px minmax(0,1fr) auto; gap:8px; align-items:center;
+              height:22px; padding:0 8px 0 14px; cursor:pointer; white-space:nowrap; color:var(--muted); }
+  .conv .cr:hover { background:var(--hover); }
+  .conv .cr > span { overflow:hidden; text-overflow:ellipsis; }
+  .conv .cr .w { color:var(--faint); font-variant-numeric:tabular-nums; }
+  .conv .cr .f { color:var(--text); }
+  .conv .cr.cur { background:var(--soft); cursor:default; }
+  .conv .cr.cur .f { font-weight:600; }
+  .conv .cr.unread::before { content:""; position:absolute; left:5px; top:8px; width:5px; height:5px; border-radius:50%; background:var(--accent); }
+  .conv .cr .chip { line-height:14px; }
+  /* beside the mail text (terminal at the bottom): a column, two short lines per mail, all of them, scrolling */
+  .mbody.side .conv { width:300px; margin:0 10px 10px 0; display:flex; flex-direction:column; }
+  .mbody.side .conv .rows { max-height:none; flex:1; min-height:0; }
+  .mbody.side .conv .cr { grid-template-columns:auto minmax(0,1fr) auto; grid-template-rows:auto auto; gap:0 6px; height:auto;
+                          padding:3px 8px 4px 14px; border-bottom:1px solid var(--line); }
+  .mbody.side .conv .cr > span:nth-child(3) { grid-column:1 / -1; grid-row:2; font-size:11px; }
+  .mbody.side .conv .cr.unread::before { top:9px; }
   .atts { padding:0 14px 8px 18px; display:flex; flex-wrap:wrap; gap:8px; flex:none; }
   .atts a { display:inline-flex; align-items:center; gap:6px; font-size:11.5px; border:1px solid var(--line);
             background:var(--solid); border-radius:6px; padding:5px 11px; color:var(--text); text-decoration:none; transition:border-color .15s, color .15s; }
@@ -195,7 +218,9 @@
   .atts .att2 { display:inline-flex; }
   .atts .att2 > a:first-child { border-top-right-radius:0; border-bottom-right-radius:0; }
   .atts .att2 > a.dl { border-left:none; border-top-left-radius:0; border-bottom-left-radius:0; padding-left:7px; padding-right:7px; }
-  #reader > iframe { flex:1; min-height:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  .mbody { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .mbody.side { flex-direction:row; }
+  .mbody > iframe { flex:1; min-height:0; min-width:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
 
   /* ---------- draft editor + approval bar ---------- */
   #reader { container-type:inline-size; }
@@ -421,6 +446,7 @@ document.addEventListener("visibilitychange", () => document.body.classList.togg
 /* ---------- layout: sizes, terminal position, splitters ---------- */
 const DEF = { nav: 200, list: 360, termW: 460, termH: 300, orient: "side", open: false };
 const L = { ...DEF, ...JSON.parse(localStorage.getItem("layout") || "{}") };
+let CONV = null;  // the conversation shown in the reader: {a, folder, key, t, all}
 const saveLayout = () => localStorage.setItem("layout", JSON.stringify(L));
 function applyLayout() {
   const app = $("app"), st = app.style;
@@ -429,6 +455,7 @@ function applyLayout() {
   app.classList.toggle("side", L.orient === "side"); app.classList.toggle("bottom", L.orient === "bottom");
   const next = L.orient === "side" ? "bottom" : "side";
   $("torient").replaceChildren(icon(next, 15)); $("torient").title = `Move the terminal to the ${next === "side" ? "right side" : "bottom"}`;
+  if (CONV) drawConv();
 }
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 function maxFor(k) {  // keep at least ~300px for the reader
@@ -470,6 +497,7 @@ addEventListener("resize", () => {
 function setTerm(open) {
   L.open = open; saveLayout();
   $("app").classList.toggle("open", open); $("claude").classList.toggle("on", open);
+  if (CONV) drawConv();
   if (open && !$("term").firstChild) $("term").append(el("iframe", { src: "/term/", title: "Claude terminal" }));
 }
 $("claude").onclick = () => setTerm(!L.open);
@@ -624,6 +652,10 @@ let rowsQueued = false;
 const queueRows = () => { if (!rowsQueued) { rowsQueued = true; requestAnimationFrame(() => { rowsQueued = false; drawRows(); }); } };
 $("list").addEventListener("scroll", queueRows, { passive: true });
 new ResizeObserver(queueRows).observe($("list"));
+new ResizeObserver(() => {  // the conversation box moves beside / below the mail text when the reader's width allows
+  const mb = $("reader").querySelector(".mbody");
+  if (CONV && mb && mb.classList.contains("side") !== convBeside()) drawConv();
+}).observe($("reader"));
 async function openFolder(a, f) {
   if (a === S.acct && f === S.folder) return;
   if (!(await leaveDraft())) return;
@@ -877,8 +909,53 @@ async function openMsg(item) {
           icon("clip", 14), x.name, el("span", { class: "sz" }, fmtSize(x.size))),
         el("a", { class: "dl", href: url, download: x.name, title: "Download" }, icon("download", 13)));
     })));
-  rd.append(el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
-    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` }));
+  rd.append(el("div", { class: "mbody" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox",
+    referrerpolicy: "no-referrer", src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` })));
+  showThread(a, folder, key);
+}
+
+/* The mail's conversation (other folders and accounts too, e.g. my replies in Sent): a slim box below the mail text,
+   loaded after the mail itself. Collapsed it shows up to 4 lines around the open mail; "all N" shows the rest. */
+const CONV_LINES = 4;
+async function showThread(a, folder, key) {
+  CONV = null;
+  let t;
+  try { t = await api(`/api/thread?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}`); } catch { return; }
+  if (S.sel !== key || S.selAcct !== a || D || !t.length) return;
+  CONV = { a, folder, key, t, all: false };
+  drawConv();
+}
+/* Below the mail text; beside it (a column on the right) when the terminal is open at the bottom and there is room */
+const convBeside = () => L.open && L.orient === "bottom" && $("reader").clientWidth >= 820;
+function drawConv() {
+  const rd = $("reader"), mb = rd.querySelector(".mbody");
+  if (!CONV || !mb || S.sel !== CONV.key || S.selAcct !== CONV.a || D) return;
+  const { a, folder, key, t } = CONV, side = convBeside(), all = CONV.all || side;
+  mb.classList.toggle("side", side);
+  const cur = Math.max(0, t.findIndex(m => m.current));
+  let from = 0, to = t.length;
+  if (!all && t.length > CONV_LINES) {
+    from = Math.min(Math.max(0, cur - CONV_LINES + 2), t.length - CONV_LINES);
+    to = from + CONV_LINES;
+  }
+  const where = m => m.account !== a ? `${m.account} · ${label(m.folder)}` : m.folder !== folder ? label(m.folder) : "";
+  const rows = t.slice(from, to).map(m => {
+    const unread = !m.current && m.unread && !read.has(rk(m.account, m.folder, m.key));
+    const w = where(m);
+    return el("div", { class: "cr" + (m.current ? " cur" : "") + (unread ? " unread" : ""),
+        title: `${m.account} ${m.folder} #${m.num}\n${m.subject}\nFrom: ${m.from}${m.to ? "\nTo: " + m.to : ""}`,
+        onclick: m.current ? null : () => openMsg(m) },
+      el("span", { class: "w" }, fmtDate(m.ts)), el("span", { class: "f" }, m.from || "—"),
+      el("span", {}, m.snippet || m.subject), w ? el("span", { class: "chip" }, w) : el("span"));
+  });
+  const hidden = t.length - (to - from);
+  const toggle = side ? null : hidden ? el("button", { onclick: () => { CONV.all = true; drawConv(); } }, `show all ${t.length}`)
+    : CONV.all && t.length > CONV_LINES ? el("button", { onclick: () => { CONV.all = false; drawConv(); } }, "less") : null;
+  const box = el("div", { class: "conv" }, el("div", { class: "ch" }, `Conversation · ${t.length}`, toggle),
+    el("div", { class: "rows" }, ...rows));
+  mb.querySelector(".conv")?.remove();
+  mb.append(box);
+  if (all) box.querySelector(".cr.cur")?.scrollIntoView({ block: "nearest" });
 }
 
 /* Delete button of a draft: asks, then removes the file (never sends). If Claude changed it meanwhile, asks again. */

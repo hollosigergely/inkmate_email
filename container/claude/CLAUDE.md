@@ -22,6 +22,8 @@ themselves with the **Approve & send** button in the viewer (the page you are em
   with `show`. Words match by prefix and ignore accents (`kovacs` finds Kovács); `"exact phrase"`, `-word` (without),
   `a OR b`, fields `from:` `to:` `cc:` `subject:` `body:`, dates `after:2025-01` `before:2025-03-15`. **Use `search` to
   find mail instead of paging through `list`/`show`.**
+- `thread "work INBOX #55"`: the whole conversation of a mail (all folders and accounts, oldest first, my own replies
+  in Sent included). Read it before drafting a reply, so the draft knows what was already said.
 - `attachments "work INBOX #55"`: unpack attachments, then read them with `pdftotext`, `pandoc`, python-docx/openpyxl.
 - `draft --reply "work INBOX #55" --text-file F [--html-file F] [--attach files/x.pdf] [--all]`
   `draft --forward "work INBOX #55" --to X --text "..."` (carries the original attachments)

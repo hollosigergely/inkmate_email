@@ -287,3 +287,13 @@ mail container writes (sync, viewer start, viewer requests; a file lock serializ
 (also the viewer's search box): prefix words, accents ignored, phrases, -word, OR, from:/to:/cc:/subject:/body:,
 after:/before:. Measured on 20,000 synthetic mails: first build 38 s, `list`/`show` 0.12 s, `search` 0.15-0.3 s,
 database 110 MB. Threading, server-side paging, batched sync, attachment search and semantic search are in TODO.md.
+
+### Follow-up: conversations (2026-12-15)
+Index schema 2 adds `refs(mail_id, ref, own)`: each mail's own Message-ID and the ids it replies to (In-Reply-To,
+References), normalized; an existing schema-1 index is migrated from the stored headers, not rebuilt. `thread()` grows
+the conversation over all accounts' indexes (a mail joins when it shares any id with it, so siblings link through a
+missing parent; at most 200 mails), lists a mail seen in two folders once. `inkmate thread REF` for Claude; in the viewer a
+slim "Conversation · N" box below the mail text, a column on its right when the terminal is at the bottom (22 px lines, up to 4 around the open mail, "show all N"; chips for
+other folders and accounts; click opens), loaded after the mail so opening stays fast. The list view by conversation
+is still in TODO.md.
+

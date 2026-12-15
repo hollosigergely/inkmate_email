@@ -8,6 +8,7 @@
   inkmate list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
   inkmate search WORDS...               full-text search over all mail: from:anna "exact phrase" -word after:2025-01
   inkmate show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
+  inkmate thread "work INBOX #55"       the conversation that mail belongs to (all folders and accounts)
   inkmate attachments "work INBOX #55"   unpack its attachments into attachments/work/INBOX/<key>/
   inkmate draft ...                     build a reply/forward/new draft (.eml + .preview.html) in drafts/
   inkmate check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
@@ -384,7 +385,7 @@ def maildir_entries(d):
     return out
 
 
-INDEX_DB, INDEX_SCHEMA, OLD_INDEX = ".inkmate.db", 1, ".inkmate-index.json"
+INDEX_DB, INDEX_SCHEMA, OLD_INDEX = ".inkmate.db", 2, ".inkmate-index.json"
 BODY_MAX = 200_000  # characters of a mail's text kept for the full-text search
 _index_locks, _index_locks_lock = {}, threading.Lock()
 
@@ -429,6 +430,9 @@ CREATE INDEX IF NOT EXISTS mails_order ON mails(folder, ts, key);
 CREATE INDEX IF NOT EXISTS mails_msgid ON mails(msgid);
 CREATE TABLE IF NOT EXISTS addrs(mail_id INTEGER NOT NULL, role TEXT, name TEXT, addr TEXT);
 CREATE INDEX IF NOT EXISTS addrs_mail ON addrs(mail_id);
+CREATE TABLE IF NOT EXISTS refs(mail_id INTEGER NOT NULL, ref TEXT NOT NULL, own INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS refs_ref ON refs(ref);
+CREATE INDEX IF NOT EXISTS refs_mail ON refs(mail_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(frm, rcpt, subject, body, tokenize='unicode61 remove_diacritics 2');
 """
 _LIGHT = "key, fname, flags, ts, frm, rcpt, subject, snippet, att"
@@ -438,6 +442,18 @@ def _light(row, d):
     key, fname, flags, ts, frm, rcpt, subject, snippet, att = row
     return {"key": key, "path": d / fname, "flags": flags, "ts": ts, "from": frm or "", "to": rcpt or "",
             "subject": subject or "", "snippet": snippet or "", "att": bool(att)}
+
+
+def _msg_ids(text):
+    """The <...> message ids in a header, normalized (lowercase)."""
+    return [x.lower() for x in re.findall(r"<[^<>\s]+>", text or "")]
+
+
+def _refs_of(msgid, inreplyto, refs):
+    """[(id, own)]: the mail's own Message-ID (own=1) and the ids it replies to (In-Reply-To, References), at most 60."""
+    own = _msg_ids(msgid)[:1]
+    parents = list(dict.fromkeys(_msg_ids(inreplyto) + _msg_ids(refs)))
+    return [(r, 1) for r in own] + [(r, 0) for r in parents if r not in own][-60:]
 
 
 def _writable(acct):
@@ -453,7 +469,14 @@ def _open(acct, write):
         c.execute("PRAGMA journal_mode=DELETE")
         c.executescript(_SCHEMA)
         v = c.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-        if v is None or int(v[0]) != INDEX_SCHEMA:  # new or older layout: start over (rebuilt from the Maildir)
+        if v is not None and int(v[0]) == 1:  # schema 1 had no refs table: fill it from the stored reply headers
+            c.executemany("INSERT INTO refs VALUES (?,?,?)", [
+                (i, r, own) for i, mid, irt, refs in c.execute("SELECT id, msgid, inreplyto, refs FROM mails").fetchall()
+                for r, own in _refs_of(mid, irt, refs)])
+            c.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (str(INDEX_SCHEMA),))
+            c.commit()
+            v = (str(INDEX_SCHEMA),)
+        if v is None or int(v[0]) != INDEX_SCHEMA:  # new or unknown layout: start over (rebuilt from the Maildir)
             c.close()
             p.unlink(missing_ok=True)
             c = sqlite3.connect(p, timeout=60)
@@ -509,6 +532,7 @@ def index_update(acct, folder):
                 i = have[k][0]
                 c.execute("DELETE FROM mails WHERE id=?", (i,))
                 c.execute("DELETE FROM addrs WHERE mail_id=?", (i,))
+                c.execute("DELETE FROM refs WHERE mail_id=?", (i,))
                 c.execute("DELETE FROM fts WHERE rowid=?", (i,))
             added = 0
             for k, (p, flags) in files.items():
@@ -526,6 +550,8 @@ def index_update(acct, folder):
                     continue
                 i = cur.lastrowid
                 c.executemany("INSERT INTO addrs VALUES (?,?,?,?)", [(i, r, n, a) for r, n, a in s["addrs"]])
+                c.executemany("INSERT INTO refs VALUES (?,?,?)",
+                              [(i, r, own) for r, own in _refs_of(s["msgid"], s["inreplyto"], s["refs"])])
                 c.execute("INSERT INTO fts(rowid, frm, rcpt, subject, body) VALUES (?,?,?,?,?)",
                           (i, s["frm_all"], s["rcpt_all"], s["subject"], s["body"]))
                 added += 1
@@ -621,6 +647,113 @@ class Folder:
 def folder_rows(acct, folder):
     """All mails of a folder in date order (each with "num"): the viewer's list."""
     return Folder(acct, folder).rows()
+
+
+# ---------- threads (conversations) ----------
+
+THREAD_MAX = 200
+
+
+def thread(acct, folder, key):
+    """The conversation a mail belongs to, across all folders and accounts, oldest first:
+    [{account, folder, key, num, ts, from, to, subject, snippet, att, flags, current}]. Mails are linked by their reply
+    headers (Message-ID, In-Reply-To, References): a mail joins when it names one of the conversation's ids or one of
+    its own ids is named; two replies to the same (even missing) mail are linked through it. A mail without reply
+    headers is a conversation of its own. The same mail in two folders (Gmail labels) is listed once."""
+    _folder_dir(acct, folder)
+    accs = list(accounts().values())
+    if acct.id not in {a.id for a in accs}:
+        accs.append(acct)
+    for a in accs:  # where the index can be written: up to date first (a quick check per folder when nothing changed)
+        if _writable(a):
+            for f in a.local_folders:
+                if (a.dir / f).is_dir():
+                    index_update(a, f)
+    conns = {}
+    try:
+        for a in accs:
+            c = _open(a, False)
+            if c is not None:
+                try:
+                    c.execute("SELECT 1 FROM refs LIMIT 1")
+                    conns[a.id] = (a, c)
+                except sqlite3.Error:  # an index from before threads (read-only here): no conversations yet
+                    c.close()
+        if acct.id not in conns:
+            return []
+        start = conns[acct.id][1].execute("SELECT id FROM mails WHERE folder=? AND key=?", (folder, key)).fetchone()
+        if not start:
+            return []
+        ids = {r for (r,) in conns[acct.id][1].execute("SELECT ref FROM refs WHERE mail_id=?", (start[0],))}
+        found = {(acct.id, start[0])}
+        for _ in range(12):  # grow until nothing new (a conversation is rarely more than a few steps wide)
+            if not ids or len(found) >= THREAD_MAX:
+                break
+            new_ids = set()
+            for aid, (a, c) in conns.items():
+                q = ",".join("?" * len(ids))
+                rows = c.execute(f"SELECT DISTINCT mail_id FROM refs WHERE ref IN ({q}) LIMIT {THREAD_MAX}",
+                                 list(ids)).fetchall()
+                fresh = [m for (m,) in rows if (aid, m) not in found]
+                found.update((aid, m) for m in fresh)
+                if fresh:
+                    new_ids.update(r for (r,) in c.execute(
+                        f"SELECT ref FROM refs WHERE mail_id IN ({','.join('?' * len(fresh))})", fresh))
+            new_ids -= ids
+            if not new_ids:
+                break
+            ids |= new_ids
+        out, seen = [], {}
+        views = {}
+        for aid, mid in found:
+            a, c = conns[aid]
+            r = c.execute("SELECT folder, key, fname, flags, ts, frm, rcpt, subject, snippet, att, msgid FROM mails "
+                          "WHERE id=?", (mid,)).fetchone()
+            if not r:
+                continue
+            f, k, fname, flags, ts, frm, rcpt, subj, snip, att, msgid = r
+            if not (a.dir / f / fname).is_file():
+                continue
+            cur = aid == acct.id and f == folder and k == key
+            item = {"account": aid, "folder": f, "key": k, "ts": ts, "from": frm or "", "to": rcpt or "",
+                    "subject": subj or "", "snippet": snip or "", "att": bool(att), "flags": flags, "current": cur,
+                    "_a": a}
+            dup = (_msg_ids(msgid) or [None])[0]
+            if dup and dup in seen:  # same mail in two folders: keep the one opened, else the inbox copy
+                j = seen[dup]
+                if cur or (not out[j]["current"] and f == "INBOX"):
+                    out[j] = item
+                continue
+            if dup:
+                seen[dup] = len(out)
+            out.append(item)
+    finally:
+        for _, c in conns.values():
+            c.close()
+    if len(out) < 2:
+        return []
+    out.sort(key=lambda i: (i["ts"], i["account"], i["folder"], i["key"]))
+    for i in out:
+        a = i.pop("_a")
+        v = views.get((a.id, i["folder"])) or views.setdefault((a.id, i["folder"]), Folder(a, i["folder"]))
+        i["num"] = v.num_of(i["key"])
+    return out
+
+
+def thread_cmd(args):
+    acct, folder, num = parse_ref(args.ref, getattr(args, "account", None))
+    key, _, _ = get_message(acct, folder, num)
+    items = thread(acct, folder, key)
+    if not items:
+        print(f"{acct.id} {folder} #{num} is not part of a longer conversation (no linked replies downloaded).")
+        return
+    for i in items:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(i["ts"])) if i["ts"] else "?"
+        mark = ">" if i["current"] else " "
+        ref = f'{i["account"]} {i["folder"]} #{i["num"]}'
+        print(f'{mark} {ref:<24} {when}  {i["from"][:26]:<26}  {i["subject"][:60]}')
+    print(f'({len(items)} mails in this conversation, oldest first; > = the one asked for. '
+          f'Read one with: show "ACCOUNT FOLDER #NUM")')
 
 
 # ---------- search (SQLite FTS5) ----------
@@ -1740,6 +1873,8 @@ def build_parser():
     s.add_argument("--folder", help="only this folder (e.g. INBOX)")
     s.add_argument("-n", type=int, default=20, help="how many results (default 20)")
     s.add_argument("--rank", action="store_true", help="best match first instead of newest first")
+    s = add("thread", thread_cmd, help="the conversation a mail belongs to (all folders and accounts)")
+    s.add_argument("ref", nargs="+", help='e.g. "work INBOX #55"')
     s = add("show", show, help="read one mail as text")
     s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "work INBOX #55"')
     s = add("attachments", attachments_cmd, help="unpack a mail's attachments into attachments/")

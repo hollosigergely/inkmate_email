@@ -49,6 +49,9 @@
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
   `<account> <folder> #NUM` + snippet. Words match by prefix and without accents; `"exact phrase"`, `-word`, `a OR b`,
   `from:` `to:` `cc:` `subject:` `body:`, `after:YYYY-MM-DD` `before:YYYY-MM`. The viewer's search box uses the same.
+- `thread "work INBOX #55"`: the conversation that mail belongs to, across folders and accounts (my replies in Sent too),
+  linked by the reply headers (Message-ID, In-Reply-To, References). The viewer shows it as a slim "Conversation" box
+  below the mail text (up to 4 lines, "show all N"), or as a column beside it when the terminal is at the bottom.
 - `attachments "work INBOX #55"`: unpack into `attachments/<account>/<folder>/<key>/` (sanitized names), on demand.
 - `draft --reply REF | --forward REF | --to X --subject S`, with `--text/--text-file`, `--html/--html-file`,
   `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--bcc`, `--all`, `--account`, `--name`:

@@ -593,6 +593,48 @@ class T(unittest.TestCase):
             for d in (root, root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
                 d.chmod(0o755)
 
+    def test_thread(self):  # conversations across folders and accounts, by the reply headers
+        import sqlite3
+        alpha, beta = inkmate.get_account("alpha"), inkmate.get_account("beta")
+        sent = alpha.local("Sent Items")
+
+        def put(acct, folder, n, subj, frm, mid, irt="", refs=""):
+            box = mailbox.Maildir(acct.dir / folder, create=True)
+            m = EmailMessage(); m["From"] = frm; m["Subject"] = subj; m["Message-ID"] = mid
+            if irt: m["In-Reply-To"] = irt
+            if refs: m["References"] = refs
+            m["Date"] = email.utils.formatdate(1790000000 + n * 1000); m.set_content(f"text of {subj}")
+            return box.add(m)
+        put(alpha, "INBOX", 10, "Plan", "Gina <gina@example.org>", "<t1@x>")
+        put(alpha, sent, 11, "Re: Plan", "Alpha <alpha@example.test>", "<t2@x>", "<t1@x>", "<t1@x>")
+        put(beta, "INBOX", 12, "Re: Plan", "Gina <gina@example.org>", "<t3@x>", "<T2@x>", "<t1@x> <T2@x>")
+        put(alpha, "INBOX", 13, "Re: Plan (other branch)", "Hal <hal@example.org>", "<t4@x>", "<t9@x>", "<t9@x>")
+        put(alpha, "INBOX", 14, "Re: Plan (sibling)", "Ivy <ivy@example.org>", "<t5@x>", "<t9@x>", "<t1@x> <t9@x>")
+        put(alpha, "INBOX", 15, "Unrelated", "Jo <jo@example.org>", "<u1@x>")
+        k = next(r["key"] for r in inkmate.folder_rows(alpha, "INBOX") if r["subject"] == "Plan")
+        t = inkmate.thread(alpha, "INBOX", k)
+        self.assertEqual([(i["account"], i["folder"], i["subject"]) for i in t], [
+            ("alpha", "INBOX", "Plan"), ("alpha", sent, "Re: Plan"), ("beta", "INBOX", "Re: Plan"),
+            ("alpha", "INBOX", "Re: Plan (other branch)"), ("alpha", "INBOX", "Re: Plan (sibling)")])
+        self.assertEqual([i["current"] for i in t], [True, False, False, False, False])
+        self.assertTrue(all(i["num"] for i in t))
+        lone = next(r["key"] for r in inkmate.folder_rows(alpha, "INBOX") if r["subject"] == "Unrelated")
+        self.assertEqual(inkmate.thread(alpha, "INBOX", lone), [])
+        r = run("thread", f"alpha INBOX #{inkmate.Folder(alpha, 'INBOX').num_of(k)}")
+        self.assertIn("5 mails in this conversation", r.stdout)
+        self.assertIn(f"beta INBOX #", r.stdout)
+        # an index from before threads (schema 1) gets its refs table filled, not rebuilt
+        c = sqlite3.connect(alpha.dir / inkmate.INDEX_DB)
+        c.execute("DELETE FROM refs"); c.execute("UPDATE meta SET v='1' WHERE k='schema'"); c.commit(); c.close()
+        calls, orig = [], inkmate.summarize
+        inkmate.summarize = lambda p: calls.append(p) or orig(p)
+        try:
+            inkmate.index_update(alpha, "INBOX")  # the mail container opens it for writing: migrates
+            self.assertEqual([i["subject"] for i in inkmate.thread(alpha, "INBOX", k)], [i["subject"] for i in t])
+            self.assertEqual(calls, [])  # no mail parsed again
+        finally:
+            inkmate.summarize = orig
+
     def test_search_command(self):
         r = run("search", "arvizturo")
         self.assertEqual(r.returncode, 0, r.stderr)

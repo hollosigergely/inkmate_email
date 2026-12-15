@@ -11,12 +11,10 @@
   - Docker/Compose secrets
   (The old host mode used the system keyring through `secret-tool`; host mode was removed on 2026-12-15.)
 
-- **Threading (conversations).** The index already stores each mail's `Message-ID`, `In-Reply-To` and `References`.
-  Group mails into threads when they are indexed (join a thread any of these ids belongs to; merge two threads when a
-  mail links them; Gmail's `X-GM-THRID`, Outlook's `Thread-Index`; subject only as a last resort, without reply
-  headers). Across folders and accounts, so my replies in Sent show in the conversation. Needs viewer work: one row per
-  conversation ("Kovács Anna (4) · Subject") with a switch to single mails, the opened thread shown stacked with older
-  mails collapsed. And `inkmate thread REF` for Claude.
+- **Threading, the rest.** Done: `inkmate thread REF` and the slim "Conversation" box below an open mail (reply
+  headers, across folders and accounts). Still open: a conversation view of the list (one row per conversation,
+  "Kovács Anna (4) · Subject", with a switch to single mails; the opened thread shown stacked, older mails collapsed);
+  Gmail's `X-GM-THRID` and Outlook's `Thread-Index` when reply headers are missing; subject as a last resort.
 - **Viewer paging on the server.** The browser still gets the whole list of a folder (about 2 MB for 4600 mails, about
   50 MB for 100k). Ask the server only for the visible rows (`/api/list?offset=&limit=`, plus a total), search results in
   pages too, and replace the 5-second re-listing with a change counter that sync and the index update bump.

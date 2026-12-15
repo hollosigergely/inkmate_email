@@ -138,6 +138,18 @@ def num_of(a, folder, key):
     return inkmate.Folder(acct, folder).num_of(key)
 
 
+def thread_of(a, folder, key):
+    """The conversation of one mail (oldest first), for the reader's small "Conversation" box; [] if it is alone."""
+    if folder == DRAFTS:
+        return []
+    acct = acct_of(a)
+    if folder not in acct.local_folders:
+        raise KeyError(folder)
+    return [{"account": i["account"], "folder": i["folder"], "key": i["key"], "num": i["num"], "ts": i["ts"],
+             "from": i["from"], "to": i["to"], "subject": i["subject"], "snippet": i["snippet"][:140], "att": i["att"],
+             "unread": "S" not in i["flags"], "current": i["current"]} for i in inkmate.thread(acct, folder, key)]
+
+
 _contacts = {"key": None, "list": []}
 
 
@@ -625,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, state())
             if u.path == "/api/list":
                 return self.reply(200, listing(a, f, q.get("q", ""))[::-1])
+            if u.path == "/api/thread":
+                return self.reply(200, thread_of(a, f, k))
             if u.path == "/api/contacts":
                 return self.reply(200, contacts(q.get("q", "")))
             if u.path == "/api/msg":
