@@ -47,16 +47,21 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
-  state over. **Inkmate changes only two things on a mail server, both only on my action:** the read flag (`\Seen`) of
-  a mail I open in the viewer (`/api/seen`, queued in `Maildir/<account>/.seen-pending.json`), and a mail I delete is
-  moved to the account's Trash (`/api/delete` or `inkmate delete`, after a question; queued in `.delete-pending.json`;
-  in the Trash itself: deleted for good). Both happen locally at once and are pushed in the background or by the next
-  sync. Nothing else is moved, deleted or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
+  state and stars over. **Inkmate changes only three things on a mail server, all only on my action:** the read flag
+  (`\Seen`) of a mail I open in the viewer (`/api/seen`, queued in `Maildir/<account>/.seen-pending.json`), the star
+  (`\Flagged`, Outlook's flag / Gmail's star) I set or clear in the viewer (`/api/star`, queued in `.flag-pending.json`),
+  and a mail I delete is moved to the account's Trash (`/api/delete` or `inkmate delete`, after a question; queued in
+  `.delete-pending.json`; in the Trash itself: deleted for good). All happen locally at once and are pushed in the
+  background or by the next sync. Nothing else is moved, deleted or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
   container cannot reach a mail server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
   `<account> <folder> #NUM` + snippet. Words match by prefix and without accents; `"exact phrase"`, `-word`, `a OR b`,
-  `from:` `to:` `cc:` `subject:` `body:`, `after:YYYY-MM-DD` `before:YYYY-MM`. The viewer's search box uses the same.
+  `from:` `to:` `cc:` `subject:` `body:`, `after:YYYY-MM-DD` `before:YYYY-MM`, `is:starred` `is:unread` `is:read` (also
+  with `-`). The viewer's search box uses the same.
+- **Stars** (important mails): the Maildir `F` flag, `!` in `list`. I star in the viewer (☆ on a row or the open mail,
+  `s` key; "Starred" in the left list shows all, the ★ button above a list filters that folder). **Claude reads stars
+  but never sets or clears them**; it can suggest mails to star.
 - `thread "work INBOX #55"`: the conversation that mail belongs to, across folders and accounts (my replies in Sent too),
   linked by the reply headers (Message-ID, In-Reply-To, References). The viewer shows it as a slim "Conversation" box
   below the mail text (up to 4 lines, "show all N"), or as a column beside it when the terminal is at the bottom.

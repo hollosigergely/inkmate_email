@@ -174,6 +174,22 @@
   .row .when { color:var(--faint); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
   .row .num { color:var(--faint); font-size:10px; font-variant-numeric:tabular-nums; }
   .row .clip { color:var(--faint); display:inline-flex; }
+  .star { display:inline-grid; place-items:center; width:20px; height:20px; padding:0; border:0; border-radius:5px; background:none;
+          color:var(--faint); cursor:pointer; flex:none; }
+  .star:hover { color:#e0a100; background:var(--hover); }
+  .star.on, .abtn.starbtn.on svg { color:#e0a100; }
+  .star.on svg, .abtn.starbtn.on svg { fill:currentColor; }
+  .row .star:not(.on) { opacity:0; }
+  .row:hover .star, .row.on .star { opacity:1; }
+  .row .fchip { background:var(--hover); color:var(--muted); }
+  #list .info { display:flex; align-items:center; gap:8px; }
+  #list .info .grow { flex:1; }
+  #list .info .sonly { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:5px; cursor:pointer;
+                       border:1px solid var(--line); background:none; color:var(--faint); font:inherit; letter-spacing:.06em; }
+  #list .info .sonly:hover { color:#e0a100; border-color:#e0a100; }
+  #list .info .sonly.on { color:#e0a100; border-color:#e0a100; background:rgba(224,161,0,.10); }
+  #list .info .sonly.on svg { fill:currentColor; }
+  .acts .abtn.starbtn, .acts .abtn.orig { width:26px; padding:0; justify-content:center; }
   .row .subj { margin-top:1px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row .snip { color:var(--muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row.unread .who, .row.unread .subj { font-weight:640; color:var(--text); }
@@ -248,7 +264,6 @@
   :root[data-theme="dark"] .mbody > iframe { background:#161616; }  /* the body follows the theme (no white flash) */
   :root[data-theme="dark"] .mbody > iframe.plain { background:var(--solid); }
   :root[data-theme="dark"] .mbody > iframe.orig { background:#fff; }  /* "original colors" of one HTML mail */
-  .abtn.orig { width:26px; padding:0; justify-content:center; }
   :root:not([data-theme="dark"]) .abtn.orig { display:none; }
 
   /* ---------- draft editor + approval bar ---------- */
@@ -386,7 +401,8 @@
 "use strict";
 // S.acct: account id, "*" = all inboxes, "" = drafts / files (not tied to an account)
 const S = { acct: "*", folder: "INBOX", list: [], sel: null, selAcct: null, selFolder: null, version: null,
-            state: null, q: "", images: new Set(), orig: new Set(), known: null, shown: null, stale: false };
+            state: null, q: "", images: new Set(), orig: new Set(), known: null, shown: null, stale: false,
+            starOnly: false };
 let D = null;  // the draft open in the editor (null for other mail)
 /* Read state lives on the mail server: opening a mail marks it read there (/api/seen). This set only bridges the few
    seconds until the server's list says so; entries leave it once the server reports the mail read. */
@@ -419,6 +435,7 @@ const ICONS = {
   reply: ["M9 17 4 12l5-5", "M20 18v-2a4 4 0 0 0-4-4H4"],
   replyall: ["M7 17 2 12l5-5", "M12 17l-5-5 5-5", "M22 18v-2a4 4 0 0 0-4-4H7"],
   forward: ["M15 17l5-5-5-5", "M4 18v-2a4 4 0 0 1 4-4h12"],
+  star: ["M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.53L12 17.49l-5.87 3.08 1.12-6.53L2.5 9.41l6.56-.95L12 2.5z"],
   moon: ["M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"],
   sun: ["M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z", "M12 1v2", "M12 21v2", "M4.22 4.22l1.42 1.42", "M18.36 18.36l1.42 1.42",
         "M1 12h2", "M21 12h2", "M4.22 19.78l1.42-1.42", "M18.36 5.64l1.42-1.42"],
@@ -558,7 +575,8 @@ function navItem(ic, text, count, on, click, grey) {
 function renderFolders() {
   if (!S.state) return;
   const nav = $("folders"); nav.replaceChildren();
-  nav.append(navItem("all", "All inboxes", totalInbox(), S.acct === "*", () => openFolder("*", "INBOX")));
+  nav.append(navItem("all", "All inboxes", totalInbox(), S.acct === "*" && S.folder === "INBOX", () => openFolder("*", "INBOX")));
+  nav.append(navItem("star", "Starred", S.state.starred, S.acct === "*" && S.folder === "Starred", () => openFolder("*", "Starred"), true));
   for (const a of S.state.accounts) {
     nav.append(el("div", { class: "acct", title: a.address }, el("b", {}, a.id), el("span", {}, a.address)));
     const sub = el("div", { class: "sub" });
@@ -639,7 +657,12 @@ async function loadList() {
   if (folder === "Files") { S.list = []; renderFiles(); return; }
   const list = await api(`/api/list?a=${enc(acct)}&f=${enc(folder)}&q=${enc(S.q)}`);
   if (acct !== S.acct || folder !== S.folder) return;
-  S.list = list; renderList();
+  for (const m of list) {
+    const id = rk(m.account || acct, m.folder || folder, m.key);
+    if (STARS.has(id)) { if (STARS.get(id) === !!m.starred) STARS.delete(id); else m.starred = STARS.get(id); }
+  }
+  S.list = S.starOnly && folder !== "Starred" && folder !== "Drafts" ? list.filter(m => m.starred) : list;
+  renderList();
   if (S.sel && !list.some(m => m.key === S.sel)) {  // e.g. a draft that has been sent
     if (!S.q) { S.sel = null; S.shown = null; D = null; emptyReader("Select a message"); }
   }
@@ -657,21 +680,29 @@ function renderFiles() {
 let ROWH = 64;  // corrected from the first drawn row
 function renderList() {
   const box = $("list"), top = box.scrollTop;
-  box.replaceChildren(el("div", { class: "info" }, S.q ? `${S.list.length} found for “${S.q}”` : `${S.list.length} message${S.list.length === 1 ? "" : "s"}`),
+  const canFilter = S.folder !== "Starred" && S.folder !== "Drafts";
+  const n = S.list.length, what = S.q ? `${n} found for “${S.q}”` : `${n} ${S.starOnly && canFilter ? "starred " : ""}message${n === 1 ? "" : "s"}`;
+  box.replaceChildren(el("div", { class: "info" }, el("span", { class: "grow" }, what),
+      canFilter ? el("button", { class: "sonly" + (S.starOnly ? " on" : ""), title: S.starOnly ? "Show all mails of this folder"
+          : "Show only the starred mails of this folder", onclick: () => { S.starOnly = !S.starOnly; loadList(); } }, icon("star", 11), "Starred") : null),
     el("div", { id: "vspace", style: `height:${S.list.length * ROWH}px` }));
   box.scrollTop = top;
   drawRows();
 }
 function rowEl(m, i) {
-  const all = S.acct === "*", sent = S.acct !== "*" && S.folder !== "INBOX";
+  const all = S.acct === "*", starView = S.folder === "Starred";
+  const sent = starView ? /sent/i.test(m.folder) : S.acct !== "*" && S.folder !== "INBOX";
   const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "");
   return el("div", { class: cls, "data-key": m.key, style: `top:${i * ROWH}px`, onclick: () => openMsg(m) },
     el("div", { class: "top" },
       all ? el("span", { class: "chip" }, m.account) : null,
+      starView && m.folder !== "INBOX" ? el("span", { class: "chip fchip" }, label(m.folder)) : null,
       el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
       m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
       el("span", { class: "when" }, fmtDate(m.ts)),
-      el("span", { class: "num" }, "#" + m.num)),
+      el("span", { class: "num" }, "#" + m.num),
+      S.folder === "Drafts" ? null : el("button", { class: "star" + (m.starred ? " on" : ""), title: m.starred ? "Unstar (s)" : "Star (s)",
+        onclick: ev => { ev.stopPropagation(); toggleStar(m); } }, icon("star", 14))),
     el("div", { class: "subj" }, m.subject || "(no subject)"),
     el("div", { class: "snip" }, m.snippet));
 }
@@ -917,6 +948,7 @@ async function openMsg(item) {
   catch (e) { toast("Cannot open: " + e.message); return; }
   if (S.sel !== key) return;
   S.shown = m.check?.sha256 || null;
+  S.openStarred = !!m.starred;
   if (folder !== "Drafts") markRead(a, folder, key);
   drawRows(); renderFolders();  // only the visible rows: the selection mark moved
   api("/api/current", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -934,6 +966,10 @@ async function openMsg(item) {
   rd.replaceChildren(el("div", { class: "head" },
     el("h2", { title: h.Subject || "" }, h.Subject || "(no subject)"),
     el("div", { class: "acts" },
+      el("button", { class: "abtn starbtn" + (starredOf(a, folder, key) ? " on" : ""), id: "m-star",
+        title: starredOf(a, folder, key) ? "Unstar (s)" : "Star: mark as important (s)",
+        onclick: () => toggleStar(S.list.find(x => x.key === key && (x.account || S.acct) === a) || { account: a, folder, key, starred: starredOf(a, folder, key) }) },
+        icon("star", 13)),
       ...[["reply", "Reply"], ["replyall", "Reply all"], ["forward", "Forward"]].map(([mode, label]) =>
         el("button", { class: "abtn", title: `${label}: start a draft (nothing is sent)`,
           onclick: ev => startDraft(ev.currentTarget, { a, f: folder, k: key, mode }) }, icon(mode, 13), label)),
@@ -1031,6 +1067,36 @@ async function deleteDraft(btn) {
   }
   if (S.sel === key) { S.sel = null; S.shown = null; D = null; emptyReader("Draft deleted."); }
   toast("Draft deleted"); S.version = null; poll();
+}
+
+/* Star / unstar (button on a row or the open mail, or the s key): shown at once; the server copy (\Flagged) follows in
+   the background. Stars set in other mail programs come in with the sync. */
+const STARS = new Map();  // my latest choice per mail until the list from the server shows it
+const starredOf = (a, f, k) => STARS.has(rk(a, f, k)) ? STARS.get(rk(a, f, k))
+  : S.list.find(x => x.key === k && (x.account || S.acct) === a && (x.folder || S.folder) === f)?.starred
+    ?? (S.sel === k && S.selAcct === a ? !!S.openStarred : false);
+async function toggleStar(m) {
+  const a = m.account || S.acct, f = m.folder || S.folder, k = m.key, id = rk(a, f, k);
+  const on = !starredOf(a, f, k);
+  STARS.set(id, on);
+  for (const x of S.list) if (x.key === k && (x.account || S.acct) === a) x.starred = on;
+  drawRows(); paintStar(a, f, k);
+  try {
+    await api("/api/star", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ a, f, k, on }) });
+    toast(on ? "Starred" : "Star removed", 1200);
+  } catch (e) {
+    STARS.delete(id);
+    for (const x of S.list) if (x.key === k && (x.account || S.acct) === a) x.starred = !on;
+    drawRows(); paintStar(a, f, k); toast("Could not change the star: " + e.message, 4000);
+    return;
+  }
+  S.version = null; poll();
+}
+function paintStar(a, f, k) {  // the open mail's star button
+  const b = $("m-star");
+  if (!b || S.sel !== k || S.selAcct !== a) return;
+  const on = starredOf(a, f, k);
+  b.classList.toggle("on", on); b.title = on ? "Unstar (s)" : "Star: mark as important (s)";
 }
 
 /* Delete button / Del key of a mail: asks, removes it here, the server moves it to the Trash in the background (in a
@@ -1200,6 +1266,7 @@ document.addEventListener("keydown", e => {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) || document.querySelector("#term iframe:focus")) { if (e.key === "Escape") e.target.blur(); return; }
   if (e.key === "/") { e.preventDefault(); $("search").focus(); return; }
   if (e.key === "Delete" && !D && S.sel && $("m-del")) { e.preventDefault(); $("m-del").click(); return; }
+  if (e.key === "s" && !D && S.sel && $("m-star")) { e.preventDefault(); $("m-star").click(); return; }
   if (!["j", "k", "ArrowDown", "ArrowUp"].includes(e.key) || !S.list.length) return;
   e.preventDefault();
   const i = S.list.findIndex(m => m.key === S.sel);

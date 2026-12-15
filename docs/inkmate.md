@@ -121,11 +121,16 @@ where it stopped and never downloads a mail twice. Copies an interrupted downloa
 byte-identical to a recorded one in the same folder) are removed locally after each download, and once in every folder.
 `--max-time SECONDS`: stop cleanly after about that long (the viewer uses 720 s; the next sync continues).
 
+Stars: a star is the server's `\Flagged` (Outlook's flag, Gmail's star) and the Maildir `F` flag here. Every sync takes
+the server's stars over; one you set or clear in the viewer changes here at once and on the server in the background
+(queued in `Maildir/<account>/.flag-pending.json` if the server cannot be reached). There is no command to set stars:
+like read marks they are yours, in the viewer.
+
 Read state: every sync takes the server's read/unread state over (a mail read in Outlook or on the phone shows as read
 here too). A mail you open in the viewer is marked read here at once and on the server in the background; if the
 server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.json`) and the next sync sends it. **The
-read flag and the mails you delete (see `delete`) are the only things Inkmate changes on a mail server**: nothing else is
-moved, deleted or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
+read flag, the stars you set in the viewer and the mails you delete (see `delete`) are the only things Inkmate changes on
+a mail server**: nothing else is moved, deleted or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
 `<folder>/.inkmate-uids.json`; mails downloaded before that are linked once by their Message-ID.
 `--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs every 2 minutes by
 itself.
@@ -153,6 +158,7 @@ printed as `<account> <folder> #NUM`, date, sender, subject and a snippet with t
 | `invoice OR számla` | either word |
 | `from:anna`, `to:`, `cc:`, `subject:`, `body:` | the word in that part of the mail |
 | `after:2025-01`, `before:2025-03-15` | by date (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`; after = from that day on) |
+| `is:starred`, `is:unread`, `is:read`, `-is:starred` | starred (Outlook flag / Gmail star), unread, read; alone or with words |
 
 The viewer's search box takes the same queries.
 

@@ -1033,6 +1033,129 @@ class T(unittest.TestCase):
         finally:
             inkmate.imap_open = orig
 
+    def test_stars(self):  # \\Flagged both ways: server -> here at sync, mine -> server through a queue
+        def raw(n):
+            m = EmailMessage(); m["From"] = f"T{n} <t{n}@example.org>"; m["Subject"] = f"star {n}"
+            m["Message-ID"] = f"<t{n}@x>"; m["Date"] = email.utils.formatdate(1797000000 + n * 1000)
+            m.set_content(f"body {n}")
+            return m.as_bytes()
+
+        class FakeIMAP:
+            def __init__(s):
+                s.msgs = {1: [raw(1), {b"\\Flagged"}], 2: [raw(2), {b"\\Seen"}], 3: [raw(3), set()]}
+                s.log, s.ro = [], True
+            def select(s, box, readonly=False): s.ro = readonly; return "OK", [b"3"]
+            def response(s, name): return name, [b"55"]
+            def logout(s): pass
+            def flags(s, u): return " ".join(f.decode() for f in sorted(s.msgs[u][1]))
+            def uid(s, cmd, *a):
+                if cmd == "SEARCH":
+                    lo = int(a[1].split()[1].split(":")[0]) if a[1].startswith("UID") else 1
+                    return "OK", [" ".join(str(u) for u in s.msgs if u >= lo).encode()]
+                if cmd == "STORE":
+                    assert not s.ro, "STORE on a read-only folder"
+                    s.log.append((a[0], a[1], a[2]))
+                    for u in uidset(a[0]):
+                        f = a[2].strip("()").encode()
+                        (s.msgs[u][1].add if a[1].startswith("+") else s.msgs[u][1].discard)(f)
+                    return "OK", []
+                if cmd == "FETCH" and "RFC822.SIZE" in a[1]:
+                    return "OK", [f"{u} (UID {u} RFC822.SIZE 10)".encode() for u in uidset(a[0])]
+                if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
+                    out = []
+                    for u in uidset(a[0]):
+                        out += [(f"1 (UID {u} FLAGS ({s.flags(u)}) BODY[] {{{len(s.msgs[u][0])}}}".encode(), s.msgs[u][0]), b")"]
+                    return "OK", out
+                if cmd == "FETCH" and "HEADER.FIELDS" in a[1]: return "OK", [b")"]
+                if cmd == "FETCH" and "FLAGS" in a[1]:
+                    return "OK", [f"{u} (UID {u} FLAGS ({s.flags(u)}))".encode() for u in s.msgs]
+                raise AssertionError((cmd, a))
+
+        acct = inkmate.Account("tau", {"provider": "imap", "address": "tau@example.test", "imap_host": "i.test",
+                                       "smtp_host": "s.test", "folders": ["INBOX"]})
+        stars = lambda: {r["subject"]: "F" in r["flags"] for r in inkmate.folder_rows(acct, "INBOX")}
+        key = lambda n: next(r["key"] for r in inkmate.folder_rows(acct, "INBOX") if r["subject"] == f"star {n}")
+        fake, orig = FakeIMAP(), inkmate.imap_open
+        inkmate.imap_open = lambda a: fake
+        try:
+            inkmate.sync_account(acct, None)
+            self.assertEqual(stars(), {"star 1": True, "star 2": False, "star 3": False})  # kept at download
+            self.assertEqual(fake.log, [])  # downloading never writes
+            # starred / unstarred elsewhere: taken over at the next sync
+            fake.msgs[2][1].add(b"\\Flagged"); fake.msgs[1][1].discard(b"\\Flagged")
+            inkmate.sync_account(acct, None)
+            self.assertEqual(stars(), {"star 1": False, "star 2": True, "star 3": False})
+            self.assertIn("S", next(r["flags"] for r in inkmate.folder_rows(acct, "INBOX") if r["subject"] == "star 2"))
+            # mine: here at once, on the server when pushed (only that flag, the folder opened read-write)
+            self.assertTrue(inkmate.set_star(acct, "INBOX", key(3), True))
+            self.assertTrue(inkmate.set_star(acct, "INBOX", key(2), False))
+            self.assertEqual(stars(), {"star 1": False, "star 2": False, "star 3": True})
+            # a sync that runs before the push does not undo them; it pushes them first
+            inkmate.sync_account(acct, None)
+            self.assertEqual(sorted(fake.log), [("2", "-FLAGS.SILENT", "(\\Flagged)"), ("3", "+FLAGS.SILENT", "(\\Flagged)")])
+            self.assertEqual(stars(), {"star 1": False, "star 2": False, "star 3": True})
+            self.assertIn(b"\\Seen", fake.msgs[2][1])  # the read flag untouched
+            self.assertFalse((acct.dir / inkmate.FLAG_FILE).exists() and json.loads((acct.dir / inkmate.FLAG_FILE).read_text()))
+            # pushed by the viewer's background thread too; nothing queued: no connection
+            inkmate.set_star(acct, "INBOX", key(1), True); fake.log.clear()
+            self.assertEqual(inkmate.push_flags(acct), 1)
+            self.assertEqual(fake.log, [("1", "+FLAGS.SILENT", "(\\Flagged)")])
+            self.assertEqual(inkmate.push_flags(acct), 0)
+            # search
+            hits = lambda q: sorted(h["subject"] for h in inkmate.search(q, [acct], limit=0))
+            self.assertEqual(hits("is:starred"), ["star 1", "star 3"])
+            self.assertEqual(hits("-is:starred"), ["star 2"])
+            self.assertEqual(hits("is:starred body"), ["star 1", "star 3"])
+            self.assertEqual(hits("is:unread"), ["star 1", "star 3"])
+            self.assertEqual(hits("is:read is:starred"), [])
+            self.assertRaises(KeyError, inkmate.set_star, acct, "Nope", key(1), True)
+            # deleting a mail drops its queued star
+            inkmate.set_star(acct, "INBOX", key(3), False)
+            inkmate.delete_mail(acct, "INBOX", key(3))
+            self.assertEqual(json.loads((acct.dir / inkmate.FLAG_FILE).read_text()) if (acct.dir / inkmate.FLAG_FILE).exists() else {}, {})
+        finally:
+            inkmate.imap_open = orig
+
+    def test_star_endpoint_and_starred_list(self):
+        port = 8049
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        pushed = []
+        orig = inkmate.push_flags
+        inkmate.push_flags = lambda acct, M=None: pushed.append(acct.id) or 0
+        try:
+            threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+            beta = inkmate.get_account("beta")
+            row = next(r for r in inkmate.folder_rows(beta, "INBOX") if r["subject"] == "Views")
+
+            def post(h, d):
+                r = urllib.request.Request(f"http://localhost:{port}/api/star", data=json.dumps(d).encode(),
+                                           method="POST", headers=h)
+                try:
+                    with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read())
+                except urllib.error.HTTPError as e: return e.code, None
+            body = {"a": "beta", "f": "INBOX", "k": row["key"], "on": True}
+            self.assertEqual(post({"Content-Type": "application/json"}, body)[0], 403)  # no Origin
+            self.assertEqual(post({"Origin": "http://evil.example", "Content-Type": "application/json"}, body)[0], 403)
+            ok = {"Origin": f"http://localhost:{port}", "Content-Type": "application/json"}
+            self.assertEqual(post(ok, {**body, "f": "Drafts"})[0], 400)
+            self.assertEqual(post(ok, body), (200, {"ok": True, "changed": True}))
+            for _ in range(20):
+                if pushed: break
+                time.sleep(0.1)
+            self.assertIn("beta", pushed)
+            get = lambda path: json.loads(urllib.request.urlopen(f"http://localhost:{port}{path}").read())
+            starred = get("/api/list?a=*&f=Starred")
+            self.assertEqual([(m["account"], m["folder"], m["subject"]) for m in starred], [("beta", "INBOX", "Views")])
+            self.assertTrue(next(m for m in get("/api/list?a=beta&f=INBOX") if m["key"] == row["key"])["starred"])
+            self.assertEqual(get("/api/state")["starred"], 1)
+            self.assertTrue(get(f"/api/msg?a=beta&f=INBOX&k={row['key']}")["starred"])
+            self.assertEqual(post(ok, {**body, "on": False}), (200, {"ok": True, "changed": True}))
+            self.assertEqual(get("/api/list?a=*&f=Starred"), [])
+            self.assertEqual(get("/api/state")["starred"], 0)
+        finally:
+            inkmate.push_flags = orig
+            (inkmate.get_account("beta").dir / inkmate.FLAG_FILE).unlink(missing_ok=True)
+
     def test_delete_endpoint(self):
         port = 8048
         cfg = R / "config/accounts/omega.json"

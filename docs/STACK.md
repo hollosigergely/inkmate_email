@@ -62,6 +62,9 @@ docker compose up -d claude
 - **New mail** (top bar) starts an empty draft (asks which account when there are several). In To and Cc, typing two or
   more letters suggests addresses from the downloaded mail (people you wrote to first, accents ignored: `kovacs` finds
   Kovács); arrows + Enter/Tab pick one, Escape closes.
+- **Stars**: ☆ on a row (on hover) or on the open mail, or the `s` key, stars a mail as important (Outlook's flag, Gmail's
+  star; synced both ways). **Starred** in the left list shows the starred mails of all accounts and folders; the
+  **★ Starred** button above a list shows only the starred mails of that folder. In search: `is:starred`.
 - **Delete** on a mail (or the Del key) asks, removes it here and moves it to the Trash on the mail server (in the Trash
   itself: deleted for good); the next mail opens. Claude cannot delete mail.
 - **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked

@@ -20,6 +20,7 @@ import inkmate
 
 ROOT, CODE = inkmate.ROOT, inkmate.CODE
 DRAFTS = "Drafts"
+STARRED = "Starred"  # the viewer's list of every starred mail (all accounts and folders), not a mail folder
 INDEX = CODE / "web" / "index.html"
 # icons served from web/ (fixed list, nothing else from the folder is reachable)
 STATIC = {"/favicon.svg": "image/svg+xml", "/favicon-32.png": "image/png", "/icon-180.png": "image/png",
@@ -117,7 +118,8 @@ def numbered(a, folder, q=""):
         acct = acct_of(a)
         if folder not in acct.local_folders:
             raise KeyError(folder)
-        items = [{**i, "unread": "S" not in i["flags"]} for i in inkmate.folder_rows(acct, folder)]
+        items = [{**i, "unread": "S" not in i["flags"], "starred": "F" in i["flags"]}
+                 for i in inkmate.folder_rows(acct, folder)]
         if q.strip():
             try:
                 keys = inkmate.search_keys(acct, folder, q)
@@ -125,7 +127,8 @@ def numbered(a, folder, q=""):
                 keys = set()
             items = [i for i in items if i["key"] in keys]
     return [{"key": s["key"], "ts": s["ts"], "from": s["from"], "to": s["to"], "subject": s["subject"],
-             "snippet": s["snippet"], "unread": s["unread"], "att": s["att"], "num": s["num"]} for s in items]
+             "snippet": s["snippet"], "unread": s["unread"], "starred": s.get("starred", False), "att": s["att"],
+             "num": s["num"]} for s in items]
 
 
 def num_of(a, folder, key):
@@ -200,6 +203,14 @@ def readable_addr(name, addr):
 
 
 def listing(a, folder, q=""):
+    if a == "*" and folder == STARRED:  # every starred mail, all accounts and folders, merged by date
+        out = []
+        for acct in accts().values():
+            for f in acct.local_folders:
+                if (acct.dir / f).is_dir():
+                    out += [{**s, "account": acct.id, "folder": f} for s in numbered(acct.id, f, q) if s["starred"]]
+        out.sort(key=lambda s: (s["ts"], s["key"]))
+        return out
     if a == "*":  # all inboxes: every account's INBOX, merged by date
         out = []
         for acct in accts().values():
@@ -242,7 +253,7 @@ def message(a, folder, key):
     out = {"key": key, "num": num, "account": a, "folder": folder, "unread": "S" not in flags,
            "headers": {h: hdr(m, h) for h in ("Subject", "From", "To", "Cc", "Date", "In-Reply-To")
                        if hdr(m, h)},
-           "attachments": atts, "html": is_html,
+           "attachments": atts, "html": is_html, "starred": "F" in flags,
            "remote_images": bool(is_html and REMOTE.search(content(b)))}
     if folder == DRAFTS:
         data = path.read_bytes()
@@ -341,6 +352,7 @@ class SeenPusher:
             for acct in accts().values():
                 todo = [(name, fn, msg) for name, fn, msg in (
                     (inkmate.PENDING_FILE, inkmate.push_seen, "marked {n} read on the server"),
+                    (inkmate.FLAG_FILE, inkmate.push_flags, "changed {n} stars on the server"),
                     (inkmate.DELETE_FILE, inkmate.push_deletes, "moved {n} deleted to the Trash on the server"))
                     if (acct.dir / name).exists()]
                 if not todo:
@@ -389,7 +401,7 @@ def warm_indexes():
 
 
 def state():
-    h, accounts_out, drafts = hashlib.sha1(), [], 0
+    h, accounts_out, drafts, starred = hashlib.sha1(), [], 0, 0
     for acct in accts().values():
         unread = {}
         for f in acct.local_folders:
@@ -400,6 +412,7 @@ def state():
             for k, p, fl in fs:
                 h.update(f"{acct.id}/{f}/{k}/{fl}\n".encode())
             unread[f] = [k for k, p, fl in fs if "S" not in fl]
+            starred += sum(1 for k, p, fl in fs if "F" in fl)
         accounts_out.append({"id": acct.id, "address": acct.address, "name": acct.name,
                              "folders": acct.local_folders, "unread": unread})
     dr = files_of("", DRAFTS)
@@ -409,7 +422,7 @@ def state():
     files = sorted((ROOT / "files").glob("*")) if (ROOT / "files").is_dir() else []
     for p in files:
         h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
-    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts,
+    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts, "starred": starred,
             "default_account": inkmate.settings().get("default_account"),
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
@@ -565,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.seen()
             if u.path == "/api/delete":
                 return self.delete_mail()
+            if u.path == "/api/star":
+                return self.star()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -626,6 +641,22 @@ class Handler(BaseHTTPRequestHandler):
         if f == DRAFTS:
             return self.reply(200, {"ok": True})
         changed = inkmate.mark_seen(acct_of(a), f, k)
+        SEEN.wake.set()
+        return self.reply(200, {"ok": True, "changed": changed})
+
+    def star(self):
+        """Star button / s key: the mail is starred (or not) here at once, and on the mail server (\\Flagged) in the
+        background. Same checks as /api/seen."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
+        if f == DRAFTS:
+            raise ValueError("drafts cannot be starred")
+        changed = inkmate.set_star(acct_of(a), f, k, bool(d.get("on")))
         SEEN.wake.set()
         return self.reply(200, {"ok": True, "changed": changed})
 

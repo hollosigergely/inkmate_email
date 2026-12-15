@@ -340,6 +340,7 @@ def ensure_dirs():
 # next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
 
 UIDS_FILE, PENDING_FILE, DELETE_FILE = ".inkmate-uids.json", ".seen-pending.json", ".delete-pending.json"
+FLAG_FILE = ".flag-pending.json"  # stars (\Flagged) not yet on the server: {local folder: {key: true|false}}
 UIDS_JOURNAL = ".inkmate-uids.journal"  # "uidvalidity key uid" per downloaded mail, written at once (see sync_account)
 TRASH_NAMES = ("Deleted Items", "Trash", "[Gmail]/Trash", "INBOX.Trash", "Deleted Messages", "Deleted")
 
@@ -431,22 +432,83 @@ def _pending(acct):
     return _queue(acct, PENDING_FILE)
 
 
-def _set_seen_local(acct, local, key, seen, entry=None):
-    """Add or remove the S flag of one local mail (a Maildir rename). entry: its (path, flags) if known.
-    True if it changed."""
+def _set_flags_local(acct, local, key, want, entry=None):
+    """Set Maildir flags of one local mail (a rename): want = {"S": True, "F": False, ...}. entry: its (path, flags)
+    if known. True if it changed."""
     if entry is None:
         entry = Folder(acct, local).find(key)
     if entry is None:
         return False
     path, flags = entry
-    if ("S" in flags) == seen:
+    new = set(flags)
+    for f, on in want.items():
+        (new.add if on else new.discard)(f)
+    new = "".join(sorted(new))
+    if new == "".join(sorted(flags)):
         return False
-    new = "".join(sorted(set(flags) | {"S"})) if seen else flags.replace("S", "")
     try:
         os.rename(path, acct.dir / local / "cur" / f"{key}:2,{new}")
     except FileNotFoundError:  # renamed meanwhile
         return False
     return True
+
+
+def _set_seen_local(acct, local, key, seen, entry=None):
+    """Add or remove the S (read) flag of one local mail. True if it changed."""
+    return _set_flags_local(acct, local, key, {"S": seen}, entry)
+
+
+def set_star(acct, local, key, on):
+    """I starred (on) or unstarred a mail in the viewer: the Maildir F flag at once, queued for the server's \\Flagged
+    (the last choice wins). True if it changed here."""
+    if local not in acct.local_folders:
+        raise KeyError(local)
+    entry = Folder(acct, local).find(key)
+    if entry is None:
+        raise KeyError(key)
+    with _queue(acct, FLAG_FILE) as q:
+        q.setdefault(local, {})[key] = bool(on)
+    return _set_flags_local(acct, local, key, {"F": bool(on)}, entry)
+
+
+def push_flags(acct, M=None):
+    """Set or clear \\Flagged on the server for the queued stars (UID STORE, the folder opened read-write only for
+    this). Returns how many were done. Mails without a known UID are dropped from the queue (starred here only)."""
+    with _queue(acct, FLAG_FILE) as q:
+        work = {f: dict(ks) for f, ks in q.items() if ks}
+    if not work:
+        return 0
+    own = M is None
+    M = M or imap_open(acct)
+    done = 0
+    try:
+        for local, keys in work.items():
+            folder = next((f for f in acct.folders if acct.local(f) == local), None)
+            umap = _uid_map(acct, local)["map"]
+            if folder and any(k in umap for k in keys):
+                typ, _ = M.select(f'"{folder}"')  # read-write: needed to set the flag
+                if typ != "OK":
+                    continue
+                for on in (True, False):
+                    uids = sorted({umap[k] for k, v in keys.items() if v == on and k in umap})
+                    for i in range(0, len(uids), 200):
+                        typ, _ = M.uid("STORE", ",".join(map(str, uids[i:i + 200])),
+                                       "+FLAGS.SILENT" if on else "-FLAGS.SILENT", "(\\Flagged)")
+                        if typ != "OK":
+                            raise RuntimeError(f"the server refused to change stars in {folder}")
+                    done += len(uids)
+            with _queue(acct, FLAG_FILE) as q:  # keep a choice made meanwhile (it differs from what was pushed)
+                cur = q.get(local, {})
+                for k, v in keys.items():
+                    if cur.get(k) == v:
+                        cur.pop(k)
+    finally:
+        if own:
+            try:
+                M.logout()
+            except Exception:
+                pass
+    return done
 
 
 def mark_seen(acct, local, key):
@@ -566,6 +628,8 @@ def delete_mail(acct, local, key):
     with _pending(acct) as q:  # a read mark still queued for it is moot
         if key in q.get(local, []):
             q[local].remove(key)
+    with _queue(acct, FLAG_FILE) as q:  # and so is a star
+        q.get(local, {}).pop(key, None)
     entry[0].unlink(missing_ok=True)
     index_update(acct, local)
     return uid is not None
@@ -642,18 +706,28 @@ def push_deletes(acct, M=None):
 
 
 def _pull_seen(M, acct, local, umap):
-    """Take the server's read/unread state over for the mails with a known UID (except marks still queued)."""
+    """Take the server's read/unread state and stars (\\Flagged) over for the mails with a known UID (except my marks
+    still queued). Returns how many mails changed."""
     if not umap["map"]:
         return 0
     _, resp = M.uid("FETCH", "1:*", "(UID FLAGS)")
-    seen = {uid: b"\\Seen" in (flags or []) for uid, flags, _ in _fetch_items(resp) if flags is not None}
+    server = {uid: flags for uid, flags, _ in _fetch_items(resp) if flags is not None}
     with _pending(acct) as q:
-        queued = set(q.get(local, []))
+        queued_seen = set(q.get(local, []))
+    with _queue(acct, FLAG_FILE) as q:
+        queued_star = set(q.get(local, {}))
     entries = {k: (p, f) for k, p, f in maildir_entries(acct.dir / local)}
     changed = 0
     for key, uid in umap["map"].items():
-        if uid in seen and key not in queued and key in entries:
-            changed += _set_seen_local(acct, local, key, seen[uid], entries[key])
+        if uid not in server or key not in entries:
+            continue
+        want = {}
+        if key not in queued_seen:
+            want["S"] = b"\\Seen" in server[uid]
+        if key not in queued_star:
+            want["F"] = b"\\Flagged" in server[uid]
+        if want:
+            changed += _set_flags_local(acct, local, key, want, entries[key])
     return changed
 
 
@@ -743,6 +817,12 @@ def sync_account(acct, days, deadline=None):
     except Exception as e:
         print(f"{acct.id}: could not mark mails read on the server ({e}); will retry")
     try:
+        n = push_flags(acct, M)
+        if n:
+            print(f"{acct.id}: changed {n} stars on the server")
+    except Exception as e:
+        print(f"{acct.id}: could not change stars on the server ({e}); will retry")
+    try:
         n = push_deletes(acct, M)
         if n:
             print(f"{acct.id}: moved {n} deleted to the Trash on the server")
@@ -791,6 +871,9 @@ def sync_account(acct, days, deadline=None):
                     if b"\\Seen" in flags:
                         msg.set_subdir("cur")
                         msg.add_flag("S")
+                    if b"\\Flagged" in flags:
+                        msg.set_subdir("cur")
+                        msg.add_flag("F")
                     key = box.add(msg)
                     journal.write(f"{uidv} {key} {uid}\n")  # at once: a kill right after this loses nothing
                     journal.flush()
@@ -832,7 +915,7 @@ def sync_account(acct, days, deadline=None):
                 print(f"{acct.id}/{folder}: linked {found} earlier mails to the server")
         _save_uid_map(acct, local, umap)
         changed = _pull_seen(M, acct, local, umap)
-        print(f"{acct.id}/{folder}: {new} new" + (f", {changed} read/unread changed" if changed else ""))
+        print(f"{acct.id}/{folder}: {new} new" + (f", {changed} read/star changes taken over" if changed else ""))
         if changed:
             index_update(acct, local)
     M.logout()
@@ -1286,6 +1369,14 @@ def parse_query(q):
             if pos and pos[-1] != "OR":
                 pos.append("OR")
             continue
+        if field == "is" and raw.lower() in ("starred", "flagged", "unread", "read"):
+            v = raw.lower()
+            has = "instr(m.flags, ?) > 0" if v != "unread" else "instr(m.flags, ?) = 0"
+            if minus:
+                has = "NOT (" + has + ")"
+            conds.append(has)
+            params.append("F" if v in ("starred", "flagged") else "S")
+            continue
         if field in ("after", "before"):
             conds.append("m.ts >= ?" if field == "after" else "m.ts < ?")
             params.append(_date_ts(raw))
@@ -1519,9 +1610,11 @@ def list_cmd(args):
         i = it["num"]
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it["ts"])) if it["ts"] else "?"
         mark = " " if "S" in it["flags"] else "*"
+        star = "!" if "F" in it["flags"] else " "
         att = "@" if it["att"] else " "
-        print(f"{i:>4} {mark}{att} {when}  {it['from'][:26]:<26}  {it['subject'][:70]}")
-    print(f"({total} in {acct.id} {args.folder}; * = unread at download time, @ = has attachments)")
+        print(f"{i:>4} {mark}{star}{att} {when}  {it['from'][:26]:<26}  {it['subject'][:70]}")
+    print(f"({total} in {acct.id} {args.folder}; * = unread, ! = starred, @ = has attachments; "
+          f"search with is:starred / is:unread)")
 
 
 def show(args):
