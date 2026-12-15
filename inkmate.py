@@ -2118,11 +2118,11 @@ def draft_add_file(name, filename, data):
     target = draft_file(name)
     if len(data) > MAX_ATTACH:
         raise ValueError(f"larger than {MAX_ATTACH // 1048576} MB; use a cloud link instead")
-    d = draft_files_dir(target) / secrets.token_hex(4)
-    d.mkdir(parents=True)
+    rel = f"drafts/{draft_files_dir(target).name}/{secrets.token_hex(4)}"  # not from target: drafts/ may be a symlink
     fn = safe_name(filename, "attachment")
-    (d / fn).write_bytes(data)
-    return {"path": (d / fn).relative_to(ROOT).as_posix(), "name": fn, "size": len(data)}
+    (ROOT / rel).mkdir(parents=True)
+    (ROOT / rel / fn).write_bytes(data)
+    return {"path": f"{rel}/{fn}", "name": fn, "size": len(data)}
 
 
 def draft_delete(name, base_sha):

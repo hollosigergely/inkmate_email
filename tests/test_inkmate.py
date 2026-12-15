@@ -453,6 +453,25 @@ class T(unittest.TestCase):
         inkmate.draft_delete("at2.eml", hashlib.sha256(p2.read_bytes()).hexdigest())
         self.assertFalse((R / "drafts" / "at2.files").exists())
 
+    def test_draft_add_file_symlinked_drafts(self):  # in the containers drafts/ is a symlink into the rw volume
+        real = R / "drafts-real"
+        (R / "drafts").rename(real)
+        (R / "drafts").symlink_to(real)
+        try:
+            self.draft("--to", "a@b.c", "--subject", "s", "--text", "x", "--name", "sym1")
+            out = inkmate.draft_add_file("sym1.eml", "Árvíz.pdf", b"%PDF")
+            self.assertEqual((out["name"], out["size"]), ("Árvíz.pdf", 4))
+            self.assertTrue(out["path"].startswith("drafts/sym1.files/"), out)
+            self.assertEqual((R / out["path"]).read_bytes(), b"%PDF")
+            self.draft("--update", "drafts/sym1.eml", "--attach", out["path"])  # and it can be attached
+            self.assertEqual([p.get_filename() for p in self.parse("sym1").iter_attachments()], ["Árvíz.pdf"])
+            p = R / "drafts" / "sym1.eml"
+            inkmate.draft_delete("sym1.eml", hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertFalse((real / "sym1.files").exists())
+        finally:
+            (R / "drafts").unlink()
+            real.rename(R / "drafts")
+
     def test_draft_new_endpoint(self):  # Reply / Reply all / Forward buttons
         port = 8043
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
