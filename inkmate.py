@@ -22,7 +22,7 @@ Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers)
 mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, shutil, smtplib, sqlite3, ssl, sys, threading, time, unicodedata
+import os, re, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -35,6 +35,32 @@ MAILDIR = ROOT / "Maildir"
 SCOPES = ("offline_access https://outlook.office.com/IMAP.AccessAsUser.All "
           "https://outlook.office.com/SMTP.Send")
 TLS = ssl.create_default_context()
+NET_TIMEOUT = 60  # seconds per network operation on the mail servers (connect, read, write): never hang forever
+FW_CACHE = os.environ.get("INKMATE_FW_CACHE")  # set in the mail container: the firewall's allowed addresses per host
+_getaddrinfo = socket.getaddrinfo
+
+
+def _fw_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    """Resolve a name only to the addresses the container firewall allows (container/firewall.sh writes them to
+    $INKMATE_FW_CACHE/<host>.ips, newest first). A CDN name such as outlook.office365.com resolves to a different
+    few addresses of a large pool at each query, so a plain lookup often gets addresses the firewall has not seen.
+    TLS still checks the certificate against the name. Without a list for the name: the normal lookup."""
+    if isinstance(host, str) and host and "/" not in host and family in (0, socket.AF_INET):
+        try:
+            ips = Path(FW_CACHE, f"{host}.ips").read_text().split()
+        except OSError:
+            ips = []
+        res = []
+        for ip in ips:
+            with contextlib.suppress(OSError):
+                res += _getaddrinfo(ip, port, socket.AF_INET, type, proto, flags | socket.AI_NUMERICHOST)
+        if res:
+            return res
+    return _getaddrinfo(host, port, family, type, proto, flags)
+
+
+if FW_CACHE:
+    socket.getaddrinfo = _fw_getaddrinfo
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 MAX_ATTACH = 25 * 1024 * 1024  # raw attachment bytes per mail (M365 ~35 MB encoded, Gmail 25 MB)
 ATTACH_DIRS = ("files", "attachments", "drafts")  # the only places a draft may take attachments from
@@ -260,9 +286,9 @@ def login(args):
 
 def imap_open(acct):
     if acct.imap_security == "none":  # test stack only (GreenMail); see Account.__init__
-        M = imaplib.IMAP4(acct.imap_host, acct.imap_port)
+        M = imaplib.IMAP4(acct.imap_host, acct.imap_port, timeout=NET_TIMEOUT)
     else:
-        M = imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port, ssl_context=TLS)
+        M = imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port, ssl_context=TLS, timeout=NET_TIMEOUT)
     if acct.kind == "oauth":
         token = access_token(acct)
         M.authenticate("XOAUTH2", lambda _: xoauth2(acct, token).encode())
@@ -274,10 +300,10 @@ def imap_open(acct):
 def smtp_open(acct):
     """An authenticated SMTP connection (usable in `with`). Tests replace this with a mock."""
     if acct.smtp_security == "ssl":
-        s = smtplib.SMTP_SSL(acct.smtp_host, acct.smtp_port, context=TLS)
+        s = smtplib.SMTP_SSL(acct.smtp_host, acct.smtp_port, context=TLS, timeout=NET_TIMEOUT)
         s.ehlo()
     else:
-        s = smtplib.SMTP(acct.smtp_host, acct.smtp_port)
+        s = smtplib.SMTP(acct.smtp_host, acct.smtp_port, timeout=NET_TIMEOUT)
         s.ehlo()
         if acct.smtp_security != "none":
             s.starttls(context=TLS)
