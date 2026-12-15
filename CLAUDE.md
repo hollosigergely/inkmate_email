@@ -43,6 +43,7 @@
   container. There is no keyring.
 
 ## Tool: [inkmate.py](inkmate.py) (`inkmate ...` in the containers; from the host: `docker compose exec mail inkmate ...`)
+Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: read-only IMAP download (`BODY.PEEK`, read-only select); never changes the server.

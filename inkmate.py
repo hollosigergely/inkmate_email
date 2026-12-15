@@ -2,7 +2,7 @@
 """Inkmate: multi-account mail helper (Outlook / Microsoft 365 via OAuth2, Gmail and other IMAP via password).
 
   inkmate account add outlook|gmail|imap add an account (prompts; --non-interactive with flags)
-  inkmate account list|remove|default    manage accounts
+  inkmate account list|remove|rename|default  manage accounts
   inkmate login [ACCOUNT]               one-time sign-in (device code, or password prompt)
   inkmate sync [ACCOUNT] [--days N]     download-only IMAP sync into Maildir/<account>/ (all accounts by default)
   inkmate list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
@@ -1889,7 +1889,7 @@ def build_parser():
         s.set_defaults(fn=fn)
         return s
 
-    s = add("account", lambda a: a.afn(a), help="add, list, remove accounts")
+    s = add("account", lambda a: a.afn(a), help="add, list, remove, rename accounts")
     asub = s.add_subparsers(dest="acmd", required=True)
     s = asub.add_parser("add", help="add an account (prompts; every prompt has a flag)")
     s.set_defaults(afn=account_add)

@@ -1,0 +1,233 @@
+# The `inkmate` command
+
+`inkmate` is Inkmate's command line: accounts, sign-in, sync, reading and searching mail, drafts and sending. The web
+viewer (`inkmate serve`) and Claude both use the same code and data.
+
+Inkmate runs only as its Docker stack, so every command runs inside a container:
+
+```sh
+docker compose exec -u 10001 mail inkmate list           # from the host, in the mail container
+inkmate list                                             # in the Claude terminal pane (the claude container)
+```
+
+Use `-u 10001` (the app user) with `docker compose exec`: as root the command cannot read the data volumes. Interactive
+commands (`account add`, `login`) need a terminal: leave out `-T`.
+
+**Which container may run what**
+
+| Command | mail container | claude container |
+|---|---|---|
+| `account add`, `account remove`, `account rename`, `login`, `sync`, `send` | yes | refused |
+| `account list`, `list`, `search`, `thread`, `show`, `attachments`, `draft`, `check` | yes | yes |
+| `account default`, `scopes`, `serve` | yes | not used |
+
+In the Claude container `send`, `sync`, `login`, `account add`, `account remove` and `account rename` are disabled in
+the code itself
+(`INKMATE_NO_SEND`), and the container has no secrets and no route to a mail server. Claude also never runs `send` on
+the host. Mail is sent only by your click on **Approve & send** in the viewer.
+
+## Common rules
+
+- **`--account ID` / `-a ID`** works with every command. Without it: `settings.json`'s `default_account`, otherwise
+  the only account; with several accounts and no default, commands ask for `--account`.
+- **Account ids** are letters, digits, `-` and `_`, up to 31 characters (e.g. `work`, `TMIT`). They match in any case:
+  `tmit` finds `TMIT`.
+- **A mail** is named `<account> <folder> #NUM`, e.g. `"work INBOX #55"`. NUM is the mail's position by date in that
+  folder (1 = oldest), the same in the viewer and on the command line. Also accepted: `work:INBOX:55`, `"Sent Items 3"`,
+  or just `55` (the default account's INBOX). Quote it, the spaces matter.
+- **Folders** use local names: a server folder with `/` (`[Gmail]/Sent Mail`) is stored as `[Gmail]_Sent Mail`. Either
+  spelling is accepted.
+- **Data** lives under `$INKMATE_ROOT` (`/app/data` in the containers): `config/`, `Maildir/`, `drafts/`, `sent/`,
+  `attachments/`, `files/`. Secrets are files in `$INKMATE_SECRETS_DIR` (`/secrets`, only in the mail container),
+  mode 600. No command ever prints a secret.
+
+## Accounts
+
+### `account add outlook|gmail|imap`
+
+Adds an account. It asks for each value, or takes them as flags with `--non-interactive` (then a missing required value
+is an error, not a prompt).
+
+| Flag | Meaning |
+|---|---|
+| `--address` | the mail address (required) |
+| `--id` | short account id (default: the part of the address before `@`) |
+| `--display-name` | your name in the From line of sent mail |
+| `--tenant` | Outlook only: `organizations` (work/school), `common` (default), or your domain / tenant GUID |
+| `--client-id` | Outlook only: your own app registration's Application (client) ID; none is shipped |
+| `--imap-host`, `--imap-port` (993), `--imap-security` (`ssl`) | `imap` only |
+| `--smtp-host`, `--smtp-port` (587), `--smtp-security` (`starttls`, or `ssl`) | `imap` only |
+| `--login-name` | `imap` only: the server login if it differs from the address |
+| `--folders` | folders to download, comma separated |
+| `--signature-text`, `--signature-file` | the account's signature (saved as `config/signatures/<id>.txt`) |
+| `--login` / `--no-login` | sign in right away, or later with `inkmate login` |
+
+Defaults per provider:
+
+| Provider | Servers | Folders | Sign-in |
+|---|---|---|---|
+| `outlook` | outlook.office365.com, smtp.office365.com:587 | `INBOX`, `Sent Items` | OAuth2 device code |
+| `gmail` | imap.gmail.com, smtp.gmail.com:587 | `INBOX`, `[Gmail]/Sent Mail` | app password (needs 2-step verification) |
+| `imap` | asked | `INBOX` | password |
+
+Security `none` (plain text) is refused outside the test stack (`INKMATE_ALLOW_INSECURE=1`). The mail container's
+firewall picks up a new account's servers within about 20 seconds; no rebuild needed.
+
+```sh
+docker compose exec -u 10001 mail inkmate account add gmail
+docker compose exec -u 10001 mail inkmate account add imap --non-interactive --id home \
+    --address me@example.org --imap-host imap.example.org --smtp-host smtp.example.org --no-login
+```
+
+### `account list`
+
+Lists the accounts: id, `(default)`, address, provider, whether it is signed in, folders.
+
+### `account default ID`
+
+Makes ID the default account (stored in `config/settings.json`).
+
+### `account rename OLD NEW`
+
+Renames an account id. It moves the config, the signature, the downloaded mail (with its sync state and search index),
+the unpacked attachments and the stored sign-in (moved, never read), and updates the default. It waits for a running
+sync. Drafts and sent mail are not touched: they name the address, not the id. Afterwards restart the viewer:
+`docker compose restart mail`. Read marks made in the browser belong to the old id and are lost.
+
+### `account remove ID [--yes] [--purge]`
+
+Removes the account's config, signature and stored sign-in. It asks you to type the id (or `--yes`). Downloaded mail
+stays unless `--purge`, which also deletes the mail and the unpacked attachments.
+
+### `login [ID]`
+
+One-time sign-in. Outlook: shows a device code to enter at microsoft.com. Gmail / IMAP: asks for the (app) password.
+The token or password is stored in the secrets folder, mode 600. Only in the mail container.
+
+### `scopes`
+
+Outlook only: shows which permissions (scopes) the stored token has. Prints no token.
+
+## Mail
+
+### `sync [ID] [--days N]`
+
+Downloads new mail from all accounts (or one) into `Maildir/<account>/<folder>/` and adds it to the search index.
+Download only: it opens folders read-only and fetches with `BODY.PEEK`, so it never changes anything on the server
+(nothing gets marked read). Progress is saved, so an interrupted first sync continues where it stopped.
+`--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs every 2 minutes by
+itself.
+
+### `list [FOLDER] [-n N]`
+
+The newest N mails (default 20) of a folder (default INBOX), oldest of them first:
+`NUM`, `*` = unread when downloaded, `@` = has attachments, date, sender, subject.
+
+```sh
+inkmate list -n 50
+inkmate list "Sent Items" -a work
+```
+
+### `search WORDS... [--folder F] [-n N] [--rank]`
+
+Full-text search over all accounts (or `-a ID`), newest first; `--rank` puts the best matches first. Each hit is
+printed as `<account> <folder> #NUM`, date, sender, subject and a snippet with the match in `[brackets]`.
+
+| Query | Finds |
+|---|---|
+| `kovacs szerz` | both words; a word matches by its start, accents ignored (Kovács, szerződés) |
+| `"exact phrase"` | the words in this order |
+| `-word` | mails without the word |
+| `invoice OR számla` | either word |
+| `from:anna`, `to:`, `cc:`, `subject:`, `body:` | the word in that part of the mail |
+| `after:2025-01`, `before:2025-03-15` | by date (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`; after = from that day on) |
+
+The viewer's search box takes the same queries.
+
+```sh
+inkmate search from:anna szerződés after:2025-01
+inkmate search --rank '"projekt ütemterv"' -budget -n 50
+```
+
+### `show REF`
+
+Prints one mail as plain text: the reference, headers, the body (HTML mail converted to text), then its attachments
+(name, type, size).
+
+```sh
+inkmate show "work INBOX #55"
+inkmate show 55              # the default account's INBOX
+```
+
+### `thread REF`
+
+The conversation the mail belongs to, oldest first, across all folders and accounts (your replies in Sent too).
+Mails are linked by their reply headers (Message-ID, In-Reply-To, References); `>` marks the one asked for.
+Read each with `show`. The viewer shows the same as the "Conversation" box.
+
+### `attachments REF`
+
+Unpacks the mail's attachments into `attachments/<account>/<folder>/<key>/` (file names made safe) and prints their
+paths. Attachments are only ever read as data (e.g. `pdftotext`), never run.
+
+## Drafts and sending
+
+### `draft`
+
+Builds a draft in `drafts/`: `<name>.eml` (what would be sent) and `<name>.preview.html` (to look at in a browser).
+It never sends. The sending account is the draft's From: the replied-to mail's account, or `--account`. The account's
+signature is written into the draft.
+
+| Option | Meaning |
+|---|---|
+| `--reply REF` | reply to that mail (To, `Re:` subject, In-Reply-To / References, quoted original) |
+| `--reply REF --all` | reply to all (Cc the other recipients, never yourself) |
+| `--forward REF` | forward it, with its attachments |
+| `--to X --subject S` | a new mail |
+| `--to`, `--cc`, `--bcc` | recipients (repeatable; Bcc is shown in the approval, hidden from the recipients) |
+| `--subject` | the subject (with `--reply`/`--forward` it replaces the generated one) |
+| `--text`, `--text-file` | the body as plain text (the default kind of draft) |
+| `--html`, `--html-file` | an HTML body fragment instead: wrapped in the house-style card, sent as plain + HTML |
+| `--title` | HTML only: the card's header text (default: the subject) |
+| `--attach PATH` | attach a file from `files/`, `attachments/` or `drafts/` (repeatable; about 25 MB in total) |
+| `--drop-attach NAME` | with `--forward`: leave this attachment of the original out |
+| `--name NAME` | the draft's file name (default: generated from the subject) |
+| `--force` | overwrite an existing draft of that `--name` |
+| `--update drafts/X.eml` | change that draft in place; options given now change, everything else stays, also edits made by hand in the viewer |
+
+```sh
+inkmate draft --reply "work INBOX #55" --text "Thank you, I will check it by Friday."
+inkmate draft --to anna@example.org --subject "Plan" --text-file files/plan.txt --attach files/plan.pdf
+inkmate draft --update drafts/re-plan.eml --cc bela@example.org
+```
+
+### `check drafts/X.eml`
+
+The approval summary: sending account (first), From, To, Cc, Bcc, subject, attachments (name, size, short SHA-256),
+encoded size, the draft's SHA-256, and problems (no recipient, no text yet, unknown sending account, too large, ...).
+This is what you review before sending.
+
+### `send drafts/X.eml`
+
+Sends that one draft through its account's SMTP server and moves it to `sent/`. It refuses a From that is not a
+configured account. **This is your command, not Claude's**: Claude never runs it. The usual way to send is the viewer's
+**Approve & send**, which sends only if the draft is byte-identical to the summary you approved.
+
+## The viewer
+
+### `serve [--port 8025] [--host 127.0.0.1] [--interval 120]`
+
+The web viewer: accounts and "All inboxes", search, conversations, drafts with **Approve & send**, upload, and the
+Claude terminal pane. It syncs every `--interval` seconds. The stack starts it in the mail container (published on
+http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `INKMATE_ROOT` | the data folder (`/app/data` in the containers) |
+| `INKMATE_SECRETS_DIR` | the secrets folder (`/secrets`, mail container only); without it there is no sign-in |
+| `INKMATE_NO_SEND` | set in the Claude container: `send`, `sync`, `login`, `account add/remove/rename` refuse |
+| `INKMATE_ALLOW_INSECURE` | test stack only: allows plain-text IMAP/SMTP (`security: none`) |
+| `INKMATE_ALLOWED_HOSTS` | viewer: extra `Host` header values it accepts |
+| `INKMATE_TTYD`, `INKMATE_TTYD_CRED` | viewer: where the Claude terminal runs, and its credential file |
