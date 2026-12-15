@@ -109,6 +109,41 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(run_in(self.root, "account", "remove", "two", "--yes", "--purge").returncode, 0)
         self.assertEqual(json.loads((self.root / "config/settings.json").read_text()), {})
 
+    def test_rename_account(self):  # moves config, signature, mail (state, index), attachments, secret, default
+        add = lambda i, *x, stdin="": run_in(self.root, "account", "add", "imap", "--non-interactive", "--address",
+                                             f"{i}@example.test", "--id", i, "--imap-host", "imap.example.test",
+                                             "--smtp-host", "smtp.example.test", "--signature-text", f"Sig {i}", *x, stdin=stdin)
+        self.assertEqual(add("tmit", "--login", stdin="pw\n").returncode, 0)
+        self.assertEqual(add("other", "--no-login").returncode, 0)
+        run_in(self.root, "account", "default", "tmit")
+        (self.root / "Maildir/tmit").mkdir(parents=True, exist_ok=True)
+        box = mailbox.Maildir(self.root / "Maildir/tmit/INBOX", create=True)
+        m = EmailMessage(); m["From"] = "a@example.org"; m["Subject"] = "kept"; m.set_content("x"); box.add(m)
+        (self.root / "Maildir/tmit/.state.json").write_text("{}")
+        (self.root / "attachments/tmit/INBOX").mkdir(parents=True)
+        self.assertIn("1 in tmit INBOX", run_in(self.root, "list", "-a", "tmit").stdout)
+        sec_mode = (self.root / "secrets/tmit.secret").stat().st_mode
+        self.assertNotEqual(run_in(self.root, "account", "rename", "tmit", "OTHER").returncode, 0)  # clash, any case
+        self.assertNotEqual(run_in(self.root, "account", "rename", "tmit", "bad id").returncode, 0)
+        r = run_in(self.root, "account", "rename", "tmit", "TMIT")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for gone in ("config/accounts/tmit.json", "config/signatures/tmit.txt", "Maildir/tmit", "attachments/tmit",
+                     "secrets/tmit.secret"):
+            self.assertFalse((self.root / gone).exists(), gone)
+        for there in ("config/accounts/TMIT.json", "Maildir/TMIT/.state.json", "attachments/TMIT/INBOX"):
+            self.assertTrue((self.root / there).exists(), there)
+        self.assertEqual((self.root / "config/signatures/TMIT.txt").read_text(), "-- \nSig tmit\n")
+        self.assertEqual((self.root / "secrets/TMIT.secret").stat().st_mode, sec_mode)
+        self.assertEqual(json.loads((self.root / "config/settings.json").read_text())["default_account"], "TMIT")
+        self.assertIn("1 in TMIT INBOX", run_in(self.root, "list").stdout)
+        self.assertIn("kept", run_in(self.root, "show", "tmit INBOX #1").stdout)  # the old spelling still finds it
+        self.assertNotEqual(run_in(self.root, "account", "add", "imap", "--non-interactive", "--address", "x@example.test",
+                                   "--id", "tmit", "--imap-host", "i.test", "--smtp-host", "s.test", "--no-login").returncode, 0)
+        env = {**os.environ, "INKMATE_ROOT": str(self.root), "INKMATE_NO_SEND": "1"}
+        r = subprocess.run([sys.executable, str(HERE / "inkmate.py"), "account", "rename", "TMIT", "x"],
+                           capture_output=True, text=True, input="", env=env)
+        self.assertIn("disabled", r.stderr)  # never from Claude's container
+
     def test_firewall_hosts_follow_accounts(self):
         run_in(self.root, "account", "add", "outlook", "--non-interactive", "--address", "a@example.test", "--id", "w",
                "--client-id", self.GUID, "--no-login")

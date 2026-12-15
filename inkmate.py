@@ -120,6 +120,8 @@ def get_account(id=None):
         if len(accs) > 1:
             sys.exit(f"Several accounts configured ({', '.join(accs)}): choose one with --account ID")
         id = next(iter(accs))
+    if id not in accs:  # ids match without regard to case: "tmit" finds TMIT
+        id = next((a for a in accs if a.lower() == id.lower()), id)
     if id not in accs:
         sys.exit(f"Unknown account {id!r}; configured: {', '.join(accs)}")
     return accs[id]
@@ -940,6 +942,7 @@ def parse_ref(tokens, default_account=None):
     acct = None
     for sep in (" ", ":", "/"):
         head, s, rest = text.partition(sep)
+        head = next((a for a in accs if a.lower() == head.lower()), head)  # any case: "tmit INBOX #5" finds TMIT
         if s and head in accs:
             acct, text = accs[head], rest.strip()
             break
@@ -1664,7 +1667,7 @@ def scopes(args):
     print("audience (aud):", claims.get("aud", "<none>"))
 
 
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$")
 GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -1699,8 +1702,9 @@ def account_add(args):
     address = ask(args, "address", "E-mail address", valid=lambda v: re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v))
     id = ask(args, "id", "Short account id (letters, digits, - _; e.g. work)", default=slug(address.split("@")[0], 20),
              valid=lambda v: ID_RE.match(v))
-    if (ROOT / "config" / "accounts" / f"{id}.json").exists():
-        sys.exit(f"Account {id!r} already exists (inkmate account remove {id} first)")
+    clash = next((a for a in accounts() if a.lower() == id.lower()), None)
+    if clash:
+        sys.exit(f"Account {clash!r} already exists (ids differing only in case count as the same)")
     cfg = {"provider": prov, "address": address, "name": ask(args, "display_name", "Display name (shown in From)", default="", required=False)}
     if prov == "outlook":
         print("Outlook / Microsoft 365 needs YOUR OWN app registration (Entra admin center > App registrations: public client,\n"
@@ -1794,6 +1798,60 @@ def account_remove(args):
     print(f"Removed account {acct.id}.")
 
 
+def account_rename(args):
+    """Rename an account id: its config, signature, downloaded mail (with sync state and index), attachments, stored
+    sign-in secret (moved, never read) and the default setting. Drafts and sent mail name the address, not the id.
+    Waits for a running sync. Restart the viewer afterwards (docker compose restart mail)."""
+    refuse_if_claude_role("account rename")
+    acct = get_account(args.old)
+    new = args.new
+    if not ID_RE.match(new):
+        sys.exit(f"Bad account id {new!r} (letters, digits, - _; up to 31)")
+    if new == acct.id:
+        sys.exit(f"The account is already called {new}")
+    clash = next((a for a in accounts() if a.lower() == new.lower() and a != acct.id), None)
+    if clash:
+        sys.exit(f"Account {clash!r} already exists")
+    old = acct.id
+    ensure_dirs()
+    lock = open(MAILDIR / ".sync.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # no sync writes into the folders while they move
+    try:
+        moves = []
+        cfg_path = ROOT / "config" / "accounts" / f"{old}.json"
+        cfg = json.loads(cfg_path.read_text())
+        sig_old = ROOT / "config" / acct.signature_file
+        if cfg.get("signature", f"signatures/{old}.txt") == f"signatures/{old}.txt":
+            cfg.pop("signature", None)  # the default place, under the new id
+            moves.append((sig_old, ROOT / "config" / "signatures" / f"{new}.txt"))
+        moves += [(MAILDIR / old, MAILDIR / new), (ROOT / "attachments" / old, ROOT / "attachments" / new)]
+        if os.environ.get("INKMATE_SECRETS_DIR"):
+            moves.append((_secret_path(acct), Path(os.environ["INKMATE_SECRETS_DIR"]) / f"{new}.secret"))
+        for src, dst in moves:
+            if dst.exists() and src.exists():
+                sys.exit(f"Cannot rename: {dst} already exists; nothing changed")
+        new_cfg = ROOT / "config" / "accounts" / f"{new}.json"
+        tmp = new_cfg.with_name(f".{new}.json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+        done = []
+        for src, dst in moves:
+            if src.exists():
+                os.replace(src, dst)  # same volume: a rename, nothing copied or read
+                done.append(dst.name)
+        os.replace(tmp, new_cfg)
+        if new_cfg.name != cfg_path.name:
+            cfg_path.unlink(missing_ok=True)
+        st = settings()
+        if st.get("default_account") == old:
+            st["default_account"] = new
+            (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+    finally:
+        lock.close()
+    print(f"Renamed account {old} -> {new} (config, signature, mail, attachments"
+          f"{', sign-in' if os.environ.get('INKMATE_SECRETS_DIR') else ''}{', default' if settings().get('default_account') == new else ''}).")
+    print("Restart the viewer so it picks the new name up: docker compose restart mail")
+
+
 def account_default(args):
     acct = get_account(args.id)
     st = settings()
@@ -1852,6 +1910,10 @@ def build_parser():
     s.add_argument("id")
     s.add_argument("--yes", action="store_true")
     s.add_argument("--purge", action="store_true", help="also delete its downloaded mail and attachments")
+    s = asub.add_parser("rename", help="rename an account id (moves its config, mail, attachments, sign-in)")
+    s.set_defaults(afn=account_rename)
+    s.add_argument("old")
+    s.add_argument("new")
     s = asub.add_parser("default", help="set the default account")
     s.set_defaults(afn=account_default)
     s.add_argument("id")

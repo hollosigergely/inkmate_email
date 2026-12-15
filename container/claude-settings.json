@@ -20,7 +20,8 @@
       "Bash(inkmate sync:*)",
       "Bash(inkmate login:*)",
       "Bash(inkmate account add:*)",
-      "Bash(inkmate account remove:*)"
+      "Bash(inkmate account remove:*)",
+      "Bash(inkmate account rename:*)"
     ]
   }
 }

@@ -18,7 +18,7 @@
 
 ## Accounts (multi-account, none built in)
 - Accounts are added from the command line only: `inkmate account add outlook|gmail|imap` (prompts, or flags with
-  `--non-interactive`), then `inkmate login ID`. `account list|remove|default` manage them. Config is one JSON file per
+  `--non-interactive`), then `inkmate login ID`. `account list|remove|rename|default` manage them (ids: letters, digits, - _; matched in any case). Config is one JSON file per
   account in `<data>/config/accounts/`, the signature in `<data>/config/signatures/<id>.txt`, an optional default in
   `settings.json` (default = the only account, otherwise `--account ID` is required). No secrets in config.
 - Outlook / Microsoft 365 needs my own app registration: tenant (`organizations` or `common`) and a client ID, both asked
@@ -43,7 +43,8 @@
   container. There is no keyring.
 
 ## Tool: [inkmate.py](inkmate.py) (`inkmate ...` in the containers; from the host: `docker compose exec mail inkmate ...`)
-- `account add|list|remove|default`, `login [ID]`: accounts and sign-in.
+- `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
+  signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: read-only IMAP download (`BODY.PEEK`, read-only select); never changes the server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
