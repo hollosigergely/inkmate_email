@@ -245,7 +245,11 @@
   .mbody { flex:1; min-height:0; display:flex; flex-direction:column; }
   .mbody.side { flex-direction:row; }
   .mbody > iframe { flex:1; min-height:0; min-width:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:var(--paper); }
-  .mbody > iframe.plain { background:var(--solid); }  /* plain text follows the theme; an HTML mail stays on white */
+  :root[data-theme="dark"] .mbody > iframe { background:#161616; }  /* the body follows the theme (no white flash) */
+  :root[data-theme="dark"] .mbody > iframe.plain { background:var(--solid); }
+  :root[data-theme="dark"] .mbody > iframe.orig { background:#fff; }  /* "original colors" of one HTML mail */
+  .abtn.orig { width:26px; padding:0; justify-content:center; }
+  :root:not([data-theme="dark"]) .abtn.orig { display:none; }
 
   /* ---------- draft editor + approval bar ---------- */
   #reader { container-type:inline-size; }
@@ -382,7 +386,7 @@
 "use strict";
 // S.acct: account id, "*" = all inboxes, "" = drafts / files (not tied to an account)
 const S = { acct: "*", folder: "INBOX", list: [], sel: null, selAcct: null, selFolder: null, version: null,
-            state: null, q: "", images: new Set(), known: null, shown: null, stale: false };
+            state: null, q: "", images: new Set(), orig: new Set(), known: null, shown: null, stale: false };
 let D = null;  // the draft open in the editor (null for other mail)
 /* Read state lives on the mail server: opening a mail marks it read there (/api/seen). This set only bridges the few
    seconds until the server's list says so; entries leave it once the server reports the mail read. */
@@ -933,6 +937,10 @@ async function openMsg(item) {
       ...[["reply", "Reply"], ["replyall", "Reply all"], ["forward", "Forward"]].map(([mode, label]) =>
         el("button", { class: "abtn", title: `${label}: start a draft (nothing is sent)`,
           onclick: ev => startDraft(ev.currentTarget, { a, f: folder, k: key, mode }) }, icon(mode, 13), label)),
+      ...(m.html ? [el("button", { class: "abtn orig", title: S.orig.has(rk(a, folder, key))
+          ? "Show this mail in dark colors" : "Show this mail in its original colors (dark mode inverts HTML mails)",
+        onclick: () => { const id = rk(a, folder, key); S.orig.has(id) ? S.orig.delete(id) : S.orig.add(id); openMsg(item); } },
+        icon(S.orig.has(rk(a, folder, key)) ? "moon" : "sun", 13))] : []),
       el("button", { class: "abtn del", id: "m-del", title: is_trash(folder) ? "Delete for good, also on the mail server (Del)"
           : "Delete: moved to the Trash on the mail server (Del)",
         onclick: ev => deleteMail(ev.currentTarget, { a, f: folder, k: key, subject: h.Subject }) }, icon("trash", 13), "Delete")),
@@ -952,8 +960,8 @@ async function openMsg(item) {
         el("a", { class: "dl", href: url, download: x.name, title: "Download" }, icon("download", 13)));
     })));
   rd.append(el("div", { class: "mbody" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox",
-    class: m.html ? "" : "plain", referrerpolicy: "no-referrer",
-    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}&theme=${theme()}` })));
+    class: !m.html ? "plain" : S.orig.has(imgKey) ? "orig" : "", referrerpolicy: "no-referrer",
+    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}&theme=${S.orig.has(imgKey) ? "light" : theme()}` })));
   showThread(a, folder, key);
 }
 
@@ -1170,7 +1178,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = t;
   $("theme").replaceChildren(icon(pick === "auto" ? "auto" : pick === "dark" ? "moon" : "sun", 16));
   $("theme").title = THEMES[pick];
-  if (changed) document.querySelectorAll(".mbody > iframe.plain").forEach(f => { f.src = f.src.replace(/theme=\w+/, "theme=" + t); });
+  if (changed) document.querySelectorAll(".mbody > iframe:not(.orig)").forEach(f => { f.src = f.src.replace(/theme=\w+/, "theme=" + t); });
 }
 $("theme").onclick = () => {
   const order = ["auto", "dark", "light"], cur = localStorage.getItem("theme") in THEMES ? localStorage.getItem("theme") : "auto";

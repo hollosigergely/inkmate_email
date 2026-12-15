@@ -252,8 +252,9 @@ def message(a, folder, key):
 
 
 def render(a, folder, key, dark=False):
-    """The message body as a standalone HTML document (served sandboxed, scripts off). dark: the viewer's dark mode,
-    for plain-text mails only (an HTML mail keeps the white background its colors were made for)."""
+    """The message body as a standalone HTML document (served sandboxed, scripts off). dark: the viewer's dark mode:
+    plain text in dark colors; an HTML mail inverted with its hues kept (white -> dark, black -> light, blue stays
+    blue-ish) and its pictures inverted back. The viewer offers "original colors" for a mail that looks wrong so."""
     m = parse(find(a, folder, key)[0])
     try:
         b = m.get_body(preferencelist=("html", "plain"))
@@ -266,6 +267,10 @@ def render(a, folder, key, dark=False):
         doc = re.sub(r"(?<=[\"'=(])\s*cid:([^\"'\s)>]+)",
                      lambda x: f"/api/cid?a={quote(a)}&f={quote(folder)}&k={quote(key)}&c={quote(x.group(1))}",
                      content(b), flags=re.I)
+        if dark:
+            head += ("<style>html{background:#e9e9e9;filter:invert(1) hue-rotate(180deg)}"
+                     "img,picture,video,svg,canvas,[background],[style*='url(']"
+                     "{filter:invert(1) hue-rotate(180deg)}</style>")
         return head + doc
     text = URL.sub(lambda x: f'<a href="{x.group(0)}">{x.group(0)}</a>', escape(content(b), quote=False))
     if dark:
