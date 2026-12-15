@@ -7,6 +7,11 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="/icon-180.png">
+<script>  /* theme before the first paint: "dark" / "light" chosen in the header, or the system's ("auto") */
+  (() => { const t = localStorage.getItem("theme");
+    document.documentElement.dataset.theme = t === "dark" || t === "light" ? t
+      : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"; })();
+</script>
 <style>
   :root {
     --bg1:#f7faf9; --bg2:#eef4f1;
@@ -20,6 +25,25 @@
     --env:rgba(16,185,129,.18); --radius:10px; --gap:8px;
     --nav-w:220px; --list-w:380px; --term-w:460px; --term-h:300px;
     color-scheme:light;
+    --grid:rgba(16,40,32,.055); --glow1:rgba(47,224,166,.30); --glow2:rgba(34,211,238,.10);
+    --backdrop:rgba(16,40,32,.32); --dropbg:rgba(236,253,245,.92); --pop-shadow:0 10px 28px rgba(16,40,32,.16);
+    --red-soft:rgba(192,38,26,.08); --paper:#fff;
+  }
+  /* ---------- dark mode (header button: auto / dark / light) ---------- */
+  :root[data-theme="dark"] {
+    --bg1:#0f1513; --bg2:#0a0f0d;
+    --pane:rgba(21,28,25,.88); --solid:#151c19; --solid2:#1c2522;
+    --line:rgba(214,255,236,.08); --line2:rgba(214,255,236,.15);
+    --text:#e2ebe7; --muted:#9db0a8; --faint:#6f817a;
+    --accent:#34d399; --accent2:#22d3ee; --on-accent:#03261b;
+    --soft:rgba(52,211,153,.13); --hover:rgba(214,255,236,.045);
+    --ok:#34d399; --bad:#f26470; --warn:rgba(224,161,0,.14);
+    --shadow:0 1px 2px rgba(0,0,0,.35), 0 10px 28px rgba(0,0,0,.35);
+    --env:rgba(52,211,153,.10);
+    --grid:rgba(214,255,236,.03); --glow1:rgba(47,224,166,.13); --glow2:rgba(34,211,238,.05);
+    --backdrop:rgba(0,0,0,.55); --dropbg:rgba(12,20,17,.92); --pop-shadow:0 10px 28px rgba(0,0,0,.5);
+    --red-soft:rgba(242,100,112,.12);
+    color-scheme:dark;
   }
   * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
   [hidden] { display:none !important; }
@@ -32,13 +56,13 @@
   /* ---------- ambient background: a few faint envelopes drifting up ---------- */
   #bg { position:fixed; inset:0; z-index:0; pointer-events:none; overflow:hidden; }
   #bg::before { content:""; position:absolute; inset:0;
-                background-image:linear-gradient(rgba(16,40,32,.055) 1px, transparent 1px),
-                                 linear-gradient(90deg, rgba(16,40,32,.055) 1px, transparent 1px);
+                background-image:linear-gradient(var(--grid) 1px, transparent 1px),
+                                 linear-gradient(90deg, var(--grid) 1px, transparent 1px);
                 background-size:144px 144px; background-position:center bottom;
                 -webkit-mask-image:radial-gradient(ellipse 90% 75% at 50% 100%, #000 10%, transparent 75%);
                 mask-image:radial-gradient(ellipse 90% 75% at 50% 100%, #000 10%, transparent 75%); }
   #bg::after { content:""; position:absolute; left:-10%; right:-10%; bottom:-38%; height:70%;
-               background:radial-gradient(ellipse at 50% 100%, rgba(47,224,166,.30), rgba(34,211,238,.10) 45%, transparent 72%); }
+               background:radial-gradient(ellipse at 50% 100%, var(--glow1), var(--glow2) 45%, transparent 72%); }
   #bg .env { position:absolute; bottom:-90px; left:var(--x); color:var(--env); opacity:var(--o);
              animation:rise var(--d) linear var(--delay) infinite; will-change:transform; }
   #bg .env svg { display:block; animation:sway var(--sd) ease-in-out infinite alternate; }
@@ -183,7 +207,7 @@
             border:1px solid var(--line); flex:none; }
   .banner.img { background:var(--warn); }
   .banner.draft { background:var(--soft); color:var(--accent); }
-  .banner.stale { background:rgba(192,38,26,.08); color:var(--bad); }
+  .banner.stale { background:var(--red-soft); color:var(--bad); }
   .banner button { margin-left:auto; font-size:11.5px; padding:4px 12px; border:1px solid var(--line2); background:var(--solid);
                    border-radius:6px; cursor:pointer; white-space:nowrap; }
   /* conversation: the other mails of this thread, one slim line each */
@@ -220,7 +244,8 @@
   .atts .att2 > a.dl { border-left:none; border-top-left-radius:0; border-bottom-left-radius:0; padding-left:7px; padding-right:7px; }
   .mbody { flex:1; min-height:0; display:flex; flex-direction:column; }
   .mbody.side { flex-direction:row; }
-  .mbody > iframe { flex:1; min-height:0; min-width:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  .mbody > iframe { flex:1; min-height:0; min-width:0; margin:0 10px 10px; border:1px solid var(--line); border-radius:8px; background:var(--paper); }
+  .mbody > iframe.plain { background:var(--solid); }  /* plain text follows the theme; an HTML mail stays on white */
 
   /* ---------- draft editor + approval bar ---------- */
   #reader { container-type:inline-size; }
@@ -292,14 +317,14 @@
 
   /* ---------- dialog, toasts, overlays ---------- */
   .pop { position:fixed; z-index:60; min-width:220px; max-width:460px; background:var(--solid); border:1px solid var(--line2);
-         border-radius:8px; box-shadow:0 10px 28px rgba(16,40,32,.16); padding:4px; font-size:12px; }
+         border-radius:8px; box-shadow:var(--pop-shadow); padding:4px; font-size:12px; }
   .pop .it { padding:5px 9px; border-radius:5px; cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .pop .it small { color:var(--muted); margin-left:6px; }
   .pop .it.on, .pop .it:hover { background:var(--soft); color:var(--accent); }
   .pop .hd { padding:4px 9px 2px; font-size:10px; text-transform:uppercase; letter-spacing:.07em; color:var(--faint); }
   dialog { border:1px solid var(--line); border-radius:16px; padding:22px 24px; max-width:560px; color:var(--text);
-           background:var(--solid); box-shadow:0 24px 70px rgba(16,40,32,.22); }
-  dialog::backdrop { background:rgba(16,40,32,.32); backdrop-filter:blur(3px); }
+           background:var(--solid); box-shadow:0 24px 70px rgba(0,0,0,.28); }
+  dialog::backdrop { background:var(--backdrop); backdrop-filter:blur(3px); }
   dialog h3 { margin:0 0 12px; font-size:14.5px; }
   dialog pre { background:var(--hover); border:1px solid var(--line); padding:10px 12px; border-radius:10px; white-space:pre-wrap;
                font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
@@ -307,12 +332,12 @@
   dialog button { padding:8px 16px; border-radius:10px; border:1px solid var(--line2); background:var(--solid); cursor:pointer; }
   dialog button.go { background:linear-gradient(135deg, var(--fill1), var(--fill2)); color:var(--on-accent); border-color:transparent; font-weight:650; }
   .toast { position:fixed; z-index:20; bottom:18px; right:18px; background:var(--solid2); color:var(--text); border:1px solid var(--line2); padding:10px 16px;
-           border-radius:12px; font-size:12px; box-shadow:0 12px 30px rgba(16,40,32,.16); animation:pop .18s ease-out; }
+           border-radius:12px; font-size:12px; box-shadow:var(--pop-shadow); animation:pop .18s ease-out; }
   @keyframes pop { from { opacity:0; transform:translateY(6px); } }
   #offline { display:none; position:fixed; z-index:20; bottom:18px; left:50%; transform:translateX(-50%); background:var(--bad);
              color:#fff; padding:10px 16px; border-radius:12px; font-size:12px; box-shadow:0 12px 30px rgba(0,0,0,.25); }
   #drop { display:none; position:fixed; z-index:30; inset:12px; border-radius:20px; border:1px dashed var(--accent);
-          background:rgba(236,253,245,.92); backdrop-filter:blur(6px); color:var(--accent); font-size:20.5px; font-weight:650;
+          background:var(--dropbg); backdrop-filter:blur(6px); color:var(--accent); font-size:20.5px; font-weight:650;
           align-items:center; justify-content:center; }
 </style>
 </head>
@@ -329,6 +354,7 @@
   <input id="pick" type="file" multiple hidden>
   <button id="syncnow" class="ibtn" data-icon="sync" title="Download new mail now (read-only)">Sync</button>
   <button id="bell" class="ibtn icon" data-icon="bell" title="Desktop notification on new mail"></button>
+  <button id="theme" class="ibtn icon" title="Theme"></button>
   <button id="claude" class="ibtn primary" data-icon="terminal" title="Claude terminal" hidden>Claude</button>
 </header>
 <div id="app" class="side">
@@ -389,6 +415,10 @@ const ICONS = {
   reply: ["M9 17 4 12l5-5", "M20 18v-2a4 4 0 0 0-4-4H4"],
   replyall: ["M7 17 2 12l5-5", "M12 17l-5-5 5-5", "M22 18v-2a4 4 0 0 0-4-4H7"],
   forward: ["M15 17l5-5-5-5", "M4 18v-2a4 4 0 0 1 4-4h12"],
+  moon: ["M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"],
+  sun: ["M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z", "M12 1v2", "M12 21v2", "M4.22 4.22l1.42 1.42", "M18.36 18.36l1.42 1.42",
+        "M1 12h2", "M21 12h2", "M4.22 19.78l1.42-1.42", "M18.36 5.64l1.42-1.42"],
+  auto: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M12 2v20", "M12 2a10 10 0 0 1 0 20z"],
   trash: ["M3 6h18", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6", "M10 11v6", "M14 11v6"],
 };
 function icon(name, size = 16, sw = 1.8) {
@@ -922,7 +952,8 @@ async function openMsg(item) {
         el("a", { class: "dl", href: url, download: x.name, title: "Download" }, icon("download", 13)));
     })));
   rd.append(el("div", { class: "mbody" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox",
-    referrerpolicy: "no-referrer", src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}` })));
+    class: m.html ? "" : "plain", referrerpolicy: "no-referrer",
+    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}&theme=${theme()}` })));
   showThread(a, folder, key);
 }
 
@@ -1127,6 +1158,28 @@ $("syncnow").onclick = async () => {
   try { await api("/api/sync", { method: "POST" }); toast("Sync started"); setTimeout(poll, 800); }
   catch (e) { toast("Sync request failed"); }
 };
+/* Theme: auto (the system's) -> dark -> light -> auto. An open plain-text mail is reloaded in the new colors. */
+const THEMES = { auto: "Theme: automatic (follows the system) · click for dark", dark: "Theme: dark · click for light",
+                 light: "Theme: light · click for automatic" };
+const theme = () => document.documentElement.dataset.theme;
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+function applyTheme() {
+  const pick = localStorage.getItem("theme") in THEMES ? localStorage.getItem("theme") : "auto";
+  const t = pick === "auto" ? (darkQuery.matches ? "dark" : "light") : pick;
+  const changed = theme() !== t;
+  document.documentElement.dataset.theme = t;
+  $("theme").replaceChildren(icon(pick === "auto" ? "auto" : pick === "dark" ? "moon" : "sun", 16));
+  $("theme").title = THEMES[pick];
+  if (changed) document.querySelectorAll(".mbody > iframe.plain").forEach(f => { f.src = f.src.replace(/theme=\w+/, "theme=" + t); });
+}
+$("theme").onclick = () => {
+  const order = ["auto", "dark", "light"], cur = localStorage.getItem("theme") in THEMES ? localStorage.getItem("theme") : "auto";
+  const next = order[(order.indexOf(cur) + 1) % 3];
+  localStorage.setItem("theme", next); applyTheme();
+  toast({ auto: "Theme: automatic (follows the system)", dark: "Dark mode", light: "Light mode" }[next]);
+};
+darkQuery.addEventListener("change", applyTheme);
+addEventListener("storage", e => { if (e.key === "theme") applyTheme(); });  // other tabs
 function bellState() { $("bell").classList.toggle("off", !(localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted")); }
 $("bell").onclick = async () => {
   if (!("Notification" in window)) return toast("This browser has no notifications");
@@ -1149,7 +1202,7 @@ document.addEventListener("keydown", e => {
 
 addEventListener("beforeunload", e => { if (D?.dirty) { e.preventDefault(); e.returnValue = ""; } });
 localStorage.removeItem("bg");  // the old on/off switch is gone
-buildBg(); dispatchEvent(new Event("resize")); bellState();
+buildBg(); dispatchEvent(new Event("resize")); bellState(); applyTheme();
 poll();
 setInterval(poll, 5000);
 setInterval(renderSync, 1000);

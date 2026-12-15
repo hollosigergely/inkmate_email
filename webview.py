@@ -251,8 +251,9 @@ def message(a, folder, key):
     return out
 
 
-def render(a, folder, key):
-    """The message body as a standalone HTML document (served sandboxed, scripts off)."""
+def render(a, folder, key, dark=False):
+    """The message body as a standalone HTML document (served sandboxed, scripts off). dark: the viewer's dark mode,
+    for plain-text mails only (an HTML mail keeps the white background its colors were made for)."""
     m = parse(find(a, folder, key)[0])
     try:
         b = m.get_body(preferencelist=("html", "plain"))
@@ -267,8 +268,11 @@ def render(a, folder, key):
                      content(b), flags=re.I)
         return head + doc
     text = URL.sub(lambda x: f'<a href="{x.group(0)}">{x.group(0)}</a>', escape(content(b), quote=False))
+    if dark:
+        head += ('<style>:root{color-scheme:dark}body{background:#151c19;margin:8px}'
+                 'a{color:#5eead4}</style>')
     return (head + '<pre style="white-space:pre-wrap;word-wrap:break-word;margin:0;'
-            'font:14px/1.55 system-ui,sans-serif;color:#1f2328">' + text + "</pre>")
+            f'font:14px/1.55 system-ui,sans-serif;color:{"#dfe8e4" if dark else "#1f2328"}">' + text + "</pre>")
 
 
 def part_bytes(a, folder, key, i=None, cid=None):
@@ -731,7 +735,8 @@ class Handler(BaseHTTPRequestHandler):
                 csp = ("sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
                        f"style-src 'unsafe-inline'{remote}; font-src data:{remote}; "
                        f"img-src {host} data:{remote}")
-                return self.reply(200, render(a, f, k), "text/html", {"Content-Security-Policy": csp})
+                return self.reply(200, render(a, f, k, q.get("theme") == "dark"), "text/html",
+                                  {"Content-Security-Policy": csp})
             if u.path in ("/api/att", "/api/cid"):
                 part, data = part_bytes(a, f, k, q.get("i"), q.get("c"))
                 ctype = part.get_content_type()
