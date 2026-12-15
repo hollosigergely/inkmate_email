@@ -15,14 +15,34 @@
   headers, across folders and accounts). Still open: a conversation view of the list (one row per conversation,
   "Kovács Anna (4) · Subject", with a switch to single mails; the opened thread shown stacked, older mails collapsed);
   Gmail's `X-GM-THRID` and Outlook's `Thread-Index` when reply headers are missing; subject as a last resort.
-- **Viewer paging on the server.** The browser still gets the whole list of a folder (about 2 MB for 4600 mails, about
-  50 MB for 100k). Ask the server only for the visible rows (`/api/list?offset=&limit=`, plus a total), search results in
-  pages too, and replace the 5-second re-listing with a change counter that sync and the index update bump.
+- **Viewer list: fewer reloads, then paging on the server.** The browser gets the whole list of a folder (measured
+  2026-12-15: All inboxes ~12,600 mails = 6.1 MB / 0.2 s, VIK INBOX 7,962 = 3.8 MB; about 50 MB for 100k). Rows are
+  already drawn virtually, so the cost is the download, and how often it happens:
+  - **First, cheap (~30 lines):** `/api/state`'s version hash also covers read flags, so opening an unread mail (or a
+    read/unread change synced from elsewhere) reloads the whole list (6 MB in All inboxes). Split it: a list version
+    (mails added/removed) and the flags; on a flag-only change update the unread marks of the loaded rows from the
+    state's unread keys, no reload.
+  - **Later, real paging (~half a day), when folders reach 50-100k:** `/api/list?offset=&limit=` with a total; All
+    inboxes merges pages of each account's index; **search results paged the same way** (the server computes the
+    matches as now, returns one page plus "N found"). The page keeps a sparse page cache; needs care for j/k and arrow
+    navigation across pages, the next mail after Delete, scrolling to the selected mail after a reload (a "position of
+    this key" request) and the count line.
 - **Faster, smarter sync.** Done: batches of up to 50 mails / 20 MB per request (about 3x faster measured on Exchange;
   Gmail allows about 2.5 GB of IMAP download a day, progress is saved). Spot Gmail duplicates across labels with
   `X-GM-MSGID`; never sync "All Mail". Read/unread is synced both ways now (a full FLAGS fetch each sync);
   make it cheaper with CONDSTORE/QRESYNC where the server has it, and follow deletions too. Optionally
   headers only for old mail, the body on demand.
+- **Starring (important mails).** A star on a mail = the IMAP `\Flagged` flag, the same as Outlook's flag and Gmail's
+  star, so it matches my other mail programs. Locally the Maildir `F` flag (in the file name, like `S` for read), so the
+  index, `list`/`show` and Claude see it.
+  - Viewer: a star toggle on each row and on the open mail (and a key, e.g. `s`); a **Starred** entry in the left list
+    (all accounts), and `is:starred` / `-is:starred` in the search box and `inkmate search`.
+  - Server, both ways like the read flag: every sync takes the server's `\Flagged` over; my star/unstar is set locally
+    at once and pushed through a queue (`.flag-pending.json`, `UID STORE +/-FLAGS (\Flagged)`, the folder opened
+    read-write only for that). This makes it a third change Inkmate makes on a server, only on my action: update the
+    rule in CLAUDE.md and docs.
+  - Claude can read stars (e.g. "summarize my starred mails") but never sets or clears them (same as read/delete); at most
+    it suggests mails to star, e.g. through "Claude's list" below.
 - **Search inside attachments.** Text of PDFs and Office files (`pdftotext`, `pandoc`) into the same full-text index.
   Not in the mail container (it holds the secrets): a small indexer container with no network and no secrets.
 - **Search by meaning.** A small local embedding model plus `sqlite-vec`, for questions like "mails about the late
