@@ -169,7 +169,9 @@
   .row.on::after { content:""; position:absolute; left:0; top:6px; bottom:6px; width:3px; border-radius:0 3px 3px 0; background:var(--accent); }
   .row.unread::before { content:""; position:absolute; left:9px; top:12px; width:6px; height:6px; border-radius:50%;
                         background:var(--accent); box-shadow:0 0 0 3px var(--soft); }
-  .row .top { display:flex; gap:8px; align-items:center; }
+  /* every line has a fixed height: the virtual list places rows at i * ROWH, so a row must never be taller or shorter
+     (an empty preview, an emoji from a taller fallback font) or the rows overlap */
+  .row .top { display:flex; gap:8px; align-items:center; height:20px; overflow:hidden; }
   .row .who { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550; }
   .row .when { color:var(--faint); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
   .row .num { color:var(--faint); font-size:10px; font-variant-numeric:tabular-nums; }
@@ -190,8 +192,8 @@
   #list .info .sonly.on { color:#e0a100; border-color:#e0a100; background:rgba(224,161,0,.10); }
   #list .info .sonly.on svg { fill:currentColor; }
   .acts .abtn.starbtn, .acts .abtn.orig { width:26px; padding:0; justify-content:center; }
-  .row .subj { margin-top:1px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .row .snip { color:var(--muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .subj { margin-top:1px; font-size:12px; height:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .snip { color:var(--muted); font-size:11px; height:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row.unread .who, .row.unread .subj { font-weight:640; color:var(--text); }
   .chip { font-size:10px; font-weight:650; background:var(--soft); color:var(--accent); border-radius:5px; padding:0 6px; line-height:15px; white-space:nowrap; }
 
