@@ -43,6 +43,15 @@
     saves" for outlook/gmail (an upload would make two copies) and "upload" for imap; `APPEND` to the account's Sent
     folder with `\Seen`, then the sync picks it up. This is a fourth change Inkmate makes on a mail server, so
     CLAUDE.md's "only three things" list must be updated with it. Optionally upload the earlier TMIT mails from `sent/`.
+  - **Detect the setting instead of asking me:** after a send, sync that account's Sent folder and look for the mail's
+    Message-ID. Found within ~2 minutes: the server files sent mail itself, remember "server" for that account and
+    never upload. Not found: upload the copy and remember "upload"; from then on upload right after each send without
+    waiting. Learned once per account (first send after the feature exists), kept with the account's sync state,
+    shown in `account list` (`sent copy: server|upload`) and overridable by hand. A server that files its copy later
+    than the wait gives one duplicate, once; then fix the setting. Seed from what we know (2026-12-15): HTE server
+    (its 16:24 mail appeared in Sent Items), VIK server (same Microsoft 365; confirm on its first send), TMIT upload
+    (two mails, neither in Sent). Gmail files sent mail itself and merges an uploaded copy with the same Message-ID
+    (no duplicate); Microsoft 365 would show a duplicate.
 - **Starring (important mails).** Done (2026-12-15): `\Flagged` both ways, star on rows / open mail / `s` key, a
   Starred view and filter, `is:starred` in search, `!` in `list`; Claude reads stars but never sets them.
 - **Search inside attachments.** Text of PDFs and Office files (`pdftotext`, `pandoc`) into the same full-text index.
