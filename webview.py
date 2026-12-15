@@ -6,10 +6,10 @@
 - Runs `inkmate.py sync` every --interval seconds (that sync is read-only on the server).
 - The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
   of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
-- Read/unread marks made in the browser stay in the browser.
+- Opening a mail marks it read, here and on the mail server (the only change Inkmate makes on a server).
 - /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
-import email, email.utils, hashlib, json, os, re, select, socket, subprocess, sys, threading, time, unicodedata
+import email, email.utils, fcntl, hashlib, json, os, re, select, socket, subprocess, sys, threading, time, unicodedata
 from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -316,6 +316,41 @@ class Syncer:
 SYNC = None
 
 
+class SeenPusher:
+    """Marks the mails opened in the viewer read on the mail server, in the background (inkmate.push_seen). Waits for
+    a running sync (one IMAP writer at a time); if the server cannot be reached, the queue stays for the next sync."""
+
+    def __init__(self):
+        self.wake = threading.Event()
+
+    def loop(self):
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            for acct in accts().values():
+                if not (acct.dir / inkmate.PENDING_FILE).exists():
+                    continue
+                try:
+                    with open(inkmate.MAILDIR / ".sync.lock", "w") as lock:
+                        for _ in range(60):  # a running sync: wait for it (up to ~5 minutes), it may push them itself
+                            try:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                time.sleep(5)
+                        else:
+                            continue
+                        n = inkmate.push_seen(acct)
+                    if n:
+                        print(time.strftime("%H:%M:%S"), f"marked {n} read on the server ({acct.id})", flush=True)
+                except (Exception, SystemExit) as e:
+                    print(time.strftime("%H:%M:%S"), f"could not mark read on the server ({acct.id}): {e}; "
+                          "the next sync retries", flush=True)
+
+
+SEEN = SeenPusher()
+
+
 def warm_indexes():
     """Build / refresh every folder index once at start (a big mailbox takes a while the first time), so neither the
     viewer nor Claude's read-only container ever waits for it later. The sync keeps them up to date afterwards."""
@@ -505,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.new_draft()
             if u.path == "/api/draft/delete":
                 return self.delete_draft()
+            if u.path == "/api/seen":
+                return self.seen()
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -553,6 +590,21 @@ class Handler(BaseHTTPRequestHandler):
             out = {"ok": True, "sha256": sha, "check": inkmate.check_data(path.read_bytes(), path.name),
                    "edit": inkmate.draft_view(path)}
         self.reply(200, out)
+
+    def seen(self):
+        """The user opened a mail: read here at once, and marked read on the mail server in the background."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            return self.reply(403, {"error": "forbidden"})
+        d = json.loads(self.body_bytes(10_000) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        a, f, k = str(d.get("a", "")), str(d.get("f", "")), str(d.get("k", ""))
+        if f == DRAFTS:
+            return self.reply(200, {"ok": True})
+        changed = inkmate.mark_seen(acct_of(a), f, k)
+        SEEN.wake.set()
+        return self.reply(200, {"ok": True, "changed": changed})
 
     def new_draft(self):
         """Reply / Reply all / Forward buttons: start a new draft from a downloaded mail. Creates a file in drafts/
@@ -676,6 +728,8 @@ def main(port=8025, interval=120, host="127.0.0.1"):
     global SYNC
     inkmate.ensure_dirs()
     SYNC = Syncer(interval)
+    threading.Thread(target=SEEN.loop, daemon=True).start()
+    SEEN.wake.set()  # marks queued before a restart
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     extra = os.environ.get("INKMATE_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker

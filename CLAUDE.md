@@ -46,7 +46,11 @@
 Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
-- `sync [ID] [--days N]`: read-only IMAP download (`BODY.PEEK`, read-only select); never changes the server.
+- `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
+  state over. **The only change Inkmate makes on a mail server is the read flag (`\Seen`) of a mail I open in the
+  viewer** (`/api/seen`: read locally at once, queued in `Maildir/<account>/.seen-pending.json`, pushed in the
+  background or by the next sync). Nothing is moved, deleted or otherwise flagged. Claude reading a mail (`show`) does not
+  mark it read, and Claude's container cannot reach a mail server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
 - `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
   `<account> <folder> #NUM` + snippet. Words match by prefix and without accents; `"exact phrase"`, `-word`, `a OR b`,

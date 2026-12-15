@@ -4,7 +4,7 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 
 | | `mail` | `claude` |
 |---|---|---|
-| does | sync (read-only IMAP), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
+| does | sync (IMAP download; marks mails I open as read), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
 | secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
 | data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |

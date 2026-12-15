@@ -1,6 +1,7 @@
 # Inkmate
 
-Inkmate downloads your mail (read-only IMAP) from several accounts, shows it in a local web viewer, and lets an AI
+Inkmate downloads your mail (IMAP; the only thing it changes on the server is marking a mail read when you open it)
+from several accounts, shows it in a local web viewer, and lets an AI
 assistant (Claude) read it and write reply drafts with attachments. **Nothing is sent without your approval**: you read the
 draft summary in the viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you
 saw. Claude never sends: in its container it cannot, and it never runs the send command for you. No account is built in;

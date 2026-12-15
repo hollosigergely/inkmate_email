@@ -92,7 +92,7 @@ Makes ID the default account (stored in `config/settings.json`).
 Renames an account id. It moves the config, the signature, the downloaded mail (with its sync state and search index),
 the unpacked attachments and the stored sign-in (moved, never read), and updates the default. It waits for a running
 sync. Drafts and sent mail are not touched: they name the address, not the id. Afterwards restart the viewer:
-`docker compose restart mail`. Read marks made in the browser belong to the old id and are lost.
+`docker compose restart mail`.
 
 ### `account remove ID [--yes] [--purge]`
 
@@ -113,8 +113,15 @@ Outlook only: shows which permissions (scopes) the stored token has. Prints no t
 ### `sync [ID] [--days N]`
 
 Downloads new mail from all accounts (or one) into `Maildir/<account>/<folder>/` and adds it to the search index.
-Download only: it opens folders read-only and fetches with `BODY.PEEK`, so it never changes anything on the server
-(nothing gets marked read). Progress is saved, so an interrupted first sync continues where it stopped.
+Downloading opens folders read-only and fetches with `BODY.PEEK`, so it never marks anything read. Progress is saved,
+so an interrupted first sync continues where it stopped.
+
+Read state: every sync takes the server's read/unread state over (a mail read in Outlook or on the phone shows as read
+here too). A mail you open in the viewer is marked read here at once and on the server in the background; if the
+server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.json`) and the next sync sends it. **This
+read flag is the only thing Inkmate ever changes on a mail server**: nothing is moved, deleted or otherwise flagged,
+and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
+`<folder>/.inkmate-uids.json`; mails downloaded before that are linked once by their Message-ID.
 `--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs every 2 minutes by
 itself.
 

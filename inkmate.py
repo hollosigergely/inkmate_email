@@ -4,7 +4,7 @@
   inkmate account add outlook|gmail|imap add an account (prompts; --non-interactive with flags)
   inkmate account list|remove|rename|default  manage accounts
   inkmate login [ACCOUNT]               one-time sign-in (device code, or password prompt)
-  inkmate sync [ACCOUNT] [--days N]     download-only IMAP sync into Maildir/<account>/ (all accounts by default)
+  inkmate sync [ACCOUNT] [--days N]     IMAP sync into Maildir/<account>/ (all accounts by default): new mail, read state
   inkmate list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
   inkmate search WORDS...               full-text search over all mail: from:anna "exact phrase" -word after:2025-01
   inkmate show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
@@ -292,6 +292,177 @@ def ensure_dirs():
         pass  # read-only mounts (claude container): the folders are prepared by the mail container
 
 
+# ---------- read state (the \Seen flag) between Inkmate and the mail server ----------
+# The only thing Inkmate changes on a mail server is the read flag: a mail opened in the viewer is marked read there
+# (queued in Maildir/<account>/.seen-pending.json, pushed right away or at the next sync), and every sync takes the
+# server's read/unread state over (read elsewhere = read here). Nothing is moved, deleted or otherwise flagged.
+
+UIDS_FILE, PENDING_FILE = ".inkmate-uids.json", ".seen-pending.json"
+
+
+def _uid_map(acct, local):
+    """{"uidvalidity": v, "map": {maildir key: server UID}} of one folder (written by sync)."""
+    try:
+        return json.loads((acct.dir / local / UIDS_FILE).read_text())
+    except (OSError, ValueError):
+        return {"uidvalidity": None, "map": {}}
+
+
+def _save_uid_map(acct, local, m):
+    p = acct.dir / local / UIDS_FILE
+    tmp = p.with_name(f".{UIDS_FILE}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(m))
+    os.replace(tmp, p)
+
+
+@contextlib.contextmanager
+def _pending(acct):
+    """The queue of read marks not yet on the server: {local folder: [keys]}, locked while used."""
+    acct.dir.mkdir(parents=True, exist_ok=True)
+    with open(acct.dir / ".seen-pending.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        p = acct.dir / PENDING_FILE
+        try:
+            q = json.loads(p.read_text())
+        except (OSError, ValueError):
+            q = {}
+        before = json.dumps(q, sort_keys=True)
+        yield q
+        q = {f: ks for f, ks in q.items() if ks}
+        if json.dumps(q, sort_keys=True) != before:
+            tmp = p.with_name(f".{PENDING_FILE}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(q))
+            os.replace(tmp, p)
+
+
+def _set_seen_local(acct, local, key, seen, entry=None):
+    """Add or remove the S flag of one local mail (a Maildir rename). entry: its (path, flags) if known.
+    True if it changed."""
+    if entry is None:
+        entry = Folder(acct, local).find(key)
+    if entry is None:
+        return False
+    path, flags = entry
+    if ("S" in flags) == seen:
+        return False
+    new = "".join(sorted(set(flags) | {"S"})) if seen else flags.replace("S", "")
+    try:
+        os.rename(path, acct.dir / local / "cur" / f"{key}:2,{new}")
+    except FileNotFoundError:  # renamed meanwhile
+        return False
+    return True
+
+
+def mark_seen(acct, local, key):
+    """The user opened this mail in the viewer: read here at once, and queued to be marked read on the server."""
+    if local not in acct.local_folders:
+        raise KeyError(local)
+    with _pending(acct) as q:
+        if key not in q.setdefault(local, []):
+            q[local].append(key)
+    return _set_seen_local(acct, local, key, True)
+
+
+def _fetch_items(resp):
+    """(UID, FLAGS) and header bytes from an imaplib FETCH response."""
+    out = []
+    for part in resp or []:
+        head, body = (part[0], part[1]) if isinstance(part, tuple) else (part, None)
+        if not isinstance(head, bytes):
+            continue
+        m = re.search(rb"UID (\d+)", head)
+        if m:
+            f = re.search(rb"FLAGS \(([^)]*)\)", head)
+            out.append((int(m.group(1)), f.group(1).split() if f else None, body))
+    return out
+
+
+def _backfill_uids(M, acct, folder, local, umap):
+    """Mails downloaded before UIDs were recorded: find their UID by Message-ID (unique on both sides only)."""
+    have = set(umap["map"])
+    try:
+        c = _open(acct, False)
+        rows = c.execute("SELECT key, msgid FROM mails WHERE folder=?", (local,)).fetchall() if c else []
+        if c:
+            c.close()
+    except sqlite3.Error:
+        rows = []
+    local_ids = {}
+    for k, mid in rows:
+        if k in have:
+            continue
+        ids = _msg_ids(mid)
+        if ids:
+            local_ids.setdefault(ids[0], []).append(k)
+    if not local_ids:
+        return 0
+    _, resp = M.uid("FETCH", "1:*", "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+    server = {}
+    for uid, _, body in _fetch_items(resp):
+        ids = _msg_ids((body or b"").decode("utf-8", "replace"))
+        if ids:
+            server.setdefault(ids[0], []).append(uid)
+    n = 0
+    taken = set(umap["map"].values())
+    for mid, keys in local_ids.items():
+        uids = server.get(mid, [])
+        if len(keys) == 1 and len(uids) == 1 and uids[0] not in taken:
+            umap["map"][keys[0]] = uids[0]
+            n += 1
+    return n
+
+
+def push_seen(acct, M=None):
+    """Mark the queued mails read on the server (UID STORE +FLAGS \\Seen, the folder opened read-write only for this).
+    Returns how many were marked. Mails without a known UID are dropped from the queue (they stay read here)."""
+    with _pending(acct) as q:
+        work = {f: list(ks) for f, ks in q.items() if ks}
+    if not work:
+        return 0
+    own = M is None
+    M = M or imap_open(acct)
+    done = 0
+    try:
+        for local, keys in work.items():
+            folder = next((f for f in acct.folders if acct.local(f) == local), None)
+            umap = _uid_map(acct, local)["map"]
+            uids = sorted({umap[k] for k in keys if k in umap})
+            if folder and uids:
+                typ, _ = M.select(f'"{folder}"')  # read-write: needed to set the flag
+                if typ != "OK":
+                    continue
+                for i in range(0, len(uids), 200):
+                    typ, _ = M.uid("STORE", ",".join(map(str, uids[i:i + 200])), "+FLAGS.SILENT", "(\\Seen)")
+                    if typ != "OK":
+                        raise RuntimeError(f"the server refused to mark mails read in {folder}")
+                done += len(uids)
+            with _pending(acct) as q:
+                q[local] = [k for k in q.get(local, []) if k not in keys]
+    finally:
+        if own:
+            try:
+                M.logout()
+            except Exception:
+                pass
+    return done
+
+
+def _pull_seen(M, acct, local, umap):
+    """Take the server's read/unread state over for the mails with a known UID (except marks still queued)."""
+    if not umap["map"]:
+        return 0
+    _, resp = M.uid("FETCH", "1:*", "(UID FLAGS)")
+    seen = {uid: b"\\Seen" in (flags or []) for uid, flags, _ in _fetch_items(resp) if flags is not None}
+    with _pending(acct) as q:
+        queued = set(q.get(local, []))
+    entries = {k: (p, f) for k, p, f in maildir_entries(acct.dir / local)}
+    changed = 0
+    for key, uid in umap["map"].items():
+        if uid in seen and key not in queued and key in entries:
+            changed += _set_seen_local(acct, local, key, seen[uid], entries[key])
+    return changed
+
+
 def sync_account(acct, days):
     M = imap_open(acct)
     state_file = acct.dir / ".state.json"
@@ -301,8 +472,15 @@ def sync_account(acct, days):
     def save():
         state_file.write_text(json.dumps(state, indent=1))
 
+    try:
+        n = push_seen(acct, M)
+        if n:
+            print(f"{acct.id}: marked {n} read on the server")
+    except Exception as e:
+        print(f"{acct.id}: could not mark mails read on the server ({e}); will retry")
     for folder in acct.folders:
-        typ, _ = M.select(f'"{folder}"', readonly=True)  # read-only: nothing is changed on the server
+        local = acct.local(folder)
+        typ, _ = M.select(f'"{folder}"', readonly=True)  # read-only: downloading never changes the server
         if typ != "OK":
             print(f"{acct.id}/{folder}: cannot open, skipped")
             continue
@@ -318,7 +496,10 @@ def sync_account(acct, days):
         else:
             _, data = M.uid("SEARCH", None, "ALL")
         uids = sorted(int(u) for u in data[0].split() if int(u) > st["last_uid"])
-        box = mailbox.Maildir(acct.dir / acct.local(folder), create=True)
+        box = mailbox.Maildir(acct.dir / local, create=True)
+        umap = _uid_map(acct, local)
+        if umap.get("uidvalidity") != uidv:
+            umap = {"uidvalidity": uidv, "map": {}}
         for i, uid in enumerate(uids, 1):
             _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")  # PEEK: does not mark as read
             part = next(p for p in resp if isinstance(p, tuple))
@@ -326,18 +507,28 @@ def sync_account(acct, days):
             if b"\\Seen" in imaplib.ParseFlags(part[0]):
                 msg.set_subdir("cur")
                 msg.add_flag("S")
-            box.add(msg)
+            umap["map"][box.add(msg)] = uid
             st["last_uid"] = uid
             state[folder] = st
             if i % 50 == 0:
                 save()
-                index_update(acct, acct.local(folder))  # keep the index (and Claude's view) current during a long sync
+                _save_uid_map(acct, local, umap)
+                index_update(acct, local)  # keep the index (and Claude's view) current during a long sync
                 print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
         state[folder] = st
         save()
-        print(f"{acct.id}/{folder}: {len(uids)} new")
         if uids:
-            index_update(acct, acct.local(folder))  # index the new mails now, so `show`/`list`/`search` (and Claude) need not
+            index_update(acct, local)  # index the new mails now, so `show`/`list`/`search` (and Claude) need not
+        if not umap.get("backfilled"):  # once per folder: mails downloaded before UIDs were recorded
+            found = _backfill_uids(M, acct, folder, local, umap)
+            umap["backfilled"] = True
+            if found:
+                print(f"{acct.id}/{folder}: linked {found} earlier mails to the server")
+        _save_uid_map(acct, local, umap)
+        changed = _pull_seen(M, acct, local, umap)
+        print(f"{acct.id}/{folder}: {len(uids)} new" + (f", {changed} read/unread changed" if changed else ""))
+        if changed:
+            index_update(acct, local)
     M.logout()
 
 

@@ -670,6 +670,123 @@ class T(unittest.TestCase):
         finally:
             inkmate.summarize = orig
 
+    def test_read_state_with_the_server(self):  # the only server change: \\Seen, for mails opened in the viewer
+        import imaplib as _imaplib
+
+        def raw(n, seen=False):
+            m = EmailMessage(); m["From"] = f"P{n} <p{n}@example.org>"; m["Subject"] = f"mail {n}"
+            m["Message-ID"] = f"<r{n}@x>"; m["Date"] = email.utils.formatdate(1795000000 + n * 1000)
+            m.set_content(f"body {n}")
+            return m.as_bytes()
+
+        class FakeIMAP:  # records what Inkmate does; STORE only allowed on a folder opened read-write
+            def __init__(s):
+                s.msgs = {1: [raw(1), set()], 2: [raw(2), {b"\\Seen"}], 3: [raw(3), set()]}
+                s.log, s.ro = [], True
+            def select(s, box, readonly=False):
+                s.ro = readonly; s.log.append(("select", box, readonly)); return "OK", [b"3"]
+            def response(s, name): return name, [b"777"]
+            def logout(s): pass
+            def uid(s, cmd, *a):
+                if cmd == "SEARCH":
+                    lo = int(a[1].split()[1].split(":")[0]) if a[1].startswith("UID") else 1
+                    return "OK", [" ".join(str(u) for u in s.msgs if u >= lo).encode()]
+                if cmd == "STORE":
+                    assert not s.ro, "STORE on a read-only folder"
+                    s.log.append(("store", a[0], a[1], a[2]))
+                    for u in a[0].split(","): s.msgs[int(u)][1].add(b"\\Seen")
+                    return "OK", []
+                if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
+                    u = int(a[0]); body, fl = s.msgs[u]
+                    return "OK", [(f"1 (UID {u} FLAGS ({' '.join(f.decode() for f in fl)}) BODY[] {{{len(body)}}}".encode(), body), b")"]
+                if cmd == "FETCH" and "HEADER.FIELDS" in a[1]:
+                    s.log.append(("headers",))
+                    return "OK", [(f"{u} (UID {u} BODY[HEADER.FIELDS (MESSAGE-ID)] {{20}}".encode(),
+                                   f"Message-ID: <r{u}@x>\r\n\r\n".encode()) for u in s.msgs] + [b")"]
+                if cmd == "FETCH" and "FLAGS" in a[1]:
+                    return "OK", [f"{u} (UID {u} FLAGS ({' '.join(f.decode() for f in fl)}))".encode()
+                                  for u, (_, fl) in s.msgs.items()]
+                raise AssertionError((cmd, a))
+
+        acct = inkmate.Account("zeta", {"provider": "imap", "address": "zeta@example.test", "imap_host": "i.test",
+                                        "smtp_host": "s.test", "folders": ["INBOX"]})
+        box = mailbox.Maildir(inkmate.MAILDIR / "zeta" / "INBOX", create=True) if (inkmate.MAILDIR / "zeta").mkdir(
+            parents=True, exist_ok=True) is None else None
+        k1 = box.add(mailbox.MaildirMessage(raw(1)))  # downloaded before UIDs were recorded
+        (acct.dir / ".state.json").write_text(json.dumps({"INBOX": {"uidvalidity": "777", "last_uid": 1}}))
+        fake = FakeIMAP()
+        orig = inkmate.imap_open
+        inkmate.imap_open = lambda a: fake
+        try:
+            flags = lambda: {r["subject"]: "S" in r["flags"] for r in inkmate.folder_rows(acct, "INBOX")}
+            inkmate.sync_account(acct, None)
+            self.assertEqual(flags(), {"mail 1": False, "mail 2": True, "mail 3": False})
+            umap = inkmate._uid_map(acct, "INBOX")["map"]
+            self.assertEqual(sorted(umap.values()), [1, 2, 3])  # mail 1 linked by Message-ID, 2 and 3 at download
+            self.assertEqual(umap[k1], 1)
+            self.assertFalse([l for l in fake.log if l[0] == "store"])  # downloading never writes
+            self.assertTrue(all(l[2] for l in fake.log if l[0] == "select"))  # ... and opens folders read-only
+            # read / unread elsewhere: taken over at the next sync; no second header scan
+            fake.msgs[3][1].add(b"\\Seen"); fake.msgs[2][1].clear(); fake.log.clear()
+            inkmate.sync_account(acct, None)
+            self.assertEqual(flags(), {"mail 1": False, "mail 2": False, "mail 3": True})
+            self.assertNotIn(("headers",), fake.log)
+            # opened in the viewer: read here at once, then on the server (only that mail, folder opened read-write)
+            self.assertTrue(inkmate.mark_seen(acct, "INBOX", k1))
+            self.assertTrue(flags()["mail 1"])
+            fake.log.clear()
+            self.assertEqual(inkmate.push_seen(acct), 1)
+            self.assertEqual([l for l in fake.log if l[0] == "store"], [("store", "1", "+FLAGS.SILENT", "(\\Seen)")])
+            self.assertIn(("select", '"INBOX"', False), fake.log)
+            self.assertIn(b"\\Seen", fake.msgs[1][1])
+            self.assertFalse((acct.dir / inkmate.PENDING_FILE).exists() and json.loads(
+                (acct.dir / inkmate.PENDING_FILE).read_text()))
+            self.assertEqual(inkmate.push_seen(acct), 0)  # nothing queued: no connection at all
+            # a mark still queued is not undone by a sync that ran before it was pushed
+            k2 = next(r["key"] for r in inkmate.folder_rows(acct, "INBOX") if r["subject"] == "mail 2")
+            inkmate.mark_seen(acct, "INBOX", k2)
+            inkmate._pull_seen(fake, acct, "INBOX", inkmate._uid_map(acct, "INBOX"))
+            self.assertTrue(flags()["mail 2"])
+            fake.log.clear()
+            inkmate.sync_account(acct, None)  # the sync pushes the queue first
+            self.assertIn(("store", "2", "+FLAGS.SILENT", "(\\Seen)"), fake.log)
+            self.assertEqual(flags(), {"mail 1": True, "mail 2": True, "mail 3": True})
+            self.assertRaises(KeyError, inkmate.mark_seen, acct, "Nope", k1)
+        finally:
+            inkmate.imap_open = orig
+
+    def test_seen_endpoint(self):
+        port = 8047
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        pushed = []
+        orig = inkmate.push_seen
+        inkmate.push_seen = lambda acct, M=None: pushed.append(acct.id) or 0
+        try:
+            threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+            beta = inkmate.get_account("beta")
+            row = next(r for r in inkmate.folder_rows(beta, "INBOX") if r["subject"] == "Beta")
+            body = json.dumps({"a": "beta", "f": "INBOX", "k": row["key"]}).encode()
+
+            def post(h):
+                r = urllib.request.Request(f"http://localhost:{port}/api/seen", data=body, method="POST", headers=h)
+                try:
+                    with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read())
+                except urllib.error.HTTPError as e: return e.code, None
+            self.assertEqual(post({"Content-Type": "application/json"})[0], 403)  # no Origin
+            self.assertEqual(post({"Origin": f"http://localhost:{port}"})[0], 403)  # not JSON
+            self.assertEqual(post({"Origin": "http://evil.example", "Content-Type": "application/json"})[0], 403)
+            ok = {"Origin": f"http://localhost:{port}", "Content-Type": "application/json"}
+            self.assertEqual(post(ok), (200, {"ok": True, "changed": True}))
+            self.assertIn("S", next(r for r in inkmate.folder_rows(beta, "INBOX") if r["key"] == row["key"])["flags"])
+            for _ in range(20):
+                if pushed: break
+                time.sleep(0.1)
+            self.assertIn("beta", pushed)  # handed to the background pusher
+            st = json.loads(urllib.request.urlopen(f"http://localhost:{port}/api/state").read())
+            self.assertNotIn(row["key"], next(a for a in st["accounts"] if a["id"] == "beta")["unread"]["INBOX"])
+        finally:
+            inkmate.push_seen = orig
+
     def test_search_command(self):
         r = run("search", "arvizturo")
         self.assertEqual(r.returncode, 0, r.stderr)

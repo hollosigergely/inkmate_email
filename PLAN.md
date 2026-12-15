@@ -297,3 +297,11 @@ slim "Conversation · N" box below the mail text, a column on its right when the
 other folders and accounts; click opens), loaded after the mail so opening stays fast. The list view by conversation
 is still in TODO.md.
 
+### Follow-up: read state with the server (2026-12-15)
+The user wants the read flag kept in step with the mail server ("it is important"). This is the one deliberate exception
+to download-only: opening a mail in the viewer marks it `\Seen` on the server (POST /api/seen: local Maildir flag at
+once, queue `.seen-pending.json`, a background pusher in the viewer takes the sync lock and does `UID STORE +FLAGS.SILENT
+(\Seen)` with the folder selected read-write; the sync pushes leftovers first). Every sync fetches FLAGS and takes the
+server's read/unread over (queued marks win). UIDs are recorded per folder in `.inkmate-uids.json` at download; mails
+from before are linked once by Message-ID. Browser-only read marks (localStorage) are gone. Downloading still selects
+read-only and uses BODY.PEEK; nothing else on the server is ever changed; Claude's `show` never marks read.

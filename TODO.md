@@ -20,7 +20,8 @@
   pages too, and replace the 5-second re-listing with a change counter that sync and the index update bump.
 - **Faster, smarter sync.** Fetch in batches of 50-100 mails per IMAP request (a big first Gmail sync is several times
   faster; Gmail allows about 2.5 GB of IMAP download a day, progress is saved). Spot Gmail duplicates across labels with
-  `X-GM-MSGID`; never sync "All Mail". Follow read/unread changes and deletions with CONDSTORE/QRESYNC. Optionally
+  `X-GM-MSGID`; never sync "All Mail". Read/unread is synced both ways now (a full FLAGS fetch each sync);
+  make it cheaper with CONDSTORE/QRESYNC where the server has it, and follow deletions too. Optionally
   headers only for old mail, the body on demand.
 - **Search inside attachments.** Text of PDFs and Office files (`pdftotext`, `pandoc`) into the same full-text index.
   Not in the mail container (it holds the secrets): a small indexer container with no network and no secrets.

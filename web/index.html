@@ -358,7 +358,10 @@
 const S = { acct: "*", folder: "INBOX", list: [], sel: null, selAcct: null, selFolder: null, version: null,
             state: null, q: "", images: new Set(), known: null, shown: null, stale: false };
 let D = null;  // the draft open in the editor (null for other mail)
-const read = new Set(JSON.parse(localStorage.getItem("read") || "[]"));
+/* Read state lives on the mail server: opening a mail marks it read there (/api/seen). This set only bridges the few
+   seconds until the server's list says so; entries leave it once the server reports the mail read. */
+const read = new Set(), marking = new Set();
+localStorage.removeItem("read");  // the old browser-only read marks
 const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const label = f => f === "INBOX" ? "Inbox" : f.replace(/^\[Gmail\]_/, "");
@@ -414,8 +417,12 @@ async function api(path, opts) {
 }
 const isUnread = (m) => S.acct !== "" && m.unread && !read.has(rk(m.account, m.folder, m.key));
 function markRead(a, f, k) {
-  read.add(rk(a, f, k));
-  localStorage.setItem("read", JSON.stringify([...read].slice(-5000)));
+  const id = rk(a, f, k);
+  if (read.has(id)) return;
+  read.add(id); marking.add(id);
+  api("/api/seen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ a, f, k }) })
+    .catch(e => { read.delete(id); renderFolders(); drawRows(); toast("Could not mark as read: " + e.message, 4000); })
+    .finally(() => marking.delete(id));
 }
 function fmtDate(ts) {
   if (!ts) return "";
@@ -554,6 +561,8 @@ async function poll() {
     $("offline").style.display = "none";
     const first = !S.state;
     S.state = st; S.fetched = Date.now() / 1000;
+    const unread = new Set(st.accounts.flatMap(a => Object.entries(a.unread).flatMap(([f, ks]) => ks.map(k => rk(a.id, f, k)))));
+    for (const id of read) if (!unread.has(id) && !marking.has(id)) read.delete(id);  // the server has it now
     $("claude").hidden = !st.terminal;
     if (first && st.terminal && L.open) setTerm(true);
     if (!st.terminal && L.open) $("app").classList.remove("open");
