@@ -18,8 +18,8 @@
 - **Viewer paging on the server.** The browser still gets the whole list of a folder (about 2 MB for 4600 mails, about
   50 MB for 100k). Ask the server only for the visible rows (`/api/list?offset=&limit=`, plus a total), search results in
   pages too, and replace the 5-second re-listing with a change counter that sync and the index update bump.
-- **Faster, smarter sync.** Fetch in batches of 50-100 mails per IMAP request (a big first Gmail sync is several times
-  faster; Gmail allows about 2.5 GB of IMAP download a day, progress is saved). Spot Gmail duplicates across labels with
+- **Faster, smarter sync.** Done: batches of up to 50 mails / 20 MB per request (about 3x faster measured on Exchange;
+  Gmail allows about 2.5 GB of IMAP download a day, progress is saved). Spot Gmail duplicates across labels with
   `X-GM-MSGID`; never sync "All Mail". Read/unread is synced both ways now (a full FLAGS fetch each sync);
   make it cheaper with CONDSTORE/QRESYNC where the server has it, and follow deletions too. Optionally
   headers only for old mail, the body on demand.

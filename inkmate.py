@@ -657,6 +657,72 @@ def _pull_seen(M, acct, local, umap):
     return changed
 
 
+FETCH_BATCH, FETCH_BATCH_BYTES = 50, 20 * 1024 * 1024  # mails / bytes per download request (a bigger mail goes alone)
+
+
+def _uid_seq(uids):
+    """An IMAP UID set, ranges joined: [1, 2, 3, 7] -> '1:3,7'."""
+    out, uids = [], sorted(uids)
+    i = 0
+    while i < len(uids):
+        j = i
+        while j + 1 < len(uids) and uids[j + 1] == uids[j] + 1:
+            j += 1
+        out.append(str(uids[i]) if i == j else f"{uids[i]}:{uids[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def _fetch_sizes(M, uids):
+    """{uid: size in bytes} (RFC822.SIZE), asked in chunks; a size the server does not give counts as 0."""
+    sizes = {}
+    for i in range(0, len(uids), 500):
+        _, resp = M.uid("FETCH", _uid_seq(uids[i:i + 500]), "(UID RFC822.SIZE)")
+        for line in resp or []:
+            line = line[0] if isinstance(line, tuple) else line
+            if isinstance(line, bytes):
+                u, n = re.search(rb"UID (\d+)", line), re.search(rb"RFC822\.SIZE (\d+)", line)
+                if u and n:
+                    sizes[int(u.group(1))] = int(n.group(1))
+    return sizes
+
+
+def _batches(uids, sizes, max_n=FETCH_BATCH, max_bytes=FETCH_BATCH_BYTES):
+    """The UIDs in download order, grouped: at most max_n mails and about max_bytes per request."""
+    batch, total = [], 0
+    for u in uids:
+        n = sizes.get(u, 0)
+        if batch and (len(batch) >= max_n or total + n > max_bytes):
+            yield batch
+            batch, total = [], 0
+        batch.append(u)
+        total += n
+    if batch:
+        yield batch
+
+
+def _fetch_full(M, uids):
+    """Download several whole mails in one request (BODY.PEEK: never marks them read). {uid: (flags, raw bytes)};
+    a mail deleted on the server meanwhile is simply missing. FLAGS and UID may come before or after the literal."""
+    _, resp = M.uid("FETCH", _uid_seq(uids), "(UID FLAGS BODY.PEEK[])")
+    out, items = {}, list(resp or [])
+    for i, it in enumerate(items):
+        if not isinstance(it, tuple) or not isinstance(it[0], bytes):
+            continue
+        head, body = it[0], it[1]
+        tail = b""
+        for nxt in items[i + 1:]:
+            if isinstance(nxt, tuple):
+                break
+            if isinstance(nxt, bytes):
+                tail += b" " + nxt
+        u = re.search(rb"UID (\d+)", head) or re.search(rb"UID (\d+)", tail)
+        f = re.search(rb"FLAGS \(([^)]*)\)", head) or re.search(rb"FLAGS \(([^)]*)\)", tail)
+        if u and isinstance(body, bytes):
+            out[int(u.group(1))] = (f.group(1).split() if f else [], body)
+    return out
+
+
 class SyncTimeUp(Exception):
     """The sync's time budget is used up: everything so far is saved, the next sync continues."""
 
@@ -708,31 +774,39 @@ def sync_account(acct, days, deadline=None):
         uids = sorted(int(u) for u in data[0].split() if int(u) > st["last_uid"] and int(u) not in have)
         new = 0
         time_up = False
+        sizes = _fetch_sizes(M, uids) if len(uids) > 1 else {}
+        done = unsaved = 0
         with open(acct.dir / local / UIDS_JOURNAL, "a") as journal:
-            for i, uid in enumerate(uids, 1):
+            for batch in _batches(uids, sizes):
                 if deadline and time.monotonic() > deadline:
                     time_up = True
                     break
-                _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")  # PEEK: does not mark as read
-                part = next(p for p in resp if isinstance(p, tuple))
-                msg = mailbox.MaildirMessage(part[1])
-                if b"\\Seen" in imaplib.ParseFlags(part[0]):
-                    msg.set_subdir("cur")
-                    msg.add_flag("S")
-                key = box.add(msg)
-                journal.write(f"{uidv} {key} {uid}\n")  # at once: a kill right after this loses nothing
-                journal.flush()
-                umap["map"][key] = uid
-                new += 1
-                st["last_uid"] = max(st["last_uid"], uid)
+                got = _fetch_full(M, batch)  # several mails per request: far fewer round trips
+                for uid in batch:
+                    done += 1
+                    if uid not in got:  # deleted on the server since the SEARCH
+                        continue
+                    flags, raw = got[uid]
+                    msg = mailbox.MaildirMessage(raw)
+                    if b"\\Seen" in flags:
+                        msg.set_subdir("cur")
+                        msg.add_flag("S")
+                    key = box.add(msg)
+                    journal.write(f"{uidv} {key} {uid}\n")  # at once: a kill right after this loses nothing
+                    journal.flush()
+                    umap["map"][key] = uid
+                    new += 1
+                    unsaved += 1
+                st["last_uid"] = max(st["last_uid"], batch[-1])
                 state[folder] = st
-                if i % 50 == 0:
+                if unsaved >= 50:
+                    unsaved = 0
                     save()
                     _save_uid_map(acct, local, umap)
                     journal.seek(0)
                     journal.truncate()  # emptied, not deleted: this open file stays the journal
                     index_update(acct, local)  # keep the index (and Claude's view) current during a long sync
-                    print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
+                    print(f"{acct.id}/{folder}: {done}/{len(uids)}", flush=True)
         state[folder] = st
         save()
         _save_uid_map(acct, local, umap, clear_journal=True)

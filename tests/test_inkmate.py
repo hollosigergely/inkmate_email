@@ -47,6 +47,15 @@ add("beta", "Views", "Erin <erin@example.org>", [("doc.pdf", b"%PDF-1.4 x"), ("p
 SENT = []
 
 
+def uidset(seq):
+    """Expand an IMAP UID set like '1:3,7' (what the fake servers below get)."""
+    out = []
+    for part in seq.split(","):
+        a, _, b = part.partition(":")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
 class FakeSMTP:
     def __init__(s, a): s.a = a
     def __enter__(s): return s
@@ -696,9 +705,14 @@ class T(unittest.TestCase):
                     s.log.append(("store", a[0], a[1], a[2]))
                     for u in a[0].split(","): s.msgs[int(u)][1].add(b"\\Seen")
                     return "OK", []
+                if cmd == "FETCH" and "RFC822.SIZE" in a[1]:
+                    return "OK", [f"{u} (UID {u} RFC822.SIZE {len(s.msgs[u][0])})".encode() for u in uidset(a[0]) if u in s.msgs]
                 if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
-                    u = int(a[0]); body, fl = s.msgs[u]
-                    return "OK", [(f"1 (UID {u} FLAGS ({' '.join(f.decode() for f in fl)}) BODY[] {{{len(body)}}}".encode(), body), b")"]
+                    out = []
+                    for u in uidset(a[0]):
+                        body, fl = s.msgs[u]
+                        out += [(f"1 (UID {u} FLAGS ({' '.join(f.decode() for f in fl)}) BODY[] {{{len(body)}}}".encode(), body), b")"]
+                    return "OK", out
                 if cmd == "FETCH" and "HEADER.FIELDS" in a[1]:
                     s.log.append(("headers",))
                     return "OK", [(f"{u} (UID {u} BODY[HEADER.FIELDS (MESSAGE-ID)] {{20}}".encode(),
@@ -823,9 +837,14 @@ class T(unittest.TestCase):
                     return "OK", []
                 if cmd == "SEARCH":
                     return "OK", [" ".join(str(u) for u in s.boxes[s.box]).encode()]
+                if cmd == "FETCH" and "RFC822.SIZE" in a[1]:
+                    return "OK", [f"{u} (UID {u} RFC822.SIZE 10)".encode() for u in uidset(a[0]) if u in s.boxes[s.box]]
                 if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
-                    u = int(a[0]); body = s.boxes[s.box][u]
-                    return "OK", [(f"1 (UID {u} FLAGS () BODY[] {{{len(body)}}}".encode(), body), b")"]
+                    out = []
+                    for u in uidset(a[0]):
+                        body = s.boxes[s.box][u]
+                        out += [(f"1 (UID {u} FLAGS () BODY[] {{{len(body)}}}".encode(), body), b")"]
+                    return "OK", out
                 if cmd == "FETCH" and "FLAGS" in a[1]:
                     return "OK", [f"{u} (UID {u} FLAGS ())".encode() for u in s.boxes[s.box]]
                 raise AssertionError((cmd, a))
@@ -917,8 +936,8 @@ class T(unittest.TestCase):
 
         class Killed(BaseException): pass
 
-        class FakeIMAP:
-            def __init__(s, n): s.msgs, s.fetched, s.kill_at = {u: raw(u) for u in range(1, n + 1)}, [], None
+        class FakeIMAP:  # FLAGS after the literal here (servers differ), like `* 1 FETCH (UID 5 BODY[] {n} FLAGS ())`
+            def __init__(s, n): s.msgs, s.fetched, s.requests, s.big = {u: raw(u) for u in range(1, n + 1)}, [], 0, set()
             def select(s, box, readonly=False): return "OK", [b"1"]
             def response(s, name): return name, [b"9"]
             def logout(s): pass
@@ -926,11 +945,17 @@ class T(unittest.TestCase):
                 if cmd == "SEARCH":
                     lo = int(a[1].split()[1].split(":")[0]) if a[1].startswith("UID") else 1
                     return "OK", [" ".join(str(u) for u in s.msgs if u >= lo).encode()]
+                if cmd == "FETCH" and "RFC822.SIZE" in a[1]:
+                    return "OK", [f"{u} (UID {u} RFC822.SIZE {30_000_000 if u in s.big else len(s.msgs[u])})".encode()
+                                  for u in uidset(a[0]) if u in s.msgs]
                 if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
-                    u = int(a[0])
-                    if u == s.kill_at: raise Killed()  # the process dies (SIGKILL: no cleanup runs)
-                    s.fetched.append(u); body = s.msgs[u]
-                    return "OK", [(f"1 (UID {u} FLAGS () BODY[] {{{len(body)}}}".encode(), body), b")"]
+                    s.requests += 1
+                    out = []
+                    for u in uidset(a[0]):
+                        if u not in s.msgs: continue  # deleted meanwhile
+                        s.fetched.append(u); body = s.msgs[u]
+                        out += [(f"1 (UID {u} BODY[] {{{len(body)}}}".encode(), body), b" FLAGS ())"]
+                    return "OK", out
                 if cmd == "FETCH" and "HEADER.FIELDS" in a[1]: return "OK", [b")"]
                 if cmd == "FETCH" and "FLAGS" in a[1]:
                     return "OK", [f"{u} (UID {u} FLAGS ())".encode() for u in s.msgs]
@@ -940,13 +965,24 @@ class T(unittest.TestCase):
                                          "smtp_host": "s.test", "folders": ["INBOX"]})
         subjects = lambda: sorted(r["subject"] for r in inkmate.folder_rows(acct, "INBOX"))
         orig = inkmate.imap_open
+        orig_add, adds = mailbox.Maildir.add, [0]
+
+        def dying_add(self_, m):  # the process dies after storing the 70th mail (SIGKILL: no cleanup runs)
+            adds[0] += 1
+            if adds[0] == 71: raise Killed()
+            return orig_add(self_, m)
         try:
-            fake = FakeIMAP(80); fake.kill_at = 71  # dies 20 mails after the save at 50
+            fake = FakeIMAP(80)
             inkmate.imap_open = lambda a: fake
-            with self.assertRaises(Killed):
-                inkmate.sync_account(acct, None)
+            mailbox.Maildir.add = dying_add
+            try:
+                with self.assertRaises(Killed):  # 20 mails after the save at 50, in the middle of the 2nd batch
+                    inkmate.sync_account(acct, None)
+            finally:
+                mailbox.Maildir.add = orig_add
+            self.assertEqual(fake.requests, 2)  # 50 mails per request, not one request per mail
             self.assertEqual(len(inkmate.maildir_entries(acct.dir / "INBOX")), 70)
-            fake.kill_at = None; fake.fetched.clear()
+            fake.fetched.clear()
             inkmate.sync_account(acct, None)
             self.assertEqual(fake.fetched, list(range(71, 81)))  # 51..70 were not downloaded again
             self.assertEqual(len(subjects()), 80)
@@ -963,6 +999,21 @@ class T(unittest.TestCase):
             inkmate.sync_account(acct, None, deadline=time.monotonic() + 60)
             self.assertEqual(fake.fetched, list(range(81, 91)))
             self.assertEqual(len(subjects()), 90)
+            # a big mail goes in a request of its own; a mail deleted on the server meanwhile is skipped
+            for u in range(92, 98): fake.msgs[u] = raw(u)
+            fake.big = {94}; fake.requests = 0; fake.fetched.clear()
+            real_fetch = inkmate._fetch_full
+            inkmate._fetch_full = lambda M, uids: (fake.msgs.pop(96, None), real_fetch(M, uids))[1]
+            try:
+                inkmate.sync_account(acct, None)
+            finally:
+                inkmate._fetch_full = real_fetch
+            self.assertEqual(fake.requests, 3)  # 92-93 | 94 alone | 95-97
+            self.assertEqual(sorted(fake.fetched), [92, 93, 94, 95, 97])
+            for u in (92, 93, 94, 95, 96, 97): fake.msgs.pop(u, None)
+            for k in [k for k, u in inkmate._uid_map(acct, "INBOX")["map"].items() if 92 <= u <= 97]:
+                inkmate.delete_mail(acct, "INBOX", k)
+            (acct.dir / inkmate.DELETE_FILE).unlink(missing_ok=True)
             # copies an older version left behind: an unlinked byte-identical twin of a linked mail is removed at the
             # next download; an unlinked mail that is NOT identical stays
             k5 = next(k for k, u in inkmate._uid_map(acct, "INBOX")["map"].items() if u == 5)
@@ -973,7 +1024,7 @@ class T(unittest.TestCase):
             other.write_bytes(p5.read_bytes().replace(b"body 5", b"body X"))
             inkmate.index_update(acct, "INBOX")
             self.assertEqual(subjects().count("s 5"), 3)
-            fake.msgs[91] = raw(91)
+            fake.msgs[98] = raw(98)
             inkmate.sync_account(acct, None)
             self.assertFalse(twin.exists())
             self.assertTrue(other.exists())
