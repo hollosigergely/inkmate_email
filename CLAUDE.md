@@ -29,9 +29,10 @@
   to attach) when I ask, but never deletes or overwrites my files unless I ask. `files/` can be a folder of my own
   (`docker-compose.files.yml`, see README). Adding an account needs no
   image rebuild; the mail container's firewall picks up the new hosts within about 20 seconds.
-- Mail lives in `Maildir/<account>/<folder>/`; sync state in `Maildir/<account>/.state.json`. Each folder has an index
-  (`.inkmate-index.json`: date, sender, subject, preview, search text per mail), so `list`/`show`/`draft` stay fast
-  with thousands of mails. It is rebuilt by itself if deleted or broken.
+- Mail lives in `Maildir/<account>/<folder>/`; sync state in `Maildir/<account>/.state.json`. Each account has an index
+  (`Maildir/<account>/.inkmate.db`, SQLite with full-text search: list fields, full text, addresses, reply headers per
+  mail), so `list`/`show`/`search`/`draft` stay fast with tens of thousands of mails. Only the mail container writes it;
+  it is rebuilt by itself if deleted.
 - **Naming**: a mail is `<account> <folder> #NUM`, e.g. `work INBOX #55` (NUM = position by date, same in the viewer and
   the CLI). Always say which account when two accounts could be meant.
 - **Sending account = the draft's `From`.** `send` refuses a `From` that is not a configured account. Every approval
@@ -45,6 +46,9 @@
 - `account add|list|remove|default`, `login [ID]`: accounts and sign-in.
 - `sync [ID] [--days N]`: read-only IMAP download (`BODY.PEEK`, read-only select); never changes the server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.
+- `search WORDS...` (`--account`, `--folder`, `-n`, `--rank`): full-text search over all accounts, newest first, printing
+  `<account> <folder> #NUM` + snippet. Words match by prefix and without accents; `"exact phrase"`, `-word`, `a OR b`,
+  `from:` `to:` `cc:` `subject:` `body:`, `after:YYYY-MM-DD` `before:YYYY-MM`. The viewer's search box uses the same.
 - `attachments "work INBOX #55"`: unpack into `attachments/<account>/<folder>/<key>/` (sanitized names), on demand.
 - `draft --reply REF | --forward REF | --to X --subject S`, with `--text/--text-file`, `--html/--html-file`,
   `--attach PATH` (only from `files/`, `attachments/`, `drafts/`), `--cc`, `--bcc`, `--all`, `--account`, `--name`:

@@ -275,3 +275,15 @@ files in `$INKMATE_SECRETS_DIR` (the mail container's `/secrets`), and `login` r
 container and the host). `stack-import.sh` (copied host-mode `./data` into the volumes) is gone. The approval rule now has
 one way only: the viewer's **Approve & send**; Claude never runs `inkmate send`, also not via `docker compose exec`.
 Older notes above that mention the keyring, `./data` or "host mode" describe the past.
+
+### Follow-up: SQLite full-text index (2026-12-15)
+The per-folder JSON index (`.inkmate-index.json`, about 2.5 KB per mail, read whole by every command) would not scale to
+the user's Gmail (10k+ mails) and beyond. Replaced by one SQLite database per account, `Maildir/<account>/.inkmate.db`
+(stdlib `sqlite3`, FTS5 with `unicode61 remove_diacritics 2`): table `mails` (folder, key, file, flags, date, sender,
+subject, preview, attachments flag, Message-ID / In-Reply-To / References for later threading), `addrs` (address
+suggestions), `fts` (From, To/Cc, subject, full body up to 200k characters). Rollback journal, not WAL, so Claude's
+container can open it read-only; there, mails not yet in the index are parsed on the fly so the numbers match. Only the
+mail container writes (sync, viewer start, viewer requests; a file lock serializes writers). New `inkmate search`
+(also the viewer's search box): prefix words, accents ignored, phrases, -word, OR, from:/to:/cc:/subject:/body:,
+after:/before:. Measured on 20,000 synthetic mails: first build 38 s, `list`/`show` 0.12 s, `search` 0.15-0.3 s,
+database 110 MB. Threading, server-side paging, batched sync, attachment search and semantic search are in TODO.md.

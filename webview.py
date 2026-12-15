@@ -57,6 +57,14 @@ def files_of(a, folder):
 
 
 def find(a, folder, key):
+    if folder != DRAFTS:
+        acct = acct_of(a)
+        if folder not in acct.local_folders:
+            raise KeyError(folder)
+        r = inkmate.Folder(acct, folder).find(key)  # from the index, no directory scan
+        if r is None:
+            raise KeyError(key)
+        return r
     for k, p, f in files_of(a, folder):
         if k == key:
             return p, f
@@ -89,25 +97,35 @@ def draft_summary(key, path):
         if ck in _cache:
             return _cache[ck]
     s = inkmate.summarize(path)
-    s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime)
+    s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime,
+             text=fold(" ".join([s["frm_all"], s["rcpt_all"], s["subject"], s["body"]])))
     with _lock:
         _cache[ck] = s
     return s
 
 
-def numbered(a, folder):
-    """Messages oldest first with their 1-based number (the same NUM as inkmate.py show). Account folders come from
-    inkmate's folder index (each mail parsed once, kept on disk), so a big mailbox lists fast, also after a restart."""
+def numbered(a, folder, q=""):
+    """Messages oldest first with their 1-based number (the same NUM as `inkmate show`), only those matching q.
+    Account folders come from inkmate's SQLite index (each mail parsed once) and its full-text search; drafts (few,
+    they change) are read directly."""
     if folder == DRAFTS:
         items = sorted((draft_summary(k, p) for k, p, _ in files_of(a, folder)), key=lambda s: (s["ts"], s["key"]))
+        items = [{**s, "num": n} for n, s in enumerate(items, 1)]
+        words = fold(q).split()
+        items = [s for s in items if all(w in s["text"] for w in words)]
     else:
         acct = acct_of(a)
         if folder not in acct.local_folders:
             raise KeyError(folder)
-        items = [{**i, "unread": "S" not in i["flags"]} for i in inkmate.folder_index(acct, folder)]
+        items = [{**i, "unread": "S" not in i["flags"]} for i in inkmate.folder_rows(acct, folder)]
+        if q.strip():
+            try:
+                keys = inkmate.search_keys(acct, folder, q)
+            except ValueError:  # e.g. a half-typed date in after:
+                keys = set()
+            items = [i for i in items if i["key"] in keys]
     return [{"key": s["key"], "ts": s["ts"], "from": s["from"], "to": s["to"], "subject": s["subject"],
-             "snippet": s["snippet"], "unread": s["unread"], "att": s["att"], "num": n, "_text": s["text"]}
-            for n, s in enumerate(items, 1)]
+             "snippet": s["snippet"], "unread": s["unread"], "att": s["att"], "num": s["num"]} for s in items]
 
 
 def num_of(a, folder, key):
@@ -117,7 +135,7 @@ def num_of(a, folder, key):
     acct = acct_of(a)
     if folder not in acct.local_folders:
         raise KeyError(folder)
-    return next((n for n, i in enumerate(inkmate.folder_index(acct, folder), 1) if i["key"] == key), 0)
+    return inkmate.Folder(acct, folder).num_of(key)
 
 
 _contacts = {"key": None, "list": []}
@@ -130,35 +148,19 @@ def fold(s):
 
 def contact_list():
     """Everyone in the downloaded mail (From/To/Cc), except my own accounts, ranked: people I wrote to count most,
-    then people who wrote to me; recent before old. Built from the folder indexes; cached until they change."""
-    accs = accts()
-    folders = [(acct, f) for acct in accs.values() for f in acct.local_folders if (acct.dir / f).is_dir()]
+    then people who wrote to me; recent before old. From the account indexes; cached until they change."""
+    accs = list(accts().values())
     key = []
-    for acct, f in folders:
+    for acct in accs:
         try:
-            key.append((str(acct.dir / f), (acct.dir / f / inkmate.INDEX_NAME).stat().st_mtime_ns))
+            st = (acct.dir / inkmate.INDEX_DB).stat()
+            key.append((acct.id, st.st_mtime_ns, st.st_size))
         except OSError:
-            key.append((str(acct.dir / f), None))
+            key.append((acct.id, None, None))
     with _lock:
         if _contacts["key"] == key:
             return _contacts["list"]
-    mine = {a.address.lower() for a in accs.values()}
-    agg = {}
-    for acct, f in folders:
-        for it in inkmate.folder_index(acct, f):
-            addrs = it.get("addrs") or []
-            from_me = any(r == "f" and a in mine for r, _, a in addrs)
-            for r, n, a in addrs:
-                if a in mine:
-                    continue
-                c = agg.setdefault(a, {"addr": a, "name": "", "score": 0.0, "last": 0})
-                c["score"] += 3 if from_me else (1 if r == "f" else 0.2)
-                if it["ts"] >= c["last"]:
-                    c["last"] = it["ts"]
-                    c["name"] = n or c["name"]
-                elif not c["name"]:
-                    c["name"] = n
-    out = sorted(agg.values(), key=lambda c: (-c["score"], -c["last"]))
+    out = inkmate.address_book(accs)
     for c in out:
         c["words"] = [fold(w) for w in re.split(r"[\s.@_+-]+", f"{c['name']} {c['addr']}") if w]
         c["full"] = fold(f"{c['name']} {c['addr']}")
@@ -186,17 +188,14 @@ def readable_addr(name, addr):
 
 
 def listing(a, folder, q=""):
-    words = q.lower().split()
     if a == "*":  # all inboxes: every account's INBOX, merged by date
         out = []
         for acct in accts().values():
-            if "INBOX" in acct.local_folders:
-                out += [{**s, "account": acct.id, "folder": "INBOX"} for s in numbered(acct.id, "INBOX")]
+            if "INBOX" in acct.local_folders and (acct.dir / "INBOX").is_dir():
+                out += [{**s, "account": acct.id, "folder": "INBOX"} for s in numbered(acct.id, "INBOX", q)]
         out.sort(key=lambda s: (s["ts"], s["key"]))
-    else:
-        out = [{**s, "account": a, "folder": folder} for s in numbered(a, folder)]
-    return [{k: v for k, v in s.items() if k != "_text"} for s in out
-            if all(w in s["_text"] for w in words)]
+        return out
+    return [{**s, "account": a, "folder": folder} for s in numbered(a, folder, q)]
 
 
 VIEWABLE = ((b"%PDF-", "application/pdf"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
@@ -312,7 +311,8 @@ def warm_indexes():
     for acct in accts().values():
         for f in acct.local_folders:
             try:
-                inkmate.folder_index(acct, f)
+                if (acct.dir / f).is_dir():
+                    inkmate.index_update(acct, f)
             except (SystemExit, Exception) as e:
                 print(f"index {acct.id}/{f}: {e}", flush=True)
     print(time.strftime("%H:%M:%S"), f"folder indexes ready ({time.time() - t:.1f}s)", flush=True)

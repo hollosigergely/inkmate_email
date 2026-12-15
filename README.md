@@ -7,7 +7,11 @@ saw. Claude never sends: in its container it cannot, and it never runs the send 
 you add your own.
 
 - Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
-- Viewer: all accounts and "All inboxes", search, sync every 2 minutes, **New mail**, Reply / Reply all / Forward on every
+- Search: a SQLite full-text index per account (`Maildir/<account>/.inkmate.db`), fast with tens of thousands of mails.
+  In the viewer's search box and in `inkmate search` (Claude uses it too): words match by prefix and ignore accents
+  (`kovacs` finds Kovács); `"exact phrase"`, `-word`, `a OR b`, `from:` `to:` `cc:` `subject:` `body:`,
+  `after:2025-01` `before:2025-03-15`.
+- Viewer: all accounts and "All inboxes", full-text search, sync every 2 minutes, **New mail**, Reply / Reply all / Forward on every
   mail, PDF and image attachments open in a new tab, upload into `files/`, and the Claude terminal beside or below.
 - Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments; autosave; address suggestions from your mail;
   **Delete**). Claude's concurrent changes are detected and you choose whose version to keep. Drafts are plain text

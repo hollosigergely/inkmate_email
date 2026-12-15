@@ -6,6 +6,7 @@
   inkmate login [ACCOUNT]               one-time sign-in (device code, or password prompt)
   inkmate sync [ACCOUNT] [--days N]     download-only IMAP sync into Maildir/<account>/ (all accounts by default)
   inkmate list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
+  inkmate search WORDS...               full-text search over all mail: from:anna "exact phrase" -word after:2025-01
   inkmate show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
   inkmate attachments "work INBOX #55"   unpack its attachments into attachments/work/INBOX/<key>/
   inkmate draft ...                     build a reply/forward/new draft (.eml + .preview.html) in drafts/
@@ -20,7 +21,7 @@ Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers)
 mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, shutil, smtplib, ssl, sys, threading, time, unicodedata
+import os, re, shutil, smtplib, sqlite3, ssl, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -327,12 +328,13 @@ def sync_account(acct, days):
             state[folder] = st
             if i % 50 == 0:
                 save()
+                index_update(acct, acct.local(folder))  # keep the index (and Claude's view) current during a long sync
                 print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
         state[folder] = st
         save()
         print(f"{acct.id}/{folder}: {len(uids)} new")
         if uids:
-            folder_index(acct, acct.local(folder))  # index the new mails now, so `show`/`list` (and Claude) need not
+            index_update(acct, acct.local(folder))  # index the new mails now, so `show`/`list`/`search` (and Claude) need not
     M.logout()
 
 
@@ -382,8 +384,9 @@ def maildir_entries(d):
     return out
 
 
-INDEX_NAME, INDEX_VERSION, INDEX_TEXT = ".inkmate-index.json", 2, 4000  # search text kept per mail (chars of body)
-_index_mem, _index_lock = {}, threading.Lock()
+INDEX_DB, INDEX_SCHEMA, OLD_INDEX = ".inkmate.db", 1, ".inkmate-index.json"
+BODY_MAX = 200_000  # characters of a mail's text kept for the full-text search
+_index_locks, _index_locks_lock = {}, threading.Lock()
 
 
 def _hdr(m, name):
@@ -394,8 +397,10 @@ def _hdr(m, name):
 
 
 def summarize(path):
-    """One mail's index entry: what the list, the numbering and the search need. Parses the whole file once."""
-    s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "text": "", "addrs": []}
+    """One mail's index entry (parses the whole file once): list fields, full text for the search, addresses for the
+    suggestions, and the reply headers (Message-ID, In-Reply-To, References) for threading."""
+    s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "frm_all": "", "rcpt_all": "",
+         "body": "", "addrs": [], "msgid": "", "inreplyto": "", "refs": ""}
     try:
         m = email.message_from_bytes(Path(path).read_bytes(), policy=policy.default)
         s["ts"] = msg_ts(m)
@@ -403,64 +408,396 @@ def summarize(path):
         tname, taddr = email.utils.parseaddr(_hdr(m, "To"))
         text = " ".join(body_of(m).split())
         s.update({"from": name or addr, "to": tname or taddr, "subject": _hdr(m, "Subject"), "snippet": text[:180],
-                  "att": any(True for _ in m.iter_attachments()),
-                  "text": " ".join([_hdr(m, h) for h in ("From", "To", "Cc", "Subject")] + [text[:INDEX_TEXT]]).lower(),
+                  "att": any(True for _ in m.iter_attachments()), "body": text[:BODY_MAX],
+                  "frm_all": _hdr(m, "From"), "rcpt_all": " ".join(_hdr(m, h) for h in ("To", "Cc")),
                   # [role, name, address] for the address suggestions of the draft editor (f = From, t = To/Cc)
                   "addrs": [[r, n, a.lower()] for r, hs in (("f", ("From",)), ("t", ("To", "Cc")))
-                            for n, a in email.utils.getaddresses([_hdr(m, h) for h in hs]) if ADDR_OK.fullmatch(a)][:50]})
+                            for n, a in email.utils.getaddresses([_hdr(m, h) for h in hs]) if ADDR_OK.fullmatch(a)][:50],
+                  "msgid": _hdr(m, "Message-ID").strip(), "inreplyto": _hdr(m, "In-Reply-To").strip(),
+                  "refs": " ".join(_hdr(m, "References").split())})
     except Exception as e:
         s["subject"] = f"(cannot read: {e})"
     return s
 
 
-def folder_index(acct, folder):
-    """Messages of a local folder, oldest first: [{key, path, flags, ts, from, to, subject, snippet, att, text}].
-    NUM = position + 1 (the same in the CLI and the viewer). Maildir files never change, so each mail is parsed once:
-    the entries are kept in <folder>/.inkmate-index.json (and in memory), new mails are added, gone ones dropped.
-    Where the folder is read-only (Claude's container) missing entries are only computed, not saved."""
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS mails(id INTEGER PRIMARY KEY, folder TEXT NOT NULL, key TEXT NOT NULL, fname TEXT NOT NULL,
+  flags TEXT NOT NULL DEFAULT '', ts REAL NOT NULL DEFAULT 0, frm TEXT, rcpt TEXT, subject TEXT, snippet TEXT,
+  att INTEGER NOT NULL DEFAULT 0, msgid TEXT, inreplyto TEXT, refs TEXT, UNIQUE(folder, key));
+CREATE INDEX IF NOT EXISTS mails_order ON mails(folder, ts, key);
+CREATE INDEX IF NOT EXISTS mails_msgid ON mails(msgid);
+CREATE TABLE IF NOT EXISTS addrs(mail_id INTEGER NOT NULL, role TEXT, name TEXT, addr TEXT);
+CREATE INDEX IF NOT EXISTS addrs_mail ON addrs(mail_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(frm, rcpt, subject, body, tokenize='unicode61 remove_diacritics 2');
+"""
+_LIGHT = "key, fname, flags, ts, frm, rcpt, subject, snippet, att"
+
+
+def _light(row, d):
+    key, fname, flags, ts, frm, rcpt, subject, snippet, att = row
+    return {"key": key, "path": d / fname, "flags": flags, "ts": ts, "from": frm or "", "to": rcpt or "",
+            "subject": subject or "", "snippet": snippet or "", "att": bool(att)}
+
+
+def _writable(acct):
+    return os.access(acct.dir, os.W_OK)
+
+
+def _open(acct, write):
+    """The account's index database (Maildir/<account>/.inkmate.db). Rollback journal, so Claude's container can read it
+    from its read-only mount. None if read-only and not built yet."""
+    p = acct.dir / INDEX_DB
+    if write:
+        c = sqlite3.connect(p, timeout=60)
+        c.execute("PRAGMA journal_mode=DELETE")
+        c.executescript(_SCHEMA)
+        v = c.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+        if v is None or int(v[0]) != INDEX_SCHEMA:  # new or older layout: start over (rebuilt from the Maildir)
+            c.close()
+            p.unlink(missing_ok=True)
+            c = sqlite3.connect(p, timeout=60)
+            c.execute("PRAGMA journal_mode=DELETE")
+            c.executescript(_SCHEMA)
+            c.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (str(INDEX_SCHEMA),))
+            c.commit()
+        return c
+    if not p.exists():
+        return None
+    try:
+        return sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=60)
+    except sqlite3.Error:
+        return None
+
+
+def _stamp(d):
+    """Changes whenever a mail file is added, removed or renamed in the folder (directory mtimes)."""
+    out = []
+    for sub in ("new", "cur"):
+        try:
+            out.append(str((d / sub).stat().st_mtime_ns))
+        except OSError:
+            out.append("0")
+    return "/".join(out)
+
+
+def _folder_dir(acct, folder):
     d = acct.dir / folder
     if not d.is_dir():
         sys.exit(f"No folder {folder!r} for account {acct.id} (have: {', '.join(acct.local_folders)})")
-    ipath = d / INDEX_NAME
-    with _index_lock:
-        files = maildir_entries(d)
+    return d
+
+
+def index_update(acct, folder):
+    """Bring the index of one folder up to date (writers only: the mail container). Each mail is parsed once; a quick
+    check of the folder's directory times skips everything when nothing changed. Returns the number of mails added."""
+    d = _folder_dir(acct, folder)
+    with _index_locks_lock:
+        tlock = _index_locks.setdefault(str(acct.dir), threading.Lock())
+    with tlock, open(acct.dir / (INDEX_DB + ".lock"), "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)  # one writer at a time (viewer threads, sync process, CLI)
+        (acct.dir / folder / OLD_INDEX).unlink(missing_ok=True)  # the JSON index this replaces
+        c = _open(acct, True)
         try:
-            mtime = ipath.stat().st_mtime_ns
-        except OSError:
-            mtime = None
-        mem = _index_mem.get(ipath)
-        if mem and mem[0] == mtime:
-            data = mem[1]
+            stamp = _stamp(d)
+            row = c.execute("SELECT v FROM meta WHERE k=?", (f"stamp:{folder}",)).fetchone()
+            if row and row[0] == stamp:
+                return 0
+            files = {k: (p, f) for k, p, f in maildir_entries(d)}
+            have = {k: (i, fn) for k, i, fn in c.execute("SELECT key, id, fname FROM mails WHERE folder=?", (folder,))}
+            for k in [k for k in have if k not in files]:
+                i = have[k][0]
+                c.execute("DELETE FROM mails WHERE id=?", (i,))
+                c.execute("DELETE FROM addrs WHERE mail_id=?", (i,))
+                c.execute("DELETE FROM fts WHERE rowid=?", (i,))
+            added = 0
+            for k, (p, flags) in files.items():
+                fname = f"{p.parent.name}/{p.name}"
+                if k in have:
+                    if have[k][1] != fname:  # flags changed (file renamed)
+                        c.execute("UPDATE mails SET fname=?, flags=? WHERE id=?", (fname, flags, have[k][0]))
+                    continue
+                s = summarize(p)
+                cur = c.execute("INSERT OR IGNORE INTO mails(folder, key, fname, flags, ts, frm, rcpt, subject, snippet, att,"
+                                " msgid, inreplyto, refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (folder, k, fname, flags, s["ts"], s["from"], s["to"], s["subject"], s["snippet"],
+                                 int(s["att"]), s["msgid"], s["inreplyto"], s["refs"]))
+                if cur.rowcount != 1:
+                    continue
+                i = cur.lastrowid
+                c.executemany("INSERT INTO addrs VALUES (?,?,?,?)", [(i, r, n, a) for r, n, a in s["addrs"]])
+                c.execute("INSERT INTO fts(rowid, frm, rcpt, subject, body) VALUES (?,?,?,?,?)",
+                          (i, s["frm_all"], s["rcpt_all"], s["subject"], s["body"]))
+                added += 1
+                if added % 200 == 0:
+                    c.commit()  # readers see the progress of a long first build
+            c.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"stamp:{folder}", stamp))
+            c.commit()
+            return added
+        finally:
+            c.close()
+
+
+class Folder:
+    """Read access to one folder's mails in date order (NUM = position + 1, the same in the CLI and the viewer).
+    Where the index can be written (mail container) it is brought up to date first. Where it cannot (Claude's
+    container) and the folder changed since it was built, the few new mails are added in memory, so the numbers
+    still match the viewer's."""
+
+    def __init__(self, acct, folder):
+        self.acct, self.folder, self.d = acct, folder, _folder_dir(acct, folder)
+        if _writable(acct):
+            index_update(acct, folder)
+            self.c = _open(acct, False)
         else:
-            data = {}
-            if mtime is not None:
-                try:
-                    stored = json.loads(ipath.read_text())
-                    if stored.get("version", 0) >= INDEX_VERSION:  # a newer inkmate's index has everything this one needs
-                        data = stored["mails"]
-                except (OSError, ValueError, KeyError, AttributeError):
-                    pass  # broken or old index: rebuilt below
-        keys = {k for k, _, _ in files}
-        changed = [k for k in data if k not in keys]
-        for k in changed:
-            del data[k]
-        for k, path, _ in files:
-            if k not in data:
-                data[k] = summarize(path)
-                changed.append(k)
-        if changed:
-            tmp = ipath.with_name(f".{INDEX_NAME}.{os.getpid()}.{threading.get_ident()}.tmp")
+            self.c = _open(acct, False)
+        self.merged = None  # full ordered list, only when the index lags behind (read-only)
+        fresh = False
+        if self.c is not None:
             try:
-                tmp.write_text(json.dumps({"version": INDEX_VERSION, "mails": data}, ensure_ascii=False))
-                os.replace(tmp, ipath)
-                mtime = ipath.stat().st_mtime_ns
-            except OSError:  # read-only (Claude's container): use it, the mail container saves it
-                tmp.unlink(missing_ok=True)
-                mtime = "unsaved"
-        _index_mem[ipath] = (mtime, data)
-        items = [{**data[k], "key": k, "path": path, "flags": flags} for k, path, flags in files]
-    items.sort(key=lambda i: (i["ts"], i["key"]))  # same order (and numbers) everywhere
-    return items
+                row = self.c.execute("SELECT v FROM meta WHERE k=?", (f"stamp:{folder}",)).fetchone()
+                fresh = bool(row) and row[0] == _stamp(self.d)
+            except sqlite3.Error:
+                self.c = None
+        if not fresh:
+            self._merge()
+
+    def _merge(self):
+        files = {k: (p, f) for k, p, f in maildir_entries(self.d)}
+        rows = {}
+        if self.c is not None:
+            for r in self.c.execute(f"SELECT {_LIGHT} FROM mails WHERE folder=?", (self.folder,)):
+                if r[0] in files:
+                    rows[r[0]] = {**_light(r, self.d), "path": files[r[0]][0], "flags": files[r[0]][1]}
+        self.extra = {}
+        for k, (p, f) in files.items():
+            if k not in rows:
+                s = summarize(p)
+                rows[k] = {"key": k, "path": p, "flags": f, "ts": s["ts"], "from": s["from"], "to": s["to"],
+                           "subject": s["subject"], "snippet": s["snippet"], "att": s["att"]}
+                self.extra[k] = s
+        self.merged = sorted(rows.values(), key=lambda r: (r["ts"], r["key"]))
+
+    def count(self):
+        if self.merged is not None:
+            return len(self.merged)
+        return self.c.execute("SELECT COUNT(*) FROM mails WHERE folder=?", (self.folder,)).fetchone()[0]
+
+    def rows(self, offset=0, limit=-1):
+        """Mails in date order from position offset (0-based), each with "num"."""
+        if self.merged is not None:
+            part = self.merged[offset:] if limit < 0 else self.merged[offset:offset + limit]
+        else:
+            part = [_light(r, self.d) for r in self.c.execute(
+                f"SELECT {_LIGHT} FROM mails WHERE folder=? ORDER BY ts, key LIMIT ? OFFSET ?",
+                (self.folder, limit, offset))]
+        return [{**r, "num": offset + i} for i, r in enumerate(part, 1)]
+
+    def at(self, num):
+        r = self.rows(num - 1, 1) if num >= 1 else []
+        return r[0] if r else None
+
+    def num_of(self, key):
+        if self.merged is not None:
+            return next((i for i, r in enumerate(self.merged, 1) if r["key"] == key), 0)
+        row = self.c.execute("SELECT ts FROM mails WHERE folder=? AND key=?", (self.folder, key)).fetchone()
+        if not row:
+            return 0
+        return self.c.execute("SELECT COUNT(*) FROM mails WHERE folder=? AND (ts<? OR (ts=? AND key<=?))",
+                              (self.folder, row[0], row[0], key)).fetchone()[0]
+
+    def find(self, key):
+        """(path, flags) of one mail by its key, or None."""
+        if self.merged is None:
+            row = self.c.execute("SELECT fname, flags FROM mails WHERE folder=? AND key=?", (self.folder, key)).fetchone()
+            if row and (self.d / row[0]).is_file():
+                return self.d / row[0], row[1]
+        for k, p, f in maildir_entries(self.d):
+            if k == key:
+                return p, f
+        return None
+
+
+def folder_rows(acct, folder):
+    """All mails of a folder in date order (each with "num"): the viewer's list."""
+    return Folder(acct, folder).rows()
+
+
+# ---------- search (SQLite FTS5) ----------
+
+_FIELDS = {"from": "frm", "to": "rcpt", "cc": "rcpt", "subject": "subject", "body": "body"}
+_TOKEN = re.compile(r'(-?)(?:(\w+):)?("([^"]*)"?|\S+)')
+
+
+def _date_ts(s):
+    """Start of a day, month or year (local time): after:2025-03 = from 1 March 2025, before:2025-03 = until then."""
+    for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            return time.mktime(time.strptime(s, fmt))
+        except ValueError:
+            continue
+    raise ValueError(f"bad date {s!r} (use YYYY-MM-DD, YYYY-MM or YYYY)")
+
+
+def parse_query(q):
+    """'from:anna szerződés "exact phrase" -newsletter after:2025-01 invoice OR számla' -> (FTS5 MATCH expression or None,
+    NOT expression or None, [SQL conditions], [params], [plain words for matching mails not yet indexed]).
+    Words match by prefix and without accents (kov finds Kovács); "quoted" is an exact phrase."""
+    pos, neg, conds, params, words = [], [], [], [], []
+    for m in _TOKEN.finditer(q or ""):
+        minus, field, raw, quoted = m.group(1), (m.group(2) or "").lower(), m.group(3), m.group(4)
+        if not field and not minus and raw == "OR":
+            if pos and pos[-1] != "OR":
+                pos.append("OR")
+            continue
+        if field in ("after", "before"):
+            conds.append("m.ts >= ?" if field == "after" else "m.ts < ?")
+            params.append(_date_ts(raw))
+            continue
+        col = _FIELDS.get(field)
+        if field and not col:  # unknown "x:y": search it as text
+            raw, quoted = f"{field}:{raw}", None
+        text = (quoted if quoted is not None else raw).replace('"', " ").strip()
+        if not re.search(r"\w", text):
+            continue
+        term = f'"{text}"' + ("" if quoted is not None else "*")
+        if col:
+            term = f"{col} : {term}"
+        if minus:
+            neg.append(term)
+        else:
+            if pos and pos[-1] != "OR":
+                pos.append("AND")
+            pos.append(term)
+            words.append(text)
+    while pos and pos[-1] in ("OR", "AND"):
+        pos.pop()
+    return (" ".join(pos) or None), (" OR ".join(neg) or None), conds, params, words
+
+
+def search(q, accts, folder=None, limit=20, order="date", details=True):
+    """Mails matching q in these accounts (and folder), newest first (or best match first with order="rank"):
+    [{account, folder, num, key, ts, from, subject, snippet}]. limit=0: all; details=False: no num/snippet (cheaper)."""
+    match, notm, conds, params, words = parse_query(q)
+    if not match and not notm and not conds:
+        return []
+    found, conns = [], []
+    try:
+        for acct in accts:
+            folders = [f for f in acct.local_folders if (acct.dir / f).is_dir() and (folder is None or f == folder)]
+            if not folders:
+                continue
+            views = {f: Folder(acct, f) for f in folders}  # brings the index up to date where it can be written
+            c = _open(acct, False)
+            if c is not None:
+                conns.append(c)
+                where, args = [f"m.folder IN ({','.join('?' * len(folders))})"], list(folders)
+                if match:
+                    where.append("m.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
+                    args.append(match)
+                if notm:
+                    where.append("m.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
+                    args.append(notm)
+                score = ("(SELECT bm25(fts) FROM fts WHERE fts MATCH ? AND rowid = m.id)"
+                         if match and order == "rank" else "0")
+                sql = (f"SELECT m.folder, m.key, m.ts, m.frm, m.subject, m.id, {score} FROM mails m "
+                       f"WHERE {' AND '.join(where + conds)}")
+                try:
+                    rows = c.execute(sql, ([match] if score != "0" else []) + args + params).fetchall()
+                except sqlite3.OperationalError as e:
+                    raise ValueError(f"cannot search for {q!r}: {e}")
+                for f, k, ts, frm, subj, mid, sc in rows:
+                    found.append({"account": acct.id, "folder": f, "key": k, "ts": ts, "from": frm or "",
+                                  "subject": subj or "", "score": sc, "_c": c, "_id": mid, "_v": views[f]})
+            for f, v in views.items():  # mails a read-only index does not have yet: plain word match
+                for k, s in getattr(v, "extra", {}).items():
+                    hay = _fold(" ".join([s["frm_all"], s["rcpt_all"], s["subject"], s["body"]]))
+                    if words and not conds and not notm and all(_fold(w) in hay for w in words):
+                        found.append({"account": acct.id, "folder": f, "key": k, "ts": s["ts"], "from": s["from"],
+                                      "subject": s["subject"], "score": 0, "_snip": s["snippet"][:120], "_v": v})
+        found.sort(key=(lambda h: h["score"]) if order == "rank" else (lambda h: -h["ts"]))
+        if limit:
+            found = found[:limit]
+        out = []
+        for h in found:
+            if details:
+                h["num"] = h["_v"].num_of(h["key"])
+                if not h["num"]:
+                    continue  # file gone meanwhile
+                if "_c" in h and match:
+                    r = h["_c"].execute("SELECT snippet(fts, 3, '[', ']', '…', 14) FROM fts WHERE fts MATCH ? "
+                                        "AND rowid=?", (match, h["_id"])).fetchone()
+                    h["snippet"] = (r[0] if r else "") or ""
+                else:
+                    h["snippet"] = h.get("_snip", "")
+            out.append({k: v for k, v in h.items() if not k.startswith("_")})
+        return out
+    finally:
+        for c in conns:
+            c.close()
+
+
+def address_book(accts):
+    """Everyone in the downloaded mail (From/To/Cc) except the configured accounts, with a score (mails I wrote to them
+    count 3, mails from them 1, being in To/Cc with others 0.2), the latest name and the latest date: [{addr, name,
+    score, last}], best first. For the draft editor's address suggestions."""
+    mine = sorted({a.address.lower() for a in [*accounts().values(), *accts] if getattr(a, "address", "")})
+    q = ",".join("?" * len(mine)) or "''"
+    agg = {}
+    for acct in accts:
+        c = _open(acct, False)
+        if c is None:
+            continue
+        try:
+            rows = c.execute(
+                f"SELECT a.addr, a.name, MAX(m.ts), SUM(CASE WHEN fm.mail_id IS NOT NULL THEN 3 WHEN a.role='f' THEN 1 "
+                f"ELSE 0.2 END) FROM addrs a JOIN mails m ON m.id = a.mail_id LEFT JOIN (SELECT DISTINCT mail_id FROM addrs "
+                f"WHERE role='f' AND addr IN ({q})) fm ON fm.mail_id = a.mail_id WHERE a.addr NOT IN ({q}) "
+                f"GROUP BY a.addr, a.name", mine + mine).fetchall()
+        finally:
+            c.close()
+        for addr, name, last, score in rows:
+            e = agg.setdefault(addr, {"addr": addr, "name": "", "score": 0.0, "last": 0, "_nlast": -1})
+            e["score"] += score or 0
+            e["last"] = max(e["last"], last or 0)
+            if name and (last or 0) > e["_nlast"]:
+                e["name"], e["_nlast"] = name, last or 0
+    out = sorted(agg.values(), key=lambda e: (-e["score"], -e["last"]))
+    for e in out:
+        del e["_nlast"]
+    return out
+
+
+def _fold(s):
+    return "".join(ch for ch in unicodedata.normalize("NFKD", s.lower()) if not unicodedata.combining(ch))
+
+
+def search_keys(acct, folder, q):
+    """Keys of the mails in one folder that match q (the viewer's search box)."""
+    return {h["key"] for h in search(q, [acct], folder, limit=0, details=False)}
+
+
+def search_cmd(args):
+    accs = [get_account(args.account)] if args.account else list(accounts().values())
+    folder = None
+    if args.folder:
+        if len(accs) != 1:
+            folder = args.folder
+        else:
+            folder = next((accs[0].local(f) for f in accs[0].folders
+                           if args.folder.lower() in (f.lower(), accs[0].local(f).lower())), args.folder)
+    try:
+        hits = search(" ".join(args.query), accs, folder, args.n, "rank" if args.rank else "date")
+    except ValueError as e:
+        sys.exit(str(e))
+    for h in hits:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h["ts"])) if h["ts"] else "?"
+        print(f'{h["account"]} {h["folder"]} #{h["num"]:<5} {when}  {h["from"][:26]:<26}  {h["subject"][:70]}')
+        if h["snippet"]:
+            print(f'      {h["snippet"][:160]}')
+    more = f", maybe more: use -n {args.n * 5}" if len(hits) >= args.n else ""
+    print(f"({len(hits)} found{more}; {'best match' if args.rank else 'newest'} first. "
+          f'Read one with: show "ACCOUNT FOLDER #NUM")')
 
 
 def parse_ref(tokens, default_account=None):
@@ -485,10 +822,10 @@ def parse_ref(tokens, default_account=None):
 
 
 def get_message(acct, folder, num):
-    items = folder_index(acct, folder)
-    if not 1 <= num <= len(items):
-        sys.exit(f"No message #{num} in {acct.id} {folder} (1..{len(items)})")
-    it = items[num - 1]
+    v = Folder(acct, folder)
+    it = v.at(num)
+    if it is None:
+        sys.exit(f"No message #{num} in {acct.id} {folder} (1..{v.count()})")
     return it["key"], it["flags"], email.message_from_bytes(it["path"].read_bytes(), policy=policy.default)
 
 
@@ -539,14 +876,15 @@ def body_of(m):
 
 def list_cmd(args):
     acct = get_account(args.account)
-    items = folder_index(acct, acct.local(args.folder))
-    start = max(0, len(items) - args.n)
-    for i, it in enumerate(items[start:], start + 1):
+    v = Folder(acct, acct.local(args.folder))
+    total = v.count()
+    for it in v.rows(max(0, total - args.n), args.n):
+        i = it["num"]
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it["ts"])) if it["ts"] else "?"
         mark = " " if "S" in it["flags"] else "*"
         att = "@" if it["att"] else " "
         print(f"{i:>4} {mark}{att} {when}  {it['from'][:26]:<26}  {it['subject'][:70]}")
-    print(f"({len(items)} in {acct.id} {args.folder}; * = unread at download time, @ = has attachments)")
+    print(f"({total} in {acct.id} {args.folder}; * = unread at download time, @ = has attachments)")
 
 
 def show(args):
@@ -1396,6 +1734,12 @@ def build_parser():
     s = add("list", list_cmd, help="list mails in a local folder")
     s.add_argument("folder", nargs="?", default="INBOX")
     s.add_argument("-n", type=int, default=20, help="how many of the newest (default 20)")
+    s = add("search", search_cmd, help="full-text search over all mail (newest first)")
+    s.add_argument("query", nargs="+", help='words (prefix, accents ignored), "exact phrase", -word, a OR b, '
+                   'from: to: cc: subject: body:, after:YYYY-MM-DD before:YYYY-MM-DD')
+    s.add_argument("--folder", help="only this folder (e.g. INBOX)")
+    s.add_argument("-n", type=int, default=20, help="how many results (default 20)")
+    s.add_argument("--rank", action="store_true", help="best match first instead of newest first")
     s = add("show", show, help="read one mail as text")
     s.add_argument("ref", nargs="+", help='NUM [FOLDER]  or  "work INBOX #55"')
     s = add("attachments", attachments_cmd, help="unpack a mail's attachments into attachments/")
@@ -1430,7 +1774,12 @@ def build_parser():
 
 
 if __name__ == "__main__":  # importable by webview.py without running a command
-    a = build_parser().parse_args()
+    parser = build_parser()
+    a, extra = parser.parse_known_args()
+    if extra and a.cmd == "search" and all(x.startswith("-") and not x.startswith("--") for x in extra):
+        a.query += extra  # "-word" in a search means "without word", not an option
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if a.cmd != "firewall-hosts":
         ensure_dirs()
     a.fn(a)

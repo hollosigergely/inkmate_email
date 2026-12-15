@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests (stdlib unittest). Everything runs in a temp INKMATE_ROOT with fake accounts and a MOCK
-SMTP; nothing touches real mail, the keyring or the network.   Run: python3 tests/test_inkmate.py"""
+SMTP; nothing touches real mail or the network.   Run: python3 tests/test_inkmate.py"""
 import email, email.utils, hashlib, json, mailbox, os, subprocess, sys, tempfile, threading, time, unittest
-import urllib.error, urllib.request
+import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
@@ -63,7 +63,7 @@ def run(*args):
 
 
 def run_in(root, *args, stdin=""):  # always an explicit (empty) stdin: a prompt must never wait on the caller's terminal
-    env = {**os.environ, "INKMATE_ROOT": str(root), "INKMATE_SECRETS_DIR": str(root / "secrets")}  # never the real keyring
+    env = {**os.environ, "INKMATE_ROOT": str(root), "INKMATE_SECRETS_DIR": str(root / "secrets")}
     return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True, input=stdin, env=env)
 
 
@@ -213,6 +213,11 @@ class T(unittest.TestCase):
         for m in json.loads(req("/api/list?a=alpha&f=INBOX")[1]):  # same NUM as the CLI
             self.assertIn(f"{m['num']:>4}", cli)
         self.assertEqual(req("/api/list?a=nope&f=INBOX")[0], 404)
+        found = json.loads(req("/api/list?a=*&f=INBOX&q=" + urllib.parse.quote("from:carol arvizturo"))[1])
+        self.assertEqual([(m["account"], m["subject"], m["num"]) for m in found], [("alpha", "Files", 2)])  # full-text
+        self.assertEqual(json.loads(req("/api/list?a=beta&f=INBOX&q=nothinglikethis")[1]), [])
+        self.assertEqual(req("/api/list?a=beta&f=INBOX&q=" + urllib.parse.quote('"(* AND'))[0], 200)  # odd input is fine
+        self.assertEqual(req("/api/list?a=beta&f=INBOX&q=after:20")[0], 200)  # half-typed date
         self.assertEqual(req("/api/upload?name=x", "POST", b"x")[0], 403)
         c, b = req("/api/upload?name=../../a.txt", "POST", b"hi", {"X-Mail-Upload": "1"})
         self.assertEqual((c, json.loads(b)["name"]), (200, "a.txt"))
@@ -531,43 +536,76 @@ class T(unittest.TestCase):
             else:
                 os.environ["INKMATE_SECRETS_DIR"] = old
 
-    def test_folder_index(self):  # each mail parsed once; new/removed mails picked up; read-only folders still work
+    def test_folder_index(self):  # SQLite index: each mail parsed once; new/removed mails picked up; read-only works
         import types
         root = Path(tempfile.mkdtemp())
-        acct = types.SimpleNamespace(id="x", dir=root, local_folders=["INBOX"])
+        acct = types.SimpleNamespace(id="x", dir=root, local_folders=["INBOX"], address="me@example.org")
         box = mailbox.Maildir(root / "INBOX", create=True)
 
-        def put(n, subj):
-            m = EmailMessage(); m["From"] = "Ann <ann@example.org>"; m["Subject"] = subj
-            m["Date"] = email.utils.formatdate(1790000000 + n * 1000); m.set_content("Body árvíztűrő " + subj)
+        def put(n, subj, body="Body árvíztűrő"):
+            m = EmailMessage(); m["From"] = "Ann Kovács <ann@example.org>"; m["To"] = "me@example.org"
+            m["Subject"] = subj; m["Message-ID"] = f"<{subj}@x>"
+            m["Date"] = email.utils.formatdate(1790000000 + n * 1000); m.set_content(f"{body} {subj}")
             return box.add(m)
-        k2, k1 = put(2, "second"), put(1, "first")
-        idx = inkmate.folder_index(acct, "INBOX")
-        self.assertEqual([i["subject"] for i in idx], ["first", "second"])  # numbered by date
-        self.assertTrue((root / "INBOX" / inkmate.INDEX_NAME).is_file())
-        self.assertIn("árvíztűrő", idx[0]["text"])
+        k2, k1 = put(2, "second"), put(1, "first", "Szerződés tervezet")
+        (root / "INBOX" / inkmate.OLD_INDEX).write_text("{}")
+        v = inkmate.Folder(acct, "INBOX")
+        self.assertEqual([i["subject"] for i in v.rows()], ["first", "second"])  # numbered by date
+        self.assertEqual((v.count(), v.num_of(k2), v.at(2)["key"]), (2, 2, k2))
+        self.assertTrue((root / inkmate.INDEX_DB).is_file())
+        self.assertFalse((root / "INBOX" / inkmate.OLD_INDEX).exists())  # the old JSON index is cleaned up
         calls = []
         orig = inkmate.summarize
         inkmate.summarize = lambda p: calls.append(p) or orig(p)
         try:
-            inkmate._index_mem.clear()  # as a new process: from the file, nothing parsed again
-            self.assertEqual(len(inkmate.folder_index(acct, "INBOX")), 2)
-            self.assertEqual(calls, [])
+            self.assertEqual(inkmate.Folder(acct, "INBOX").count(), 2)
+            self.assertEqual(calls, [])  # nothing parsed again
             put(3, "third"); box.remove(k1)
-            self.assertEqual([i["subject"] for i in inkmate.folder_index(acct, "INBOX")], ["second", "third"])
+            self.assertEqual([i["subject"] for i in inkmate.folder_rows(acct, "INBOX")], ["second", "third"])
             self.assertEqual(len(calls), 1)  # only the new mail was parsed
-            (root / "INBOX" / inkmate.INDEX_NAME).write_text("{broken")
-            inkmate._index_mem.clear()
-            self.assertEqual(len(inkmate.folder_index(acct, "INBOX")), 2)  # broken index: rebuilt
+            # search: accent-insensitive prefixes, fields, phrases, NOT, OR, dates
+            q = lambda s: [h["subject"] for h in inkmate.search(s, [acct], limit=0)]
+            self.assertEqual(q("arviz"), ["third", "second"])  # newest first
+            self.assertEqual(q("from:kovacs third"), ["third"])
+            self.assertEqual(q("arvizturo -third"), ["second"])
+            self.assertEqual(q("subject:second OR subject:third"), ["third", "second"])
+            self.assertEqual(q('"body arvizturo third"'), ["third"])
+            self.assertEqual(q("after:2026-09 arviz"), q("arviz"))
+            self.assertEqual(q("before:2000 arviz"), [])
+            self.assertEqual(q("after:2026-10 arviz"), [])
+            self.assertEqual(q("szerzodes"), [])  # the removed mail is gone from the search too
+            hit = inkmate.search("third", [acct])[0]
+            self.assertEqual((hit["num"], hit["account"], hit["folder"]), (2, "x", "INBOX"))
+            self.assertIn("[third]", hit["snippet"])
+            self.assertEqual(q('"unclosed AND ( * :'), [])  # odd input never breaks the query
+            book = inkmate.address_book([acct])
+            self.assertEqual([e["addr"] for e in book], ["ann@example.org"])  # not my own address
+            calls.clear()
             put(4, "fourth")
-            for d in (root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
-                d.chmod(0o555)  # Claude's container: the mail folders are read-only
-            inkmate._index_mem.clear()
-            self.assertEqual(inkmate.folder_index(acct, "INBOX")[-1]["subject"], "fourth")
+            for d in (root, root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
+                d.chmod(0o555)  # Claude's container: mail and index are read-only, and the index lags behind
+            v = inkmate.Folder(acct, "INBOX")
+            self.assertEqual([i["subject"] for i in v.rows()], ["second", "third", "fourth"])
+            self.assertEqual(v.at(3)["subject"], "fourth")
+            self.assertEqual(q("fourth"), ["fourth"])  # a mail not yet in the index is still found
         finally:
             inkmate.summarize = orig
-            for d in (root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
+            for d in (root, root / "INBOX", root / "INBOX" / "new", root / "INBOX" / "cur"):
                 d.chmod(0o755)
+
+    def test_search_command(self):
+        r = run("search", "arvizturo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("alpha INBOX #2", r.stdout)
+        self.assertIn("beta INBOX #1", r.stdout)
+        self.assertIn("found", r.stdout)
+        r = run("search", "--account", "beta", "from:erin")
+        self.assertIn("beta INBOX #2", r.stdout)
+        self.assertNotIn("alpha", r.stdout.split("(")[0])
+        r = run("search", "from:erin", "-views")
+        self.assertNotIn("Views", r.stdout)
+        r = run("search", "before:notadate")
+        self.assertNotEqual(r.returncode, 0)
 
     def test_marks_to_html(self):
         h = inkmate.marks_to_html("a **b** c\nnext line\n\n- x\n- y\n\nhttp://u.test/p). **not bold **")

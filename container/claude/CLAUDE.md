@@ -17,6 +17,11 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 ## Commands (`inkmate`)
 - `account list`: configured accounts (default marked). You cannot add or remove accounts.
 - `list [FOLDER] [-n N] [-a ACCOUNT]` and `show "work INBOX #55"`: read mail. A mail is `<account> <folder> #NUM`.
+- `search WORDS...` [`--account ID`] [`--folder F`] [`-n N`] [`--rank`]: full-text search over all mail, newest first
+  (or best match first with `--rank`). Prints `<account> <folder> #NUM`, date, sender, subject and a snippet; read a hit
+  with `show`. Words match by prefix and ignore accents (`kovacs` finds Kovács); `"exact phrase"`, `-word` (without),
+  `a OR b`, fields `from:` `to:` `cc:` `subject:` `body:`, dates `after:2025-01` `before:2025-03-15`. **Use `search` to
+  find mail instead of paging through `list`/`show`.**
 - `attachments "work INBOX #55"`: unpack attachments, then read them with `pdftotext`, `pandoc`, python-docx/openpyxl.
 - `draft --reply "work INBOX #55" --text-file F [--html-file F] [--attach files/x.pdf] [--all]`
   `draft --forward "work INBOX #55" --to X --text "..."` (carries the original attachments)
