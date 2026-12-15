@@ -113,8 +113,11 @@ Outlook only: shows which permissions (scopes) the stored token has. Prints no t
 ### `sync [ID] [--days N]`
 
 Downloads new mail from all accounts (or one) into `Maildir/<account>/<folder>/` and adds it to the search index.
-Downloading opens folders read-only and fetches with `BODY.PEEK`, so it never marks anything read. Progress is saved,
-so an interrupted first sync continues where it stopped.
+Downloading opens folders read-only and fetches with `BODY.PEEK`, so it never marks anything read. Every downloaded
+mail is recorded at once (`<folder>/.inkmate-uids.journal`), so a sync that is stopped, killed or crashes continues
+where it stopped and never downloads a mail twice. Copies an interrupted download left behind (an unrecorded local mail
+byte-identical to a recorded one in the same folder) are removed locally after each download, and once in every folder.
+`--max-time SECONDS`: stop cleanly after about that long (the viewer uses 720 s; the next sync continues).
 
 Read state: every sync takes the server's read/unread state over (a mail read in Outlook or on the phone shows as read
 here too). A mail you open in the viewer is marked read here at once and on the server in the background; if the

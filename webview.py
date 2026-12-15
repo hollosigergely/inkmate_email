@@ -303,7 +303,8 @@ class Syncer:
     def run_once(self):
         self.st.update(running=True, next=None)
         try:
-            r = subprocess.run([sys.executable, str(CODE / "inkmate.py"), "sync"], cwd=ROOT,
+            # stops by itself after ~12 minutes (saved, continued by the next sync); the timeout is only a backstop
+            r = subprocess.run([sys.executable, str(CODE / "inkmate.py"), "sync", "--max-time", "720"], cwd=ROOT,
                                capture_output=True, text=True, timeout=900)
             ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
         except subprocess.TimeoutExpired:

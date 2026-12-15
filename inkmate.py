@@ -340,22 +340,70 @@ def ensure_dirs():
 # next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
 
 UIDS_FILE, PENDING_FILE, DELETE_FILE = ".inkmate-uids.json", ".seen-pending.json", ".delete-pending.json"
+UIDS_JOURNAL = ".inkmate-uids.journal"  # "uidvalidity key uid" per downloaded mail, written at once (see sync_account)
 TRASH_NAMES = ("Deleted Items", "Trash", "[Gmail]/Trash", "INBOX.Trash", "Deleted Messages", "Deleted")
 
 
 def _uid_map(acct, local):
-    """{"uidvalidity": v, "map": {maildir key: server UID}} of one folder (written by sync)."""
+    """{"uidvalidity": v, "map": {maildir key: server UID}} of one folder (written by sync), with the journal of mails
+    downloaded since it was last saved (a sync that was stopped midway lost nothing)."""
     try:
-        return json.loads((acct.dir / local / UIDS_FILE).read_text())
+        m = json.loads((acct.dir / local / UIDS_FILE).read_text())
     except (OSError, ValueError):
-        return {"uidvalidity": None, "map": {}}
+        m = {"uidvalidity": None, "map": {}}
+    try:
+        lines = (acct.dir / local / UIDS_JOURNAL).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) != 3 or not parts[2].isdigit():
+            continue  # a line cut short by a kill
+        v, key, uid = parts
+        if m.get("uidvalidity") in (None, v):
+            if m.get("uidvalidity") is None:
+                m = {"uidvalidity": v, "map": {}}
+            m["map"][key] = int(uid)
+    return m
 
 
-def _save_uid_map(acct, local, m):
+def _save_uid_map(acct, local, m, clear_journal=False):
+    """Write the map; clear_journal: the map holds everything the journal had (only the sync that writes it)."""
     p = acct.dir / local / UIDS_FILE
     tmp = p.with_name(f".{UIDS_FILE}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(m))
     os.replace(tmp, p)
+    if clear_journal:
+        (acct.dir / local / UIDS_JOURNAL).unlink(missing_ok=True)
+
+
+def _drop_duplicates(acct, local, umap):
+    """Remove local mails that are byte-identical copies of another mail of the same folder that is linked to the server,
+    while they themselves are not (left by a download that was stopped before it was recorded). Local files only;
+    nothing on the server. Returns how many were removed."""
+    linked = umap["map"]
+    entries = maildir_entries(acct.dir / local)
+    loose = [(k, p) for k, p, _ in entries if k not in linked]
+    if not loose:
+        return 0
+    size = lambda p: p.stat().st_size if p.exists() else -1
+    by_size = {}
+    want = {size(p) for _, p in loose}
+    for k, p, _ in entries:
+        if k in linked:
+            s = size(p)
+            if s in want:
+                by_size.setdefault(s, []).append(p)
+    removed = 0
+    for k, p in loose:
+        twins = by_size.get(size(p), [])
+        if not twins:
+            continue
+        data = p.read_bytes()
+        if any(t.read_bytes() == data for t in twins):
+            p.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 @contextlib.contextmanager
@@ -609,7 +657,11 @@ def _pull_seen(M, acct, local, umap):
     return changed
 
 
-def sync_account(acct, days):
+class SyncTimeUp(Exception):
+    """The sync's time budget is used up: everything so far is saved, the next sync continues."""
+
+
+def sync_account(acct, days, deadline=None):
     M = imap_open(acct)
     state_file = acct.dir / ".state.json"
     acct.dir.mkdir(parents=True, exist_ok=True)
@@ -647,30 +699,58 @@ def sync_account(acct, days):
             _, data = M.uid("SEARCH", None, "SINCE", f"{t.tm_mday}-{MONTHS[t.tm_mon - 1]}-{t.tm_year}")
         else:
             _, data = M.uid("SEARCH", None, "ALL")
-        uids = sorted(int(u) for u in data[0].split() if int(u) > st["last_uid"])
         box = mailbox.Maildir(acct.dir / local, create=True)
         umap = _uid_map(acct, local)
         if umap.get("uidvalidity") != uidv:
             umap = {"uidvalidity": uidv, "map": {}}
-        for i, uid in enumerate(uids, 1):
-            _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")  # PEEK: does not mark as read
-            part = next(p for p in resp if isinstance(p, tuple))
-            msg = mailbox.MaildirMessage(part[1])
-            if b"\\Seen" in imaplib.ParseFlags(part[0]):
-                msg.set_subdir("cur")
-                msg.add_flag("S")
-            umap["map"][box.add(msg)] = uid
-            st["last_uid"] = uid
-            state[folder] = st
-            if i % 50 == 0:
-                save()
-                _save_uid_map(acct, local, umap)
-                index_update(acct, local)  # keep the index (and Claude's view) current during a long sync
-                print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
+            (acct.dir / local / UIDS_JOURNAL).unlink(missing_ok=True)
+        have = set(umap["map"].values())  # already here (also those a stopped sync got after its last save)
+        uids = sorted(int(u) for u in data[0].split() if int(u) > st["last_uid"] and int(u) not in have)
+        new = 0
+        time_up = False
+        with open(acct.dir / local / UIDS_JOURNAL, "a") as journal:
+            for i, uid in enumerate(uids, 1):
+                if deadline and time.monotonic() > deadline:
+                    time_up = True
+                    break
+                _, resp = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")  # PEEK: does not mark as read
+                part = next(p for p in resp if isinstance(p, tuple))
+                msg = mailbox.MaildirMessage(part[1])
+                if b"\\Seen" in imaplib.ParseFlags(part[0]):
+                    msg.set_subdir("cur")
+                    msg.add_flag("S")
+                key = box.add(msg)
+                journal.write(f"{uidv} {key} {uid}\n")  # at once: a kill right after this loses nothing
+                journal.flush()
+                umap["map"][key] = uid
+                new += 1
+                st["last_uid"] = max(st["last_uid"], uid)
+                state[folder] = st
+                if i % 50 == 0:
+                    save()
+                    _save_uid_map(acct, local, umap)
+                    journal.seek(0)
+                    journal.truncate()  # emptied, not deleted: this open file stays the journal
+                    index_update(acct, local)  # keep the index (and Claude's view) current during a long sync
+                    print(f"{acct.id}/{folder}: {i}/{len(uids)}", flush=True)
         state[folder] = st
         save()
-        if uids:
+        _save_uid_map(acct, local, umap, clear_journal=True)
+        # copies left by a download that was stopped before it was recorded (older versions): after every download,
+        # and once in every folder
+        dropped = 0
+        if new or not umap.get("dedup1"):
+            dropped = _drop_duplicates(acct, local, umap)
+            umap["dedup1"] = True
+            _save_uid_map(acct, local, umap)
+            if dropped:
+                print(f"{acct.id}/{folder}: removed {dropped} duplicate local copies")
+        if new or dropped:
             index_update(acct, local)  # index the new mails now, so `show`/`list`/`search` (and Claude) need not
+        if time_up:
+            print(f"{acct.id}/{folder}: {new} new, the rest at the next sync (time budget used up)", flush=True)
+            M.logout()
+            raise SyncTimeUp()
         if not umap.get("backfilled"):  # once per folder: mails downloaded before UIDs were recorded
             found = _backfill_uids(M, acct, folder, local, umap)
             umap["backfilled"] = True
@@ -678,7 +758,7 @@ def sync_account(acct, days):
                 print(f"{acct.id}/{folder}: linked {found} earlier mails to the server")
         _save_uid_map(acct, local, umap)
         changed = _pull_seen(M, acct, local, umap)
-        print(f"{acct.id}/{folder}: {len(uids)} new" + (f", {changed} read/unread changed" if changed else ""))
+        print(f"{acct.id}/{folder}: {new} new" + (f", {changed} read/unread changed" if changed else ""))
         if changed:
             index_update(acct, local)
     M.logout()
@@ -696,9 +776,13 @@ def sync(args):
     want = args.acct or args.account
     accs = [get_account(want)] if want else list(accounts().values())
     failed = 0
+    deadline = time.monotonic() + args.max_time if getattr(args, "max_time", None) else None
     for acct in accs:
         try:
-            sync_account(acct, args.days)
+            sync_account(acct, args.days, deadline)
+        except SyncTimeUp:
+            print("Time budget used up; the next sync continues where this one stopped.")
+            break
         except SystemExit as e:  # e.g. missing login: report, continue with the other accounts
             print(f"{acct.id}: {e}")
             failed += 1
@@ -2299,6 +2383,8 @@ def build_parser():
     s = add("sync", sync)
     s.add_argument("acct", nargs="?", help="only this account (default: all)")
     s.add_argument("--days", type=int, help="first sync only: download just the last N days")
+    s.add_argument("--max-time", type=int, metavar="SECONDS",
+                   help="stop cleanly after about this long (everything saved; the next sync continues)")
     s = add("send", send)
     s.add_argument("file")
     add("scopes", scopes)

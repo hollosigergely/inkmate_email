@@ -908,6 +908,80 @@ class T(unittest.TestCase):
         self.assertIn("disabled", r.stderr)
         self.assertEqual(len(inkmate.folder_rows(inkmate.get_account("alpha"), "INBOX")), 2)
 
+    def test_sync_stopped_midway_no_duplicates(self):  # killed, timed out, or copies left by older versions
+        def raw(n):
+            m = EmailMessage(); m["From"] = f"Q{n} <q{n}@example.org>"; m["Subject"] = f"s {n}"
+            m["Message-ID"] = f"<s{n}@x>"; m["Date"] = email.utils.formatdate(1796000000 + n * 1000)
+            m.set_content(f"body {n}")
+            return m.as_bytes()
+
+        class Killed(BaseException): pass
+
+        class FakeIMAP:
+            def __init__(s, n): s.msgs, s.fetched, s.kill_at = {u: raw(u) for u in range(1, n + 1)}, [], None
+            def select(s, box, readonly=False): return "OK", [b"1"]
+            def response(s, name): return name, [b"9"]
+            def logout(s): pass
+            def uid(s, cmd, *a):
+                if cmd == "SEARCH":
+                    lo = int(a[1].split()[1].split(":")[0]) if a[1].startswith("UID") else 1
+                    return "OK", [" ".join(str(u) for u in s.msgs if u >= lo).encode()]
+                if cmd == "FETCH" and "BODY.PEEK[]" in a[1]:
+                    u = int(a[0])
+                    if u == s.kill_at: raise Killed()  # the process dies (SIGKILL: no cleanup runs)
+                    s.fetched.append(u); body = s.msgs[u]
+                    return "OK", [(f"1 (UID {u} FLAGS () BODY[] {{{len(body)}}}".encode(), body), b")"]
+                if cmd == "FETCH" and "HEADER.FIELDS" in a[1]: return "OK", [b")"]
+                if cmd == "FETCH" and "FLAGS" in a[1]:
+                    return "OK", [f"{u} (UID {u} FLAGS ())".encode() for u in s.msgs]
+                raise AssertionError((cmd, a))
+
+        acct = inkmate.Account("sigma", {"provider": "imap", "address": "sigma@example.test", "imap_host": "i.test",
+                                         "smtp_host": "s.test", "folders": ["INBOX"]})
+        subjects = lambda: sorted(r["subject"] for r in inkmate.folder_rows(acct, "INBOX"))
+        orig = inkmate.imap_open
+        try:
+            fake = FakeIMAP(80); fake.kill_at = 71  # dies 20 mails after the save at 50
+            inkmate.imap_open = lambda a: fake
+            with self.assertRaises(Killed):
+                inkmate.sync_account(acct, None)
+            self.assertEqual(len(inkmate.maildir_entries(acct.dir / "INBOX")), 70)
+            fake.kill_at = None; fake.fetched.clear()
+            inkmate.sync_account(acct, None)
+            self.assertEqual(fake.fetched, list(range(71, 81)))  # 51..70 were not downloaded again
+            self.assertEqual(len(subjects()), 80)
+            self.assertEqual(len(set(subjects())), 80)
+            m = inkmate._uid_map(acct, "INBOX")["map"]
+            self.assertEqual(sorted(m.values()), list(range(1, 81)))
+            self.assertFalse((acct.dir / "INBOX" / inkmate.UIDS_JOURNAL).exists())
+            # time budget: stops cleanly, saved; the next run continues
+            for u in range(81, 91): fake.msgs[u] = raw(u)
+            fake.fetched.clear()
+            with self.assertRaises(inkmate.SyncTimeUp):
+                inkmate.sync_account(acct, None, deadline=time.monotonic() - 1)
+            self.assertEqual(fake.fetched, [])
+            inkmate.sync_account(acct, None, deadline=time.monotonic() + 60)
+            self.assertEqual(fake.fetched, list(range(81, 91)))
+            self.assertEqual(len(subjects()), 90)
+            # copies an older version left behind: an unlinked byte-identical twin of a linked mail is removed at the
+            # next download; an unlinked mail that is NOT identical stays
+            k5 = next(k for k, u in inkmate._uid_map(acct, "INBOX")["map"].items() if u == 5)
+            p5 = next(p for k, p, _ in inkmate.maildir_entries(acct.dir / "INBOX") if k == k5)
+            twin = acct.dir / "INBOX" / "cur" / "1700000000.twin.host:2,"
+            twin.write_bytes(p5.read_bytes())
+            other = acct.dir / "INBOX" / "cur" / "1700000001.other.host:2,"
+            other.write_bytes(p5.read_bytes().replace(b"body 5", b"body X"))
+            inkmate.index_update(acct, "INBOX")
+            self.assertEqual(subjects().count("s 5"), 3)
+            fake.msgs[91] = raw(91)
+            inkmate.sync_account(acct, None)
+            self.assertFalse(twin.exists())
+            self.assertTrue(other.exists())
+            self.assertEqual(subjects().count("s 5"), 2)
+            self.assertEqual(len(subjects()), 92)
+        finally:
+            inkmate.imap_open = orig
+
     def test_delete_endpoint(self):
         port = 8048
         cfg = R / "config/accounts/omega.json"
