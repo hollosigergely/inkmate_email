@@ -36,13 +36,6 @@ run --rm mail inkmate account add ...` if the stack is not running. The new acco
 the mail container's firewall learns the new hosts within about 20 seconds, no restart.
 Manage with `inkmate account list|remove ID [--purge]|default ID`, sign in again with `inkmate login ID`.
 
-Optional one-time import of host data (host mode used `./data`):
-```
-./stack-import.sh --drafts --sent     # COPIES ./data/Maildir/*, ./data/config (accounts, not secrets), drafts, sent into the volumes
-docker compose exec mail inkmate login <account>     # secrets are never copied: sign in again
-```
-`stack-import.sh` mounts the host folders read-only and refuses non-empty destinations unless `--force`.
-
 ## Claude sign-in (once)
 
 Run `claude setup-token` somewhere (uses your subscription), then
@@ -99,9 +92,7 @@ docker compose down -v                                     # ALSO deletes ALL vo
 ./stack-backup.sh --with-secrets                           # also the login volumes: the archive then CONTAINS PASSWORDS/TOKENS
 docker compose stop && ./stack-restore.sh backups/<file>.tar.gz [--force]    # refuses non-empty volumes without --force
 ```
-**Host mode** works without Docker: `./inkmate.py account add ...`, `serve`, `list`, `show`, `sync`, `draft`, `check`, `send`,
-with data in `./data` (git-ignored) and tokens in the system keyring (service `inkmate`). Do not sync the same mailbox from
-host and container at once.
+Inkmate runs only as this stack (there is no host mode any more): every command is `inkmate ...` in a container.
 
 ## Notes
 

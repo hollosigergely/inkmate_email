@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 """Inkmate: multi-account mail helper (Outlook / Microsoft 365 via OAuth2, Gmail and other IMAP via password).
 
-  ./inkmate.py account add outlook|gmail|imap add an account (prompts; --non-interactive with flags)
-  ./inkmate.py account list|remove|default    manage accounts
-  ./inkmate.py login [ACCOUNT]               one-time sign-in (device code, or password prompt)
-  ./inkmate.py sync [ACCOUNT] [--days N]     download-only IMAP sync into ./Maildir/<account>/ (all accounts by default)
-  ./inkmate.py list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
-  ./inkmate.py show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
-  ./inkmate.py attachments "work INBOX #55"   unpack its attachments into ./attachments/work/INBOX/<key>/
-  ./inkmate.py draft ...                     build a reply/forward/new draft (.eml + .preview.html) in ./drafts
-  ./inkmate.py check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
-  ./inkmate.py send drafts/x.eml             send one draft (only after the user's explicit approval!)
-  ./inkmate.py serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
+  inkmate account add outlook|gmail|imap add an account (prompts; --non-interactive with flags)
+  inkmate account list|remove|default    manage accounts
+  inkmate login [ACCOUNT]               one-time sign-in (device code, or password prompt)
+  inkmate sync [ACCOUNT] [--days N]     download-only IMAP sync into Maildir/<account>/ (all accounts by default)
+  inkmate list [FOLDER] [-n N]          list the newest mails of a local folder (default INBOX)
+  inkmate show NUM [FOLDER]             read one mail as text   (or: show "work INBOX #55")
+  inkmate attachments "work INBOX #55"   unpack its attachments into attachments/work/INBOX/<key>/
+  inkmate draft ...                     build a reply/forward/new draft (.eml + .preview.html) in drafts/
+  inkmate check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
+  inkmate send drafts/x.eml             send one draft (the user's own command; Claude never runs it)
+  inkmate serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
 
 Every command takes --account/-a ID (default: the only account, or settings.json "default_account").
 A mail is referred to as "<account> <folder> #NUM", e.g. "work INBOX #55".
-Data (mail, drafts, config) lives in ./data (or $INKMATE_ROOT). Secrets: host mode keeps them in the system keyring
-(secret-tool, service "inkmate"); with INKMATE_SECRETS_DIR set
-(container mode) they are files, mode 600, in that directory. They are never printed.
+Inkmate runs in its Docker stack (docker-compose.yml): the commands above are `inkmate ...` inside the containers.
+Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers). Secrets (tokens, passwords) are files,
+mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, shutil, smtplib, ssl, subprocess, sys, threading, time, unicodedata
+import os, re, shutil, smtplib, ssl, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -134,35 +134,33 @@ def _secret_path(acct):
 
 
 def secret_get(acct):
-    if os.environ.get("INKMATE_SECRETS_DIR"):
-        p = _secret_path(acct)
-        return p.read_text().strip() if p.exists() else None
-    try:
-        r = subprocess.run(["secret-tool", "lookup", "service", "inkmate", "user", acct.address], capture_output=True)
-    except FileNotFoundError:  # no keyring tool (e.g. the Claude container)
+    """None where there is no secrets folder (the Claude container never has one)."""
+    if not os.environ.get("INKMATE_SECRETS_DIR"):
         return None
-    return r.stdout.decode().strip() if r.returncode == 0 and r.stdout else None
+    p = _secret_path(acct)
+    return p.read_text().strip() if p.exists() else None
+
+
+def _secrets_dir_or_exit():
+    if not os.environ.get("INKMATE_SECRETS_DIR"):
+        sys.exit("Sign-in happens in Inkmate's mail container: docker compose exec mail inkmate login <account> "
+                 "(no secrets folder here, INKMATE_SECRETS_DIR is not set)")
 
 
 def secret_set(acct, value):
-    if os.environ.get("INKMATE_SECRETS_DIR"):
-        p = _secret_path(acct)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(value)
-        os.replace(tmp, p)
-        return
-    subprocess.run(["secret-tool", "store", f"--label=Mail account {acct.id} ({acct.provider})",
-                    "service", "inkmate", "user", acct.address], input=value.encode(), check=True)
+    _secrets_dir_or_exit()
+    p = _secret_path(acct)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(value)
+    os.replace(tmp, p)
 
 
 def secret_delete(acct):
     if os.environ.get("INKMATE_SECRETS_DIR"):
         _secret_path(acct).unlink(missing_ok=True)
-    else:
-        subprocess.run(["secret-tool", "clear", "service", "inkmate", "user", acct.address], capture_output=True)
 
 
 def need_secret(acct):
@@ -228,6 +226,7 @@ def xoauth2(acct, token):
 
 def login(args):
     refuse_if_claude_role("login")
+    _secrets_dir_or_exit()  # before any prompt or device code
     acct = get_account(args.acct or args.account)
     if acct.kind == "oauth":
         login_oauth(acct)
@@ -236,8 +235,7 @@ def login(args):
         if not pw:
             sys.exit("Empty password, nothing saved")
         secret_set(acct, pw.replace(" ", "") if acct.provider == "gmail" else pw)
-    print(f"Logged in {acct.id} ({acct.address}); secret stored "
-          f"{'in ' + os.environ['INKMATE_SECRETS_DIR'] if os.environ.get('INKMATE_SECRETS_DIR') else 'in the keyring'}.")
+    print(f"Logged in {acct.id} ({acct.address}); secret stored in {os.environ['INKMATE_SECRETS_DIR']}.")
 
 
 # ---------- server connections ----------
@@ -909,7 +907,7 @@ def draft_cmd(args):
         head + (html_doc or f'<pre style="font:14px/1.5 system-ui;white-space:pre-wrap;padding:12px">{escape(plain)}</pre>')).encode())
     print(f"Draft {'updated' if args.update else 'written'}: {target}")
     print(f"Preview:       {drafts / (name + '.preview.html')}")
-    print(f"Next: ./inkmate.py check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
+    print(f"Next: inkmate check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
 
 
 # ---------- editing a draft (the viewer's editor; same code path as `draft --update`) ----------

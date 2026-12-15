@@ -503,6 +503,34 @@ class T(unittest.TestCase):
         saved = inkmate.addr_list('"Doe, J" <j@x.test>, Kovács Anna <anna@x.test>, ', "To")  # what the editor saves
         self.assertEqual([a for _, a in email.utils.getaddresses(saved)], ["j@x.test", "anna@x.test"])
 
+    def test_secrets_only_in_the_mail_container(self):  # no keyring, no host mode: secrets are files in INKMATE_SECRETS_DIR
+        acct = inkmate.accounts()["alpha"]
+        env = {k: v for k, v in os.environ.items() if k != "INKMATE_SECRETS_DIR"}
+        r = subprocess.run([sys.executable, str(HERE / "inkmate.py"), "login", "alpha"], capture_output=True, text=True,
+                           input="", env={**env, "INKMATE_ROOT": TMP})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("docker compose exec mail inkmate login", r.stderr)
+        old = os.environ.pop("INKMATE_SECRETS_DIR", None)
+        try:
+            self.assertIsNone(inkmate.secret_get(acct))  # e.g. the Claude container: no secrets at all
+            with self.assertRaises(SystemExit):
+                inkmate.secret_set(acct, "x")
+        finally:
+            if old is not None:
+                os.environ["INKMATE_SECRETS_DIR"] = old
+        d = Path(tempfile.mkdtemp())
+        os.environ["INKMATE_SECRETS_DIR"] = str(d)
+        try:
+            inkmate.secret_set(acct, "tok")
+            self.assertEqual((inkmate.secret_get(acct), oct((d / "alpha.secret").stat().st_mode & 0o777)), ("tok", "0o600"))
+            inkmate.secret_delete(acct)
+            self.assertIsNone(inkmate.secret_get(acct))
+        finally:
+            if old is None:
+                os.environ.pop("INKMATE_SECRETS_DIR", None)
+            else:
+                os.environ["INKMATE_SECRETS_DIR"] = old
+
     def test_folder_index(self):  # each mail parsed once; new/removed mails picked up; read-only folders still work
         import types
         root = Path(tempfile.mkdtemp())

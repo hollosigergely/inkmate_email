@@ -268,3 +268,10 @@ Design preferences (the user's taste; keep when changing the UI):
 - A quiet animated background (drifting envelopes, never distracting, paused in hidden tabs, off for reduced motion;
   no on/off switch).
 - Movable dividers; the terminal pane can sit at the side or the bottom. Ink-drop favicon and app icon.
+
+### Follow-up: Docker stack only, no host mode (2026-12-15)
+The user runs Inkmate only as the Docker stack, so host mode was removed: no keyring code (`secret-tool`); secrets are only
+files in `$INKMATE_SECRETS_DIR` (the mail container's `/secrets`), and `login` refuses where it is not set (the Claude
+container and the host). `stack-import.sh` (copied host-mode `./data` into the volumes) is gone. The approval rule now has
+one way only: the viewer's **Approve & send**; Claude never runs `inkmate send`, also not via `docker compose exec`.
+Older notes above that mention the keyring, `./data` or "host mode" describe the past.

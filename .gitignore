@@ -11,7 +11,7 @@ backups/
 Maildir.bak*/
 config.bak*/
 
-# Secrets (host mode keeps tokens in the system keyring; this is a safety net)
+# Secrets live only in the stack's secrets volume; this is a safety net
 *.token
 .env
 .env.*

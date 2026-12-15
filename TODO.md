@@ -9,4 +9,4 @@
   - the host's keyring (Secret Service over D-Bus), with its socket passed into the mail container
   - an encrypted store in the volume, unlocked with a passphrase at container start
   - Docker/Compose secrets
-  Host mode already uses the system keyring (`secret-tool`).
+  (The old host mode used the system keyring through `secret-tool`; host mode was removed on 2026-12-15.)

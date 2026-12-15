@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local web viewer for the downloaded mail of all accounts. Start it with ./inkmate.py serve.
+"""Local web viewer for the downloaded mail of all accounts. Started by the mail container (`inkmate serve`).
 
 - Binds 127.0.0.1 by default (0.0.0.0 only inside the container, where compose publishes it on
   127.0.0.1) and accepts only the allowed Host headers (DNS-rebinding protection).
@@ -296,7 +296,7 @@ class Syncer:
         except Exception as e:
             ok, out = False, str(e)
         if not ok and "login" in out.lower():
-            out += "\n-> sign in: docker compose run --rm mail login <account>  (or ./inkmate.py login <account>)"
+            out += "\n-> sign in: docker compose exec mail inkmate login <account>"
         self.st.update(running=False, last=time.time(), ok=ok, msg=out[-600:])
         print(time.strftime("%H:%M:%S"), "sync", "ok" if ok else "FAILED", "|",
               out.replace("\n", "; ")[:300], flush=True)

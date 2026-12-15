@@ -3,8 +3,8 @@
 Inkmate downloads your mail (read-only IMAP) from several accounts, shows it in a local web viewer, and lets an AI
 assistant (Claude) read it and write reply drafts with attachments. **Nothing is sent without your approval**: you read the
 draft summary in the viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you
-saw. Claude in the Docker stack cannot send at all; on the host it may run `send` only after you said yes in chat to that
-exact draft. No account is built in; you add your own.
+saw. Claude never sends: in its container it cannot, and it never runs the send command for you. No account is built in;
+you add your own.
 
 - Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
 - Viewer: all accounts and "All inboxes", search, sync every 2 minutes, **New mail**, Reply / Reply all / Forward on every
@@ -13,30 +13,22 @@ exact draft. No account is built in; you add your own.
   **Delete**). Claude's concurrent changes are detected and you choose whose version to keep. Drafts are plain text
   unless you ask Claude for a styled HTML mail.
 - Stays fast with thousands of mails (a small index per folder; the mail list draws only the visible rows).
-- Python standard library only on the host. Optional Docker stack: mail container (sync, viewer, send, secrets) + Claude
-  container (terminal in the viewer; no secrets, no send, network only to Anthropic).
-- Data (mail, drafts, accounts) stays on your machine: `./data` (git-ignored) in host mode, Docker volumes in the stack.
+- Runs as a Docker stack of two containers: `mail` (sync, viewer, send, secrets) and `claude` (Claude Code in a terminal
+  in the viewer; no secrets, no send, network only to Anthropic). Python standard library only, no host install.
+- Data (mail, drafts, accounts) stays on your machine, in Docker volumes; tokens and passwords are files (mode 600) in a
+  volume only the `mail` container mounts.
 
-## Quick start, host mode
-
-```
-./inkmate.py account add outlook      # or gmail / imap; asks for id, address, signature, and for Outlook tenant + client ID
-./inkmate.py sync
-./inkmate.py serve                    # http://localhost:8025
-./inkmate.py list ; ./inkmate.py show "work INBOX #55"
-```
-Outlook needs your own Entra app registration (public client, device-code flow, delegated `IMAP.AccessAsUser.All` and
-`SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application (client) ID. Everything has a flag
-for scripts: `./inkmate.py account add --help`. Tokens go to the system keyring (`secret-tool`, service `inkmate`).
-
-## Quick start, Docker stack
+## Quick start
 
 ```
 docker compose build && docker compose up -d
 docker compose exec mail inkmate account add outlook      # no rebuild needed for new accounts
 docker compose run --rm claude set-token                  # after `claude setup-token`, for the Claude pane
 ```
-Open http://localhost:8025. Details, import/backup/restore and the security model: [docs/STACK.md](docs/STACK.md).
+Open http://localhost:8025. Outlook needs your own Entra app registration (public client, device-code flow, delegated
+`IMAP.AccessAsUser.All` and `SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application
+(client) ID. Everything has a flag for scripts: `docker compose exec mail inkmate account add --help`.
+Details, backup/restore and the security model: [docs/STACK.md](docs/STACK.md).
 
 ### Use a folder of your own as `files/` (optional)
 
