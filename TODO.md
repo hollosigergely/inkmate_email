@@ -30,3 +30,11 @@
   delivery dispute". Only after the items above.
 - **Stable mail references.** `#NUM` shifts when older mail is downloaded later; a reference from the Message-ID (or
   the index row) would not.
+- **Claude filters the viewer's list ("Claude's search" / "Claude's list").** Claude runs e.g.
+  `inkmate search "from:anna szerződés" --show`, or names an explicit list of mails it picked by reading them
+  ("needs a reply": `work INBOX #55`, `gmail INBOX #8812`), with a short label. Communication **over a file** in the
+  shared rw volume (e.g. `views/claude.json`: query or references + label, never mail content), like drafts; no network
+  path from Claude to the mail container (the viewer has no login and has `/api/send`). The viewer notices the change
+  (it already polls) and runs the query itself. It shows a "Claude's search" entry in the left list (label, count,
+  highlight when changed; ✕ clears it) and never switches my current view by itself. The label is plain text; a bad
+  file is ignored. A separate endpoint (own port, firewall-limited) only if Claude ever needs to drive the viewer live.
