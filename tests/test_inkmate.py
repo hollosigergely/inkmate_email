@@ -64,6 +64,7 @@ class FakeSMTP:
 
 
 inkmate.smtp_open = lambda acct: FakeSMTP(acct)
+webview.PushWatch.loop = lambda self: None  # the viewers started by the tests never connect to a mail server (PushTests)
 
 
 def run(*args):
@@ -1296,6 +1297,197 @@ class T(unittest.TestCase):
         self.assertIn("**not bold **", h)
         self.assertNotIn("<", inkmate.marks_to_html("<img src=x onerror=1>").replace("<p", "").replace("</p>", "").replace("<br>", ""))
         self.assertNotIn("<a ", inkmate.marks_to_html("[x](javascript:alert(1))"))  # only bare http(s) URLs become links
+
+
+class FakeIdleServer:
+    """A tiny IMAP server on a real socket: LOGIN, CAPABILITY, EXAMINE/SELECT, NOOP, IDLE/DONE, LOGOUT. `send(line)`
+    pushes an untagged line to the client while it idles; `noop_lines` are answered to the next NOOP."""
+
+    def __init__(self, idle=True):
+        import socketserver
+        self.idle, self.log, self.noop_lines, self.conns = idle, [], [], []
+        srv = self
+
+        class H(socketserver.StreamRequestHandler):
+            def handle(self):
+                try:
+                    self.serve()
+                except OSError:  # the client went away (the tests drop connections on purpose)
+                    pass
+
+            def serve(self):
+                srv.conns.append(self)
+                caps = "IMAP4rev1 IDLE" if srv.idle else "IMAP4rev1"
+                self.wfile.write(f"* OK [CAPABILITY {caps}] fake ready\r\n".encode())
+                while True:
+                    ln = self.rfile.readline()
+                    if not ln:
+                        return
+                    parts = ln.decode().rstrip("\r\n").split(" ", 2)
+                    if len(parts) < 2:
+                        continue
+                    tag, cmd = parts[0], parts[1].upper()
+                    srv.log.append(cmd)
+                    out = []
+                    if cmd == "CAPABILITY":
+                        out.append(f"* CAPABILITY {caps}")
+                    elif cmd in ("EXAMINE", "SELECT"):
+                        out += ["* 4 EXISTS", "* 0 RECENT", "* OK [UIDVALIDITY 1] ok"]
+                        out.append(f"{tag} OK [{'READ-ONLY' if cmd == 'EXAMINE' else 'READ-WRITE'}] done")
+                        self.wfile.write(("\r\n".join(out) + "\r\n").encode())
+                        continue
+                    elif cmd == "NOOP":
+                        out += srv.noop_lines
+                        srv.noop_lines = []
+                    elif cmd == "IDLE" and srv.idle:
+                        self.wfile.write(b"+ idling\r\n")
+                        done = self.rfile.readline()
+                        srv.log.append(done.decode().strip())
+                        self.wfile.write(f"{tag} OK IDLE terminated\r\n".encode())
+                        continue
+                    elif cmd == "LOGOUT":
+                        self.wfile.write(f"* BYE bye\r\n{tag} OK done\r\n".encode())
+                        return
+                    self.wfile.write(("".join(x + "\r\n" for x in out) + f"{tag} OK done\r\n").encode())
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def send(self, line):
+        self.conns[-1].wfile.write(line.encode() + b"\r\n")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class PushTests(unittest.TestCase):
+    """Push (IMAP IDLE on INBOX): inkmate.watch_inbox, and the viewer's Syncer and PushWatch."""
+
+    def setUp(self):
+        self.orig = inkmate.imap_open
+        self.acct = inkmate.accounts()["alpha"]
+
+    def tearDown(self):
+        inkmate.imap_open = self.orig
+
+    def start(self, srv, **kw):
+        import imaplib
+
+        def opener(acct):
+            M = imaplib.IMAP4("127.0.0.1", srv.port, timeout=10)
+            M.login("u", "p")
+            return M
+        inkmate.imap_open = opener
+        self.calls, self.states, self.err, stop = [], [], [], threading.Event()
+
+        def run():
+            try:
+                inkmate.watch_inbox(self.acct, lambda: self.calls.append(time.monotonic()), stop,
+                                    lambda mode, msg: self.states.append(mode), **kw)
+            except Exception as e:
+                self.err.append(e)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t, stop
+
+    def wait(self, cond, secs=5):
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_idle(self):
+        srv = FakeIdleServer()
+        t, stop = self.start(srv, round_secs=1.0, debounce=0.2)
+        self.assertTrue(self.wait(lambda: "IDLE" in srv.log), srv.log)
+        self.assertEqual(self.states, ["idle"])
+        self.assertIn("EXAMINE", srv.log)  # INBOX opened read-only
+        srv.send("* OK Still here")  # a keepalive is no change
+        time.sleep(0.4)
+        self.assertEqual(self.calls, [])
+        srv.send("* 5 EXISTS")  # a new mail ...
+        srv.send("* 1 RECENT")
+        srv.send("* 5 FETCH (FLAGS ())")  # ... and its flags: one call for all three
+        self.assertTrue(self.wait(lambda: len(self.calls) == 1))
+        time.sleep(0.4)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.wait(lambda: srv.log.count("IDLE") >= 2, 4), srv.log)  # the round is renewed
+        self.assertIn("DONE", srv.log)
+        srv.send("* 3 EXPUNGE")  # removed elsewhere
+        self.assertTrue(self.wait(lambda: len(self.calls) == 2))
+        stop.set()
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.err, [])
+        self.assertFalse({"STORE", "SELECT", "COPY", "MOVE", "EXPUNGE", "APPEND"} & set(srv.log), srv.log)  # changes nothing
+        srv.close()
+
+    def test_bye_and_closed_connection_raise(self):
+        srv = FakeIdleServer()
+        t, stop = self.start(srv, round_secs=30)
+        self.assertTrue(self.wait(lambda: "IDLE" in srv.log))
+        srv.send("* BYE server shutting down")
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertIsInstance(self.err[0], inkmate.PushLost)
+        srv2 = FakeIdleServer()
+        t, stop = self.start(srv2, round_secs=30)
+        self.assertTrue(self.wait(lambda: "IDLE" in srv2.log))
+        srv2.conns[-1].connection.shutdown(2)  # the network drops
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(self.err and isinstance(self.err[0], (inkmate.PushLost, OSError)), self.err)
+        srv.close(); srv2.close()
+
+    def test_poll_without_idle(self):
+        srv = FakeIdleServer(idle=False)
+        t, stop = self.start(srv, poll_secs=0.2)
+        self.assertTrue(self.wait(lambda: self.states == ["poll"]))
+        self.assertTrue(self.wait(lambda: srv.log.count("NOOP") >= 2))
+        self.assertEqual(self.calls, [])
+        srv.noop_lines = ["* 6 EXISTS"]
+        self.assertTrue(self.wait(lambda: len(self.calls) == 1))
+        stop.set()
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("IDLE", srv.log)
+        srv.close()
+
+    def test_syncer_schedule(self):
+        s = webview.Syncer(100)
+        runs = []
+        s.run_once = lambda account=None: runs.append(account)
+        threading.Thread(target=s.loop, daemon=True).start()
+        self.assertTrue(self.wait(lambda: runs == [None]))  # a full sync at start
+        s.request("alpha")
+        self.assertTrue(self.wait(lambda: runs == [None, "alpha"]))  # push: that account only
+        self.assertGreater(s.st["next"], time.time() + 90)  # the full sync stays due in ~100s
+        s.request()  # Sync button: full
+        self.assertTrue(self.wait(lambda: runs == [None, "alpha", None]))
+        s.request("alpha"); s.request("beta")  # several accounts at once: one full sync
+        self.assertTrue(self.wait(lambda: len(runs) == 4))
+        time.sleep(0.2)
+        self.assertEqual(runs[3:], [None])
+
+    def test_pushwatch_resyncs_after_reconnect(self):
+        s = webview.Syncer(100)
+        asked = []
+        s.request = lambda account=None: asked.append(account)
+        pw, stop = webview.PushWatch(s), threading.Event()
+        pw.running["alpha"] = (pw.settings(self.acct), stop)
+        pw.set_state(self.acct, stop, "idle")
+        self.assertEqual(asked, [])  # the first connect: the start's full sync covers it
+        pw.set_state(self.acct, stop, "down", "network")
+        pw.set_state(self.acct, stop, "idle")
+        self.assertEqual(asked, ["alpha"])  # back after a drop: sync what came meanwhile
+        self.assertEqual(s.st["push"]["alpha"]["mode"], "idle")
+        pw.set_state(self.acct, threading.Event(), "down")  # an old watcher of a changed account is ignored
+        self.assertEqual(s.st["push"]["alpha"]["mode"], "idle")
 
 
 if __name__ == "__main__":

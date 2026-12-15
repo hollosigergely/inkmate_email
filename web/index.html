@@ -601,14 +601,20 @@ function renderSync() {
   if (!s) return;
   const skew = Date.now() / 1000 - S.state.now;
   const hm = t => new Date((t + skew) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  // push: one IMAP IDLE connection per account ("idle"), a once-a-minute check on servers without IDLE ("poll"), or "down"
+  const push = Object.entries(s.push || {}), live = push.filter(([, p]) => p.mode !== "down"), down = push.filter(([, p]) => p.mode === "down");
+  const pushLines = push.map(([id, p]) => `${id}: ${p.mode === "idle" ? "new mail at once (push)" : p.mode === "poll"
+    ? "checked every minute (the server has no push)" : "push lost, " + (p.msg || "reconnecting")}`);
+  const left = s.next ? Math.max(0, Math.round(s.next - S.state.now - (Date.now() / 1000 - S.fetched))) : 0;
+  const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
   box.className = s.running ? "run" : s.ok === false ? "bad" : "";
-  box.title = s.msg || "";
+  box.title = [s.msg || "", ...pushLines, s.next ? `Full sync of all folders every ${Math.round(s.interval / 60)} min, next in ${mmss}` : ""]
+    .filter(Boolean).join("\n");
   if (s.running) box.textContent = "Syncing…";
   else if (s.ok === false) box.textContent = "Sync failed at " + hm(s.last) + " · hover for details";
-  else if (s.last) {
-    const left = Math.max(0, Math.round(s.next - S.state.now - (Date.now() / 1000 - S.fetched)));
-    box.textContent = `Synced ${hm(s.last)} · next in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
-  } else box.textContent = "Waiting for first sync…";
+  else if (s.last) box.textContent = `Synced ${hm(s.last)} · ` + (!push.length ? `next in ${mmss}`
+    : down.length ? `push off: ${down.map(([id]) => id).join(", ")}` : live.length ? "live" : `next in ${mmss}`);
+  else box.textContent = "Waiting for first sync…";
 }
 
 /* ---------- polling ---------- */

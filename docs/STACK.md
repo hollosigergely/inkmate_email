@@ -46,7 +46,7 @@ docker compose up -d claude
 
 ## Daily use
 
-- Mail arrives in the viewer by itself (sync every 2 minutes). Click **Claude** for the terminal pane.
+- Mail arrives in the viewer by itself (new mail within seconds by IMAP IDLE push; full sync every 10 minutes). Click **Claude** for the terminal pane.
 - Attachments: a PDF or image (PNG, JPEG, GIF, WebP) opens in a new tab, with a ↓ next to it to download; anything else
   downloads. What may open is decided from the file's own bytes, not its name, so a disguised HTML or SVG file only
   downloads. The tab is served with no scripts allowed.

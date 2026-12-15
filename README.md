@@ -13,7 +13,7 @@ you add your own.
   (`kovacs` finds Kovács); `"exact phrase"`, `-word`, `a OR b`, `from:` `to:` `cc:` `subject:` `body:`,
   `after:2025-01` `before:2025-03-15`.
 - Viewer: all accounts and "All inboxes", full-text search, the conversation of the open mail (a slim box, also
-  across folders and accounts), sync every 2 minutes, **New mail**, Reply / Reply all / Forward on every
+  across folders and accounts), new mail within seconds (IMAP IDLE push) and a full sync every 10 minutes, **New mail**, Reply / Reply all / Forward on every
   mail, PDF and image attachments open in a new tab, upload into `files/`, and the Claude terminal beside or below.
 - Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments; autosave; address suggestions from your mail;
   **Delete**). Claude's concurrent changes are detected and you choose whose version to keep. Drafts are plain text

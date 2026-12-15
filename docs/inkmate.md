@@ -132,8 +132,9 @@ server cannot be reached, the mark is queued (`Maildir/<account>/.seen-pending.j
 read flag, the stars you set in the viewer and the mails you delete (see `delete`) are the only things Inkmate changes on
 a mail server**: nothing else is moved, deleted or flagged, and `show` (also Claude's) does not mark a mail read. Each mail's server UID is recorded at download in
 `<folder>/.inkmate-uids.json`; mails downloaded before that are linked once by their Message-ID.
-`--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs every 2 minutes by
-itself.
+`--days N`: on the very first sync of a folder, fetch only the last N days. The viewer syncs by itself: new mail in
+INBOX by push (one IMAP IDLE connection per account, INBOX opened read-only; the server says when a mail arrives,
+the viewer then syncs that account), and a full sync of all folders every 10 minutes (`serve --interval`).
 
 ### `list [FOLDER] [-n N]`
 
@@ -247,11 +248,15 @@ configured account. **This is your command, not Claude's**: Claude never runs it
 
 ## The viewer
 
-### `serve [--port 8025] [--host 127.0.0.1] [--interval 120]`
+### `serve [--port 8025] [--host 127.0.0.1] [--interval 600]`
 
 The web viewer: accounts and "All inboxes", search, conversations, drafts with **Approve & send**, upload, and the
 Claude terminal pane. A draft's **Attach file…** keeps the file in `drafts/<draft>.files/` (for that draft only, not
-`files/`); it is removed when the draft is sent or deleted. It syncs every `--interval` seconds. The stack starts it in the mail container (published on
+`files/`); it is removed when the draft is sent or deleted. It runs a full sync every `--interval` seconds (default
+600) and keeps one push connection per account to its INBOX (IMAP IDLE, read-only, renewed every 24 minutes): a new
+mail, a mail removed or a flag changed there is synced within seconds. A server without IDLE is asked every minute
+(`NOOP`) instead. A lost connection is reopened (15 s, then longer pauses), followed by a sync of that account. The
+sync indicator says `live` while push works; its tooltip shows each account's state. The stack starts it in the mail container (published on
 http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
 
 ## Environment variables

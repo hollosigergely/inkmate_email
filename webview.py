@@ -3,7 +3,8 @@
 
 - Binds 127.0.0.1 by default (0.0.0.0 only inside the container, where compose publishes it on
   127.0.0.1) and accepts only the allowed Host headers (DNS-rebinding protection).
-- Runs `inkmate.py sync` every --interval seconds (that sync is read-only on the server).
+- Runs `inkmate.py sync` every --interval seconds (that sync is read-only on the server), and keeps one read-only
+  IMAP IDLE connection per account to its INBOX (push): a new mail there is synced within seconds.
 - The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
   of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
 - Opening a mail marks it read, here and on the mail server (the only change Inkmate makes on a server).
@@ -303,25 +304,44 @@ def part_bytes(a, folder, key, i=None, cid=None):
 # ---------- background sync ----------
 
 class Syncer:
+    """A full sync (all accounts, all folders) every `interval` seconds and on the Sync button (request()); between
+    them, a sync of one account when its push watcher reports a change in its INBOX (request(account))."""
+
     def __init__(self, interval):
         self.interval = interval
         self.wake = threading.Event()
+        self.want, self.want_lock = set(), threading.Lock()
         self.st = {"running": False, "last": None, "ok": None, "msg": "", "next": None,
-                   "interval": interval}
+                   "interval": interval, "push": {}}
+
+    def request(self, account=None):
+        """Sync soon: one account, or (None) a full sync."""
+        with self.want_lock:
+            self.want.add(account or "*")
+        self.wake.set()
 
     def loop(self):
+        next_full = time.monotonic()  # the first sync is a full one, at once
         while True:
-            self.run_once()
-            self.st["next"] = time.time() + self.interval
-            self.wake.wait(self.interval)
+            self.wake.wait(max(0.0, next_full - time.monotonic()))
             self.wake.clear()
+            with self.want_lock:
+                want, self.want = self.want, set()
+            if "*" in want or time.monotonic() >= next_full or len(want) > 1:
+                self.run_once()
+                next_full = time.monotonic() + self.interval
+            elif want:
+                self.run_once(next(iter(want)))
+            else:
+                continue
+            self.st["next"] = time.time() + max(0.0, next_full - time.monotonic())
 
-    def run_once(self):
+    def run_once(self, account=None):
         self.st.update(running=True, next=None)
         try:
             # stops by itself after ~12 minutes (saved, continued by the next sync); the timeout is only a backstop
-            r = subprocess.run([sys.executable, str(CODE / "inkmate.py"), "sync", "--max-time", "720"], cwd=ROOT,
-                               capture_output=True, text=True, timeout=900)
+            r = subprocess.run([sys.executable, str(CODE / "inkmate.py"), "sync", *([account] if account else []),
+                                "--max-time", "720"], cwd=ROOT, capture_output=True, text=True, timeout=900)
             ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
         except subprocess.TimeoutExpired:
             ok, out = False, "sync timed out after 15 minutes"
@@ -330,11 +350,76 @@ class Syncer:
         if not ok and "login" in out.lower():
             out += "\n-> sign in: docker compose exec mail inkmate login <account>"
         self.st.update(running=False, last=time.time(), ok=ok, msg=out[-600:])
-        print(time.strftime("%H:%M:%S"), "sync", "ok" if ok else "FAILED", "|",
+        print(time.strftime("%H:%M:%S"), "sync" + (f" {account}" if account else ""), "ok" if ok else "FAILED", "|",
               out.replace("\n", "; ")[:300], flush=True)
 
 
 SYNC = None
+
+
+class PushWatch:
+    """Push: one read-only connection per account to its INBOX (inkmate.watch_inbox, IMAP IDLE), so a new mail is
+    synced within seconds instead of at the next full sync. It only asks the Syncer to sync that account; it changes
+    nothing on the server. Reconnects with a growing pause after errors; follows added, removed and changed accounts."""
+
+    CHECK = 30  # seconds between looks at the account list
+
+    def __init__(self, syncer):
+        self.syncer = syncer
+        self.running = {}  # account id -> (connection settings, stop event)
+
+    @staticmethod
+    def settings(a):
+        return (a.kind, a.imap_host, a.imap_port, a.imap_security, a.login_name, a.tenant, a.client_id, "INBOX" in a.folders)
+
+    def loop(self):
+        while True:
+            try:
+                accs = accts()
+            except BaseException as e:  # a broken account file: keep what runs, look again later
+                print(time.strftime("%H:%M:%S"), "push: cannot read the accounts:", e, flush=True)
+                accs = None
+            if accs is not None:
+                for id, (sig, stop) in list(self.running.items()):
+                    if id not in accs or self.settings(accs[id]) != sig:
+                        stop.set()
+                        del self.running[id]
+                        self.syncer.st["push"] = {k: v for k, v in self.syncer.st["push"].items() if k != id}
+                for id, a in accs.items():
+                    if id not in self.running and "INBOX" in a.folders:
+                        stop = threading.Event()
+                        self.running[id] = (self.settings(a), stop)
+                        threading.Thread(target=self.watch, args=(a, stop), daemon=True).start()
+            time.sleep(self.CHECK)
+
+    def set_state(self, acct, stop, mode, msg=""):
+        if self.running.get(acct.id, (None, None))[1] is not stop:  # an old watcher of a changed account
+            return
+        st = self.syncer.st["push"]
+        old = st.get(acct.id, {}).get("mode")
+        # a new dict, never changed in place: /api/state serializes it in another thread
+        self.syncer.st["push"] = {**st, acct.id: {"mode": mode, "msg": msg[-300:], "since": time.time()}}
+        if mode != old:
+            print(time.strftime("%H:%M:%S"), f"push {acct.id}:", {"idle": "live (IMAP IDLE)", "poll": "checking every minute",
+                  "down": "lost"}.get(mode, mode), f"| {msg[:200]}" if msg else "", flush=True)
+        if mode in ("idle", "poll") and old == "down":
+            self.syncer.request(acct.id)  # mail may have come while the connection was down
+
+    def watch(self, acct, stop):
+        pause = 15
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                inkmate.watch_inbox(acct, lambda: self.syncer.request(acct.id), stop,
+                                    lambda mode, msg: self.set_state(acct, stop, mode, msg))
+                continue  # returns only when stopped
+            except BaseException as e:  # also SystemExit (e.g. a missing sign-in) from inkmate
+                msg = str(e) or e.__class__.__name__
+            if time.monotonic() - started > 300:
+                pause = 15  # it worked for a while: a fresh problem, retry soon
+            self.set_state(acct, stop, "down", f"{msg} (retry in {pause}s)")
+            stop.wait(pause)
+            pause = min(pause * 2, 600)
 
 
 class SeenPusher:
@@ -559,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == "/api/sync":
-                SYNC.wake.set()
+                SYNC.request()
                 return self.reply(200, {"ok": True})
             if u.path == "/api/current":
                 d = json.loads(self.body_bytes(10000) or b"{}")
@@ -812,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
 
-def main(port=8025, interval=120, host="127.0.0.1"):
+def main(port=8025, interval=600, host="127.0.0.1", push=True):
     global SYNC
     inkmate.ensure_dirs()
     SYNC = Syncer(interval)
@@ -824,8 +909,10 @@ def main(port=8025, interval=120, host="127.0.0.1"):
     srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *[h for h in extra.split(",") if h]}
     threading.Thread(target=warm_indexes, daemon=True).start()
     threading.Thread(target=SYNC.loop, daemon=True).start()
+    if push:
+        threading.Thread(target=PushWatch(SYNC).loop, daemon=True).start()
     print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "
-          f"(sync every {interval}s; Ctrl+C stops)", flush=True)
+          f"(full sync every {interval}s{', new mail by push' if push else ''}; Ctrl+C stops)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

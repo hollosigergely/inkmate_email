@@ -23,7 +23,7 @@ Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers)
 mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, secrets, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
+import os, re, secrets, select, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -182,7 +182,7 @@ def secret_set(acct, value):
     _secrets_dir_or_exit()
     p = _secret_path(acct)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")  # the sync and the push watchers refresh at once
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(value)
@@ -919,6 +919,119 @@ def sync_account(acct, days, deadline=None):
         if changed:
             index_update(acct, local)
     M.logout()
+
+
+# ---------- push: IMAP IDLE on INBOX (read-only; it only tells the viewer to sync) ----------
+
+IDLE_ROUND = 24 * 60  # RFC 2177: renew IDLE well before the servers' 30-minute inactivity timeout
+POLL_EVERY = 60  # a server without IDLE: NOOP on the open INBOX this often
+_CHANGE = re.compile(rb"\* (?:\d+ (?:EXISTS|EXPUNGE|FETCH)\b|VANISHED\b)", re.I)
+
+
+class PushLost(Exception):
+    """The push connection failed or was closed by the server (the caller reconnects)."""
+
+
+def watch_inbox(acct, on_change, stop, on_state=lambda mode, msg: None, round_secs=IDLE_ROUND, poll_secs=POLL_EVERY,
+                debounce=2.0):
+    """Keep one connection to the account's INBOX, opened read-only (EXAMINE), and call on_change() when the server
+    reports a change: new mail (EXISTS), a mail removed (EXPUNGE/VANISHED), flags changed (FETCH). Uses IMAP IDLE
+    (RFC 2177) if the server offers it, else NOOP every poll_secs. Several notices within `debounce` seconds make one
+    call. Changes nothing on the server. Returns when `stop` is set; raises when the connection fails."""
+    M = imap_open(acct)
+    try:
+        typ, dat = M.select("INBOX", readonly=True)
+        if typ != "OK":
+            raise PushLost(f"cannot open INBOX: {dat}")
+        typ, dat = M.capability()  # after login: some servers announce IDLE only then
+        caps = (dat[-1] or b"").upper().split() if typ == "OK" and dat else []
+        M.untagged_responses.clear()
+        if b"IDLE" in caps:
+            on_state("idle", "")
+            _idle_loop(M.sock, on_change, stop, round_secs, debounce)
+        else:
+            on_state("poll", f"the server has no IDLE: checked every {poll_secs}s")
+            while not stop.wait(poll_secs):
+                M.noop()
+                changed = any(k in M.untagged_responses for k in ("EXISTS", "EXPUNGE", "FETCH", "VANISHED"))
+                M.untagged_responses.clear()
+                if changed:
+                    on_change()
+    finally:
+        try:
+            M.shutdown()
+        except Exception:
+            pass
+
+
+def _idle_loop(sock, on_change, stop, round_secs, debounce):
+    """IDLE rounds on an authenticated connection with INBOX open. Reads the socket directly (imaplib has no IDLE
+    before Python 3.14); everything imaplib asked for has been answered, so nothing of ours waits in its buffer."""
+    buf = bytearray()
+
+    def line(deadline, stoppable=True):  # one line without CRLF; None at the deadline or (if stoppable) on stop
+        while True:
+            i = buf.find(b"\r\n")
+            if i >= 0:
+                out = bytes(buf[:i])
+                del buf[:i + 2]
+                return out
+            left = deadline - time.monotonic()
+            if left <= 0 or (stoppable and stop.is_set()):
+                return None
+            if not getattr(sock, "pending", lambda: 0)():  # TLS: decrypted bytes may already wait in the SSL object
+                if not select.select([sock], [], [], min(left, 1.0))[0]:
+                    continue
+            data = sock.recv(65536)
+            if not data:
+                raise PushLost("the server closed the connection")
+            buf.extend(data)
+
+    def untagged(ln):
+        if ln.upper().startswith(b"* BYE"):
+            raise PushLost(ln.decode(errors="replace"))
+        return bool(_CHANGE.match(ln))
+
+    n = 0
+    while not stop.is_set():
+        n += 1
+        tag = b"P%d" % n
+        sock.sendall(tag + b" IDLE\r\n")
+        due = None  # when to report the changes seen so far (debounce)
+        while True:  # until "+ idling"
+            ln = line(time.monotonic() + NET_TIMEOUT, stoppable=False)
+            if ln is None:
+                raise PushLost("no answer to IDLE")
+            if ln.startswith(b"+"):
+                break
+            if ln.startswith(tag + b" "):
+                raise PushLost("IDLE refused: " + ln.decode(errors="replace"))
+            if untagged(ln) and due is None:
+                due = time.monotonic() + debounce
+        end = time.monotonic() + round_secs
+        while True:
+            ln = line(min(end, due) if due else end)
+            if ln is None:
+                if due and time.monotonic() >= due and not stop.is_set():
+                    due = None
+                    on_change()
+                    continue
+                break  # round over, or stop
+            if untagged(ln) and due is None:
+                due = time.monotonic() + debounce
+        sock.sendall(b"DONE\r\n")
+        while True:  # until the tagged answer of this IDLE
+            ln = line(time.monotonic() + NET_TIMEOUT, stoppable=False)
+            if ln is None:
+                raise PushLost("no answer to DONE")
+            if ln.startswith(tag + b" "):
+                if not ln[len(tag) + 1:].upper().startswith(b"OK"):
+                    raise PushLost("IDLE ended with: " + ln.decode(errors="replace"))
+                break
+            if untagged(ln) and due is None:
+                due = time.monotonic()
+        if due and not stop.is_set():
+            on_change()
 
 
 def sync(args):
@@ -2619,7 +2732,8 @@ def build_parser():
     s = add("serve", serve, help="web viewer with automatic sync")
     s.add_argument("--port", type=int, default=8025)
     s.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 only inside the container)")
-    s.add_argument("--interval", type=int, default=120, help="seconds between syncs (default 120)")
+    s.add_argument("--interval", type=int, default=600,
+                   help="seconds between full syncs (default 600); new mail in INBOX comes at once by push (IMAP IDLE)")
     return p
 
 
