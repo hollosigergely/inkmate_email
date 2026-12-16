@@ -722,6 +722,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.command in ("GET", "HEAD") and m:
                 out = inkmate.agent_status(agent, unquote(m.group(1)))
                 return self.reply(404, {"error": "no such draft of this agent"}) if out is None else self.reply(200, out)
+            if self.command == "PATCH" and m:
+                if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                    return self.reply(415, {"error": "send application/json"})
+                d = json.loads(self.body_bytes(inkmate.AGENT_MAX_BODY) or b"null")
+                with DRAFT_LOCK:
+                    out = inkmate.agent_patch(agent, unquote(m.group(1)), d)
+                print(time.strftime("%H:%M:%S"), f"agent {agent}: changed draft {out['draft']}", flush=True)
+                return self.reply(200, out)
+            if self.command == "DELETE" and m:
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                with DRAFT_LOCK:
+                    out = inkmate.agent_delete(agent, unquote(m.group(1)), q.get("base_sha256"))
+                print(time.strftime("%H:%M:%S"), f"agent {agent}: withdrew draft {out['draft']}", flush=True)
+                return self.reply(200, out)
         except OverflowError:
             return self.reply(413, {"error": "request too large"})
         except inkmate.AgentError as e:
@@ -1023,6 +1037,14 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     do_HEAD = do_GET
+
+    def do_PATCH(self):  # only the agent API
+        u = urlsplit(self.path)
+        if not self.local():
+            return self.reply(403, {"error": "forbidden"})
+        return self.agent_api(u) if u.path.startswith("/agent/") else self.reply(405, {"error": "method not allowed"})
+
+    do_DELETE = do_PATCH
 
 
 def main(port=8025, interval=600, host="127.0.0.1", push=True):

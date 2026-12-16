@@ -190,6 +190,15 @@ check "the agent cannot send (/api/send with the token: 401)" sh -c "[ \"\$(curl
 check "status: waiting" sh -c "curl -s -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD' | grep -q '\"status\": \"waiting\"'"
 api "/api/list?a=&f=Drafts" | grep -q '"agent": "e2ebot"' && ok "the viewer marks the draft (from agent e2ebot)" || fail "draft not marked as the agent's"
 ASHA=$(api "/api/msg?a=&f=Drafts&k=$AD" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
+R=$(agent -X PATCH -d "{\"base_sha256\":\"$ASHA\",\"text\":\"Szia Anna,\\n\\naz agent írta, javítva.\"}" "$BASE/agent/v1/drafts/$AD")
+[ "$(echo "$R" | tail -1)" = 200 ] && ok "the agent changed its draft (PATCH)" || fail "agent PATCH: $R"
+[ "$(agent -X PATCH -d "{\"base_sha256\":\"$ASHA\",\"text\":\"again\"}" "$BASE/agent/v1/drafts/$AD" | tail -1)" = 409 ] \
+  && ok "a PATCH from an old version is refused (409)" || fail "stale PATCH not refused"
+R2=$(agent -d '{"to":["anna@example.test"],"subject":"Withdrawn","text":"x"}' "$BASE/agent/v1/drafts" | head -n -1)
+WD=$(echo "$R2" | python3 -c "import json,sys; print(json.load(sys.stdin)['draft'])"); WS=$(echo "$R2" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
+[ "$(agent -X DELETE "$BASE/agent/v1/drafts/$WD?base_sha256=$WS" | tail -1)" = 200 ] && ! api "/api/list?a=&f=Drafts" | grep -q "$WD" \
+  && ok "the agent withdrew another draft (DELETE)" || fail "agent DELETE"
+ASHA=$(api "/api/msg?a=&f=Drafts&k=$AD" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "{\"draft\":\"$AD\",\"sha256\":\"$ASHA\"}" "$BASE/api/send")" = 200 ] \
   && ok "the user approved and sent the agent's draft" || fail "agent draft not sent"
 check "status: sent" sh -c "curl -s -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD' | grep -q '\"status\": \"sent\"'"
@@ -202,9 +211,9 @@ for i in reversed(d[0].split()):
     m=email.message_from_bytes(M.fetch(i,"(RFC822)")[1][0][1], policy=email.policy.default)
     if "Agent jelent" in str(m["Subject"]):
         a=[(p.get_filename(), p.get_payload(decode=True)) for p in m.iter_attachments()]
-        print("FOUND", "az agent" in m.get_body(("plain",)).get_content(), "Teszt Elek" in m.get_body(("plain",)).get_content(), a==[("jelentes.txt", b"agent report")]); break
+        print("FOUND", "az agent írta, javítva" in m.get_body(("plain",)).get_content(), "Teszt Elek" in m.get_body(("plain",)).get_content(), a==[("jelentes.txt", b"agent report")]); break
 else: print("NOTFOUND")')
-echo "$out" | grep -q "FOUND True True True" && ok "agent's mail arrived (text, signature, attachment)" || fail "agent mail did not arrive correctly: $out"
+echo "$out" | grep -q "FOUND True True True" && ok "agent's mail arrived (the changed text, signature, attachment)" || fail "agent mail did not arrive correctly: $out"
 $DC exec -T mail inkmate agent revoke e2ebot >/dev/null
 check "revoked token: 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD')\" = 401 ]"
 

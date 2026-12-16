@@ -134,8 +134,8 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
   your browser's cookies; this stops programs and agents that only make HTTP requests. The design is remote-ready: for
   use from other machines, put TLS in front and set `INKMATE_COOKIE_SECURE=1` (the API stays the same).
 - Agent API (`/agent/v1/drafts`, [agent-api.md](agent-api.md)): other agents use a bearer token per agent (`inkmate agent
-  add`; only its SHA-256 is kept, in `/secrets/agents/`). A token can only create new-mail drafts and read the status
-  of its own drafts; it is not accepted on `/api/*` or `/term/`, and the browser session is not accepted on `/agent/`.
+  add`; only its SHA-256 is kept, in `/secrets/agents/`). A token can only create new-mail drafts and read, change or
+  withdraw its own waiting drafts (only from the version it last saw: your edits are never overwritten unseen); it is not accepted on `/api/*` or `/term/`, and the browser session is not accepted on `/agent/`.
   A leaked token can at most fill Drafts (30 an hour), which you still approve or delete; `inkmate agent revoke NAME`.
 - Secrets in a Docker volume are readable by anyone with Docker access on this machine (already root-equivalent).
 

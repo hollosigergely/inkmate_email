@@ -91,8 +91,9 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   while nobody is signed in). My command: Claude never runs `viewer link` (it prints a secret).
 - `agent add NAME [--accounts a,b]|list|revoke NAME`: tokens for the **agent API** (`POST /agent/v1/drafts`, see
   [docs/agent-api.md](docs/agent-api.md)): other agents ask for a **new mail** as a draft (no replies); it shows in Drafts
-  marked "from agent NAME" and is sent only by my Approve & send. A token can only create drafts and read their status
-  (never send, read mail or open the viewer); `--accounts` limits the sending accounts; 30 drafts per hour. My command:
+  marked "from agent NAME" and is sent only by my Approve & send. A token can only create drafts and read, change
+  (`PATCH`) or withdraw (`DELETE`) its own waiting drafts, each only from the version it last saw (`base_sha256`, so my
+  hand edits are never overwritten unseen); never send, read mail or open the viewer; `--accounts` limits the sending accounts; 30 drafts per hour. My command:
   Claude never runs `agent add` (it prints a secret). Example skill for other agents: `docs/skills/inkmate-draft/`.
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an

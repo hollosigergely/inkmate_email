@@ -21,8 +21,8 @@ docker compose exec mail inkmate agent revoke reports              # the token s
 Give the token to the agent, e.g. as the environment variable `INKMATE_AGENT_TOKEN`. A new token for the same name:
 `revoke`, then `add` again.
 
-A token can only create drafts and read the status of **its own** drafts. It cannot send, read mail, list or change
-other drafts, or open anything of the viewer (`/api/*` and the terminal need your browser session; the token is not
+A token can only create drafts, and read, change or withdraw **its own** drafts while they wait for your approval.
+It cannot send, read mail, see or touch other drafts, or open anything of the viewer (`/api/*` and the terminal need your browser session; the token is not
 accepted there, and the browser session is not accepted here).
 
 ## Address
@@ -61,7 +61,31 @@ approval). The same `idempotency_key` with the same body answers `200` with the 
 The status of one of the agent's own drafts:
 - `waiting`: in Drafts, waiting for your approval (with the current `check`; you may have edited it),
 - `sent`: you approved and sent it (`sent` is the time),
-- `deleted`: you deleted it.
+- `deleted`: deleted (`deleted_by`: `user` or `agent`).
+
+## `PATCH /agent/v1/drafts/{draft}`
+
+Change one of the agent's own drafts while it waits for your approval (same file, same builder as
+`inkmate draft --update`). Headers as for POST. Body:
+
+| Field | |
+|---|---|
+| `base_sha256` | required: `check.sha256` from the agent's last create, status or change answer |
+| `account`, `to`, `cc`, `bcc`, `subject`, `text`, `html` | optional: only the fields given change; the rest stays, also your hand edits |
+| `attachments` | optional: **replaces** all attachments of the draft (`[]` removes them) |
+
+`html: ""` turns a styled draft back into plain text; `text` alone keeps a styled draft styled (as in the viewer).
+If the draft changed since `base_sha256` (you edited it in the viewer, or Claude did), the answer is `409` and nothing
+is written: the agent reads the status, builds on that version and sends its `sha256`. So your edits are never
+overwritten unseen. A sent or deleted draft cannot be changed (409). Answer `200` with the new status (and `check`).
+
+In the viewer an open draft reloads by itself ("Draft updated by Agent NAME"); if you are typing in it at that moment
+you are asked whether to use the agent's version or keep yours. Approve & send always sends the version you saw.
+
+## `DELETE /agent/v1/drafts/{draft}?base_sha256=...`
+
+Withdraw one of the agent's own waiting drafts (nothing was sent). The same `base_sha256` rule: refused (409) if
+you changed the draft since. Answer `200` with `status: deleted, deleted_by: agent`.
 
 ## Errors
 
@@ -73,7 +97,8 @@ JSON `{"error": "..."}` with:
 | 401 | no token, a wrong or revoked token |
 | 403 | the account is not allowed for this token; or a request from a web page (`Origin` header) |
 | 404 | not one of this agent's drafts |
-| 409 | the `idempotency_key` was used for a different request |
+| 405 | PATCH / DELETE outside `/agent/` |
+| 409 | the `idempotency_key` was used for a different request; or (PATCH, DELETE) the draft changed since `base_sha256`, or is no longer waiting |
 | 413 | too large (attachments above 25 MB in total: put a cloud link in the text instead) |
 | 415 | not `application/json` |
 | 429 | more than 30 new drafts in an hour |

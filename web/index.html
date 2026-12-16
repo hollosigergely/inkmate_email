@@ -691,9 +691,12 @@ async function checkStale() {  // an open draft that changed on disk (Claude ran
     // our own save may have landed while this request was in flight: then the answer is out of date
     if (!D || D.saving || D.seq !== seq || m.check.sha256 === S.shown) return;
     if ($("dlg").open) { S.stale = true; renderStale(); return; }  // the send dialog keeps its snapshot; the server refuses a stale send anyway
-    if (!D.dirty && !D.conflict) { toast("Draft updated"); applyDraft(m); return; }  // nothing typed here: just show the new version
-    D.conflict = { sha: m.check.sha256 }; renderConflict();  // unsaved typing here AND a change on disk: ask
-  } catch (e) { S.stale = true; renderStale(); }
+    if (!D.dirty && !D.conflict) { toast(`Draft updated by ${who(m.edit?.changed_by)}`); applyDraft(m); return; }  // nothing typed here: just show the new version
+    D.conflict = { sha: m.check.sha256, by: m.edit?.changed_by }; renderConflict();  // unsaved typing here AND a change on disk: ask
+  } catch (e) {
+    if (e.status === 404 && D && !D.dirty) { S.sel = null; S.shown = null; D = null; emptyReader("This draft was deleted (by Claude or the agent that made it)."); return; }
+    S.stale = true; renderStale();
+  }
 }
 
 /* ---------- list ---------- */
@@ -798,7 +801,7 @@ function renderStale() {
 
 /* ---------- draft editor ---------- */
 // D: key, check (approval summary of the saved file), attach/forwarded/drop (editable lists), dirty (unsaved typing),
-// saving, seq (counts finished saves), gen (counts edits), conflict ({sha} when Claude changed the file under unsaved typing)
+// saving, seq (counts finished saves), gen (counts edits), conflict ({sha, by} when Claude or an agent changed the file under unsaved typing)
 let SAVE_DELAY = 1000;  // ms after the last keystroke (tests change it)
 function setState(kind, text) { const e = $("dstate"); if (e) { e.className = kind; e.textContent = text; } }
 function updateSend() {
@@ -870,18 +873,26 @@ async function attachToDraft(files) {  // stored beside this draft (drafts/NAME.
   }
 }
 function draftOpen() { return !!(D?.edit?.editable && document.querySelector(".achips")); }
+// who changed a draft last (the draft records it): "Claude", "agent NAME", or "you" (this editor, e.g. in another tab)
+const who = by => !by ? "Claude" : by === "you" ? "You (in another window)" : by.startsWith("agent ") ? "Agent " + by.slice(6) : by;
+const whose = by => by === "you" ? "that version" : who(by) + "'s version";
 function renderConflict() {
   const old = document.querySelector(".banner.conflict"); if (old) old.remove();
   updateSend();
   if (!D?.conflict) return;
   setState("err", "Not saved");
+  if (D.conflict.by === undefined) {  // a save refused with 409: ask the draft who changed it
+    D.conflict.by = null;
+    api(`/api/msg?a=&f=Drafts&k=${enc(D.key)}`).then(m => { if (D?.conflict) { D.conflict.by = m.edit?.changed_by; renderConflict(); } }).catch(() => {});
+  }
+  const by = D.conflict.by;
   $("reader").querySelector(".dmain").before(el("div", { class: "banner conflict" },
-    el("span", { class: "grow" }, "Claude changed this draft. Use Claude's version, or keep yours?"),
-    el("button", { onclick: useTheirs }, "Use Claude's version"),
+    el("span", { class: "grow" }, `${who(by)} changed this draft. Use ${whose(by)}, or keep yours?`),
+    el("button", { onclick: useTheirs }, "Use " + whose(by)),
     el("button", { onclick: keepMine }, "Keep mine")));
 }
 async function useTheirs() {  // throw the local edits away and show what is on disk
-  try { applyDraft(await api(`/api/msg?a=&f=Drafts&k=${enc(D.key)}`)); toast("Showing Claude's version"); }
+  try { const m = await api(`/api/msg?a=&f=Drafts&k=${enc(D.key)}`); applyDraft(m); toast("Showing " + whose(m.edit?.changed_by)); }
   catch (e) { toast("Cannot load the draft: " + e.message, 4000); }
 }
 async function keepMine() {  // save my text over whatever is on disk now (the new base is the file as it is now)
@@ -920,7 +931,7 @@ async function save() {
     renderBar(); refreshPreview();
   } catch (e) {
     if (D?.key !== key) return;
-    if (e.status === 409 && e.data?.stale) { D.conflict = { sha: e.data.sha256 }; renderConflict(); }
+    if (e.status === 409 && e.data?.stale) { D.conflict = { sha: e.data.sha256, by: undefined }; renderConflict(); }
     else setState("err", "Not saved: " + e.message);
   } finally {
     if (D?.key === key) {
@@ -953,7 +964,7 @@ async function leaveDraft() {  // before showing something else: write out unsav
   clearTimeout(D.timer);
   if (!D.conflict) { D.timer = null; await save(); while (D?.saving) await new Promise(r => setTimeout(r, 50)); }
   if (!D.dirty) return true;
-  return confirm(D.conflict ? "Claude changed this draft and you have unsaved changes. Discard yours?" : "This draft could not be saved. Discard your changes?");
+  return confirm(D.conflict ? `${who(D.conflict.by)} changed this draft and you have unsaved changes. Discard yours?` : "This draft could not be saved. Discard your changes?");
 }
 function fillFrom(id, from) {  // the sending account: every configured account; an unknown From is shown but cannot be kept
   const sel = $("d-from"), accs = S.state?.accounts || [];
@@ -1137,7 +1148,7 @@ async function deleteDraft(btn) {
       await api("/api/draft/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft: key, base }) });
       break;
     } catch (e) {
-      if (e.status === 409 && e.data?.stale && confirm("Claude changed this draft after you opened it. Delete it anyway?")) { base = e.data.sha256; continue; }
+      if (e.status === 409 && e.data?.stale && confirm("This draft was changed after you opened it (by Claude or an agent). Delete it anyway?")) { base = e.data.sha256; continue; }
       if (e.status === 404) break;  // already gone
       btn.disabled = false; if (e.status !== 409) toast("Not deleted: " + e.message, 5000); return;
     }

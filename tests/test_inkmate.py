@@ -588,6 +588,94 @@ class T(unittest.TestCase):
         self.assertEqual(call("/agent/v1/drafts", mail, token=tok)[0], 401)
         self.assertNotEqual(run("agent", "add", "bad name").returncode, 0)
 
+    def test_agent_patch_delete(self):
+        """An agent changes or withdraws its own waiting draft, only from the version it saw (never over the user's
+        edits unseen), never another agent's, never a sent one."""
+        import base64
+        port = 8054
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        plain = urllib.request.build_opener()
+        ed, other = inkmate.agent_add("editor"), inkmate.agent_add("other")
+
+        def call(path, body=None, method=None, token=ed):
+            r = urllib.request.Request(B + path, data=json.dumps(body).encode() if body is not None else None,
+                                       method=method or ("POST" if body is not None else "GET"),
+                                       headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+            try:
+                with plain.open(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+        b64 = lambda b: base64.b64encode(b).decode()
+        c, d = call("/agent/v1/drafts", {"to": ["anna@example.org"], "subject": "Plan", "text": "First version",
+                                        "attachments": [{"name": "a.txt", "content_base64": b64(b"A")}]})
+        self.assertEqual(c, 201)
+        name, sha = d["draft"], d["check"]["sha256"]
+        path = R / "drafts" / name
+        side = lambda: json.loads(path.with_suffix(".args.json").read_text())
+        self.assertEqual(side()["changed_by"], "agent editor")
+        # PATCH: only the given fields change
+        c, d = call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "text": "Second version", "cc": ["bob@example.org"]}, "PATCH")
+        self.assertEqual(c, 200, d)
+        m = self.parse(name[:-4])
+        self.assertEqual((str(m["To"]), str(m["Cc"]), str(m["Subject"])), ("anna@example.org", "bob@example.org", "Plan"))
+        self.assertIn("Second version", m.get_body(("plain",)).get_content())
+        self.assertEqual([a.get_filename() for a in m.iter_attachments()], ["a.txt"])  # kept
+        self.assertEqual(d["check"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        sha = d["check"]["sha256"]
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": "0" * 64, "text": "x"}, "PATCH")[0], 409)  # stale base
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"text": "x"}, "PATCH")[0], 400)  # no base
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha}, "PATCH")[0], 400)  # nothing to change
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "in_reply_to": "<x@y>"}, "PATCH")[0], 400)
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "to": []}, "PATCH")[0], 400)
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "text": "x"}, "PATCH", token=other)[0], 404)
+        self.assertEqual(path.read_bytes() and hashlib.sha256(path.read_bytes()).hexdigest(), sha)  # nothing changed
+        # attachments replace, the old file goes; html makes it styled, "" plain again
+        c, d = call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "attachments": [{"name": "b.txt", "content_base64": b64(b"B")}],
+                                                 "html": "<p>Styled</p>"}, "PATCH")
+        self.assertEqual(c, 200, d)
+        m = self.parse(name[:-4])
+        self.assertEqual([(a.get_filename(), a.get_payload(decode=True)) for a in m.iter_attachments()], [("b.txt", b"B")])
+        self.assertIn("Styled", m.get_body(("html",)).get_content())
+        self.assertEqual([p.name for p in (R / "drafts" / f"{name[:-4]}.files").rglob("*") if p.is_file()], ["b.txt"])
+        c, d = call(f"/agent/v1/drafts/{name}", {"base_sha256": d["check"]["sha256"], "html": "", "text": "Plain again"}, "PATCH")
+        self.assertEqual(c, 200, d)
+        self.assertEqual(self.parse(name[:-4]).get_content_type(), "multipart/mixed")
+        self.assertIsNone(self.parse(name[:-4]).get_body(("html",)))
+        sha = d["check"]["sha256"]
+        # the user edits it in the viewer: the agent's old base no longer works; it reads the status and builds on that
+        inkmate.draft_edit(name, sha, "anna@example.org", "", "Plan (mine)", "My words", side()["attach"], [])
+        self.assertEqual(side()["changed_by"], "you")
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "text": "over it"}, "PATCH")[0], 409)
+        self.assertEqual(call(f"/agent/v1/drafts/{name}?base_sha256={sha}", method="DELETE")[0], 409)
+        st = call(f"/agent/v1/drafts/{name}")[1]
+        c, d = call(f"/agent/v1/drafts/{name}", {"base_sha256": st["check"]["sha256"], "to": ["anna@example.org", "carl@example.org"]}, "PATCH")
+        self.assertEqual(c, 200, d)
+        m = self.parse(name[:-4])
+        self.assertEqual(str(m["Subject"]), "Plan (mine)")  # the user's edits stay
+        self.assertIn("My words", m.get_body(("plain",)).get_content())
+        self.assertIn("carl@example.org", str(m["To"]))
+        self.assertEqual(json.loads(urllib.request.urlopen(f"{B}/api/msg?a=&f=Drafts&k={name}").read())["edit"]["changed_by"], "agent editor")
+        # DELETE: own, current version only; then its status says who
+        sha = d["check"]["sha256"]
+        self.assertEqual(call(f"/agent/v1/drafts/{name}?base_sha256={sha}", method="DELETE", token=other)[0], 404)
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", method="DELETE")[0], 400)  # no base
+        c, d = call(f"/agent/v1/drafts/{name}?base_sha256={sha}", method="DELETE")
+        self.assertEqual((c, d["status"], d["deleted_by"]), (200, "deleted", "agent"))
+        self.assertFalse(path.exists() or (R / "drafts" / f"{name[:-4]}.files").exists())
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", {"base_sha256": sha, "text": "x"}, "PATCH")[0], 409)  # deleted
+        # a sent draft can no longer be changed or deleted
+        c, d = call("/agent/v1/drafts", {"to": ["anna@example.org"], "subject": "Sent one", "text": "t"})
+        n_sent = len(SENT)
+        inkmate.send_draft(R / "drafts" / d["draft"], d["check"]["sha256"])
+        del SENT[n_sent:]
+        self.assertEqual(call(f"/agent/v1/drafts/{d['draft']}", {"base_sha256": d["check"]["sha256"], "text": "x"}, "PATCH")[0], 409)
+        self.assertEqual(call(f"/agent/v1/drafts/{d['draft']}?base_sha256={d['check']['sha256']}", method="DELETE")[0], 409)
+        # PATCH and DELETE open nothing else
+        r = urllib.request.Request(f"{B}/api/state", method="DELETE", headers={"Authorization": f"Bearer {ed}"})
+        with self.assertRaises(urllib.error.HTTPError) as cm: plain.open(r)
+        self.assertEqual(cm.exception.code, 405)
+
     def test_draft_edit_endpoint(self):
         port = 8042
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")

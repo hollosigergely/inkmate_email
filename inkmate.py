@@ -524,16 +524,6 @@ def _ledger(name):
     return _agents_load(f"{name}.ledger.json").get("drafts", [])
 
 
-def _addrs_in(v, what):
-    if v is None:
-        return []
-    if isinstance(v, str):
-        v = [v]
-    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-        raise AgentError(400, f"{what}: a list of addresses")
-    return addr_list(", ".join(v), what.title())
-
-
 def agent_draft(agent, req):
     """POST /agent/v1/drafts: build a NEW mail as a draft (the normal builder: From, signature, house style) and return
     (http code, {draft, status, check}). Never sends. Raises AgentError for a bad request."""
@@ -582,22 +572,70 @@ def agent_draft(agent, req):
             acct_id = get_account(None).id
         except SystemExit as e:
             raise AgentError(400, f"give the account: {e.code}")
-    try:
-        to, cc, bcc = _addrs_in(req.get("to"), "to"), _addrs_in(req.get("cc"), "cc"), _addrs_in(req.get("bcc"), "bcc")
-    except ValueError as e:
-        raise AgentError(400, str(e))
+    to, cc, bcc = (_agent_addrs(req, k) for k in ("to", "cc", "bcc"))
     if not to:
         raise AgentError(400, "to: at least one recipient")
-    subject, text, html = req.get("subject"), req.get("text"), req.get("html")
-    if not isinstance(subject, str) or not subject.strip():
-        raise AgentError(400, "subject: required")
-    subject = " ".join(subject.split())
-    if text is not None and not isinstance(text, str) or html is not None and not isinstance(html, str):
-        raise AgentError(400, "text and html: strings")
+    subject, text, html = _agent_subject(req), _agent_str(req, "text"), _agent_str(req, "html")
     if not (text or "").strip() and not (html or "").strip():
         raise AgentError(400, "text (or html): required")
     if len(text or "") + len(html or "") > 1_000_000:
         raise AgentError(413, "the text is too long")
+    decoded = _agent_files(req)
+    # build: the attachments are kept with the draft (drafts/NAME.files/), then the normal draft builder
+    name = f"{agent}-{slug(subject, 40)}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    fdir = ROOT / "drafts" / f"{name}.files"
+    try:
+        paths = _agent_store_files(name, decoded)
+        ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
+        ns.__dict__.update(account=acct_id, to=to, cc=cc, bcc=bcc, subject=subject, text=text or None,
+                           html=html if (html or "").strip() else None, attach=paths, name=name, force=False,
+                           update=None, explicit_rcpt=True, allow_empty=False, text_file=None, html_file=None, agent=agent,
+                           changed_by=f"agent {agent}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            draft_cmd(ns)
+    except SystemExit as e:
+        shutil.rmtree(fdir, ignore_errors=True)
+        raise AgentError(400, str(e.code))
+    except Exception:
+        shutil.rmtree(fdir, ignore_errors=True)
+        raise
+    with _agents_lock():
+        led = _ledger(agent)
+        led.append({"draft": f"{name}.eml", "created": now, "key": key, "body": body_hash})
+        _agents_save(f"{agent}.ledger.json", {"drafts": led[-1000:]})
+    return 201, agent_status(agent, f"{name}.eml")
+
+
+def _agent_addrs(req, k):
+    v = req.get(k)
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise AgentError(400, f"{k}: a list of addresses")
+    try:
+        return addr_list(", ".join(v), k.title())
+    except ValueError as e:
+        raise AgentError(400, str(e))
+
+
+def _agent_subject(req):
+    subject = req.get("subject")
+    if not isinstance(subject, str) or not subject.strip():
+        raise AgentError(400, "subject: required")
+    return " ".join(subject.split())
+
+
+def _agent_str(req, k):
+    v = req.get(k)
+    if v is not None and not isinstance(v, str):
+        raise AgentError(400, f"{k}: a string")
+    return v
+
+
+def _agent_files(req):
+    """[(safe name, bytes)] from the request's attachments (base64), within the limits."""
     files = req.get("attachments") or []
     if not isinstance(files, list) or len(files) > AGENT_MAX_FILES:
         raise AgentError(400, f"attachments: a list of up to {AGENT_MAX_FILES} {{name, content_base64}}")
@@ -614,33 +652,113 @@ def agent_draft(agent, req):
         if total > MAX_ATTACH:
             raise AgentError(413, f"attachments above {MAX_ATTACH // 1048576} MB in total; put a cloud link in the text")
         decoded.append((safe_name(f["name"], "attachment"), data))
-    # build: the attachments are kept with the draft (drafts/NAME.files/), then the normal draft builder
-    name = f"{agent}-{slug(subject, 40)}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
-    fdir = ROOT / "drafts" / f"{name}.files"
+    return decoded
+
+
+def _agent_store_files(name, decoded):
+    """Write the attachments beside the draft (drafts/NAME.files/<random>/<name>); their paths for the attach list."""
     paths = []
+    for fn, data in decoded:
+        rel = f"drafts/{name}.files/{secrets.token_hex(4)}"
+        (ROOT / rel).mkdir(parents=True)
+        (ROOT / rel / fn).write_bytes(data)
+        paths.append(f"{rel}/{fn}")
+    return paths
+
+
+def _agent_own_waiting(agent, draft, base):
+    """The agent's own draft, still waiting, unchanged since the version `base` (SHA-256) the agent last saw."""
+    if not isinstance(draft, str) or not DRAFT_NAME.fullmatch(draft) or \
+            not any(x["draft"] == draft for x in _ledger(agent)):
+        raise AgentError(404, "no such draft of this agent")
+    st = agent_status(agent, draft)
+    if st["status"] != "waiting":
+        raise AgentError(409, f"the draft is {st['status']}; it can no longer be changed")
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{64}", base):
+        raise AgentError(400, "base_sha256: the draft's sha256 from your last create / status answer")
+    if base != st["check"]["sha256"]:
+        raise AgentError(409, "the draft changed since you saw it (the user may have edited it): read its status, "
+                         "build on that version and send its sha256 as base_sha256")
+    return ROOT / "drafts" / draft
+
+
+def agent_patch(agent, draft, req):
+    """PATCH /agent/v1/drafts/NAME: change the agent's own waiting draft in place (same file, the normal builder, like
+    `draft --update`). Only the fields given change; everything else stays, also the user's hand edits. Refused (409)
+    if the draft changed since base_sha256, so the user's edits are never overwritten unseen. Never sends."""
+    if not isinstance(req, dict):
+        raise AgentError(400, "the body must be a JSON object")
+    known = {"base_sha256", "account", "to", "cc", "bcc", "subject", "text", "html", "attachments"}
+    extra = set(req) - known
+    if extra:
+        raise AgentError(400, f"unknown field(s): {', '.join(sorted(extra))}")
+    if not set(req) - {"base_sha256"}:
+        raise AgentError(400, "nothing to change")
+    target = _agent_own_waiting(agent, draft, req.get("base_sha256"))
+    side = target.with_suffix(".args.json")
+    old = json.loads(side.read_text())
+    ns = argparse.Namespace(**{k: old.get(k) for k in DRAFT_KEYS})
+    if "account" in req:
+        allowed = _agents_load("agents.json").get(agent, {}).get("accounts")
+        a = req["account"]
+        acct = next((i for i in accounts() if isinstance(a, str) and i.lower() == a.lower()), None)
+        if acct is None:
+            raise AgentError(400, f"unknown account {a!r}")
+        if allowed and acct not in allowed:
+            raise AgentError(403, f"this agent may not send from {acct} (allowed: {', '.join(allowed)})")
+        ns.account = acct
+    for k in ("to", "cc", "bcc"):
+        if k in req:
+            setattr(ns, k, _agent_addrs(req, k))
+    if "to" in req and not ns.to:
+        raise AgentError(400, "to: at least one recipient")
+    if "subject" in req:
+        ns.subject = _agent_subject(req)
+    if "text" in req or "html" in req:  # the body, as in `draft --update`: a styled draft stays styled
+        text, html = _agent_str(req, "text"), _agent_str(req, "html")
+        if "html" in req:
+            ns.html = html if (html or "").strip() else None  # "" = back to plain text
+        elif old.get("html") is not None and text is not None:
+            ns.html = marks_to_html(text)
+        ns.text = text if "text" in req else (None if "html" in req else ns.text)
+        if not (ns.text or "").strip() and not (ns.html or "").strip():
+            raise AgentError(400, "text (or html): required")
+        if len(ns.text or "") + len(ns.html or "") > 1_000_000:
+            raise AgentError(413, "the text is too long")
+    new_paths = None
+    if "attachments" in req:  # replaces the draft's attachments (also files the user attached by hand)
+        new_paths = _agent_store_files(target.stem, _agent_files(req))
+        ns.attach = new_paths
+    ns.__dict__.update(name=target.stem, force=True, update=None, explicit_rcpt=True, allow_empty=False, text_file=None,
+                       html_file=None, source=old.get("source"), changed_by=f"agent {agent}")
     try:
-        for fn, data in decoded:
-            rel = f"drafts/{name}.files/{secrets.token_hex(4)}"
-            (ROOT / rel).mkdir(parents=True)
-            (ROOT / rel / fn).write_bytes(data)
-            paths.append(f"{rel}/{fn}")
-        ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
-        ns.__dict__.update(account=acct_id, to=to, cc=cc, bcc=bcc, subject=subject, text=text or None,
-                           html=html if (html or "").strip() else None, attach=paths, name=name, force=False,
-                           update=None, explicit_rcpt=True, allow_empty=False, text_file=None, html_file=None, agent=agent)
         with contextlib.redirect_stdout(io.StringIO()):
             draft_cmd(ns)
     except SystemExit as e:
-        shutil.rmtree(fdir, ignore_errors=True)
+        for p in new_paths or []:
+            shutil.rmtree((ROOT / p).parent, ignore_errors=True)
         raise AgentError(400, str(e.code))
-    except Exception:
-        shutil.rmtree(fdir, ignore_errors=True)
-        raise
+    if new_paths is not None:  # files no attachment refers to any more (source.eml stays)
+        keep = {(ROOT / p).parent.name for p in json.loads(side.read_text()).get("attach") or [] if p.startswith("drafts/")}
+        fdir = draft_files_dir(target)
+        for d in fdir.iterdir() if fdir.is_dir() else []:
+            if d.is_dir() and d.name not in keep:
+                shutil.rmtree(d, ignore_errors=True)
+    return agent_status(agent, draft)
+
+
+def agent_delete(agent, draft, base):
+    """DELETE /agent/v1/drafts/NAME?base_sha256=...: the agent withdraws its own waiting draft (nothing was sent).
+    Refused (409) if the user changed it since base_sha256."""
+    target = _agent_own_waiting(agent, draft, base)
+    draft_delete(target.name, base)
     with _agents_lock():
         led = _ledger(agent)
-        led.append({"draft": f"{name}.eml", "created": now, "key": key, "body": body_hash})
-        _agents_save(f"{agent}.ledger.json", {"drafts": led[-1000:]})
-    return 201, agent_status(agent, f"{name}.eml")
+        for e in led:
+            if e["draft"] == draft:
+                e["deleted_by"] = "agent"
+        _agents_save(f"{agent}.ledger.json", {"drafts": led})
+    return agent_status(agent, draft)
 
 
 def agent_status(agent, draft):
@@ -658,7 +776,7 @@ def agent_status(agent, draft):
     elif sent.is_file():
         out.update(status="sent", sent=sent.stat().st_mtime)
     else:
-        out.update(status="deleted")
+        out.update(status="deleted", deleted_by=e.get("deleted_by", "user"))
     return out
 
 
@@ -2669,6 +2787,7 @@ def draft_cmd(args):
     prev = target.with_suffix(".args.json")
     stored["agent"] = getattr(args, "agent", None) or (
         json.loads(prev.read_text()).get("agent") if prev.is_file() and args.force else None)  # made by the agent API
+    stored["changed_by"] = getattr(args, "changed_by", None) or "Claude"  # the viewer: "you", the agent API: "agent NAME"
     if source is not None:  # the draft's own copy of the original: rebuilds never depend on the mail staying downloaded
         cp = draft_files_dir(target) / "source.eml"
         if not cp.is_file() or cp.read_bytes() != src_raw:
@@ -2743,7 +2862,7 @@ def draft_view(path):
         n = safe_name(Path(ap).name)
         files.append({"path": ap, "name": n, "size": sizes.get(n)})
     acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
-    return {"editable": True, "agent": old.get("agent"), "account": acct.id if acct else None, "from": str(msg["From"] or ""), "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
+    return {"editable": True, "agent": old.get("agent"), "changed_by": old.get("changed_by") or "Claude", "account": acct.id if acct else None, "from": str(msg["From"] or ""), "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
             "subject": str(msg["Subject"] or ""), "text": text, "attach": files,
             "forwarded": [{"name": n, "size": sizes.get(n)} for n in old.get("forwarded") or []],
             "drop": list(old.get("drop") or [])}
@@ -2786,7 +2905,7 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", acco
     ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), bcc=addr_list(bcc, "Bcc"), subject=subject, text=text,
                        html=marks_to_html(text) if old.get("html") is not None else None, attach=attach, drop=drop, account=acct.id, text_file=None,
                        html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True,
-                       allow_empty=True, source=old.get("source"))
+                       allow_empty=True, source=old.get("source"), changed_by="you")
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
@@ -2838,7 +2957,7 @@ def draft_blank(account_id=None):
         raise ValueError(str(e.code))
     ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
     ns.__dict__.update(account=acct.id, subject="", text="", html=None, text_file=None, html_file=None, name=None,
-                       force=False, update=None, explicit_rcpt=True, allow_empty=True)
+                       force=False, update=None, explicit_rcpt=True, allow_empty=True, changed_by="you")
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
@@ -2866,7 +2985,7 @@ def draft_new(account_id, folder, num, mode, key=None):
     ns.__dict__.update(reply=None if mode == "forward" else ref, forward=ref if mode == "forward" else None,
                        all=mode == "replyall", text="", html=None, text_file=None, html_file=None, name=None,
                        force=False, update=None, explicit_rcpt=False, allow_empty=True,
-                       source={"account": account_id, "folder": folder, "key": key} if key else None)
+                       source={"account": account_id, "folder": folder, "key": key} if key else None, changed_by="you")
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
