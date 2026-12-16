@@ -11,7 +11,7 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 | `state/current.json` | read-only | the mail the user has open in the viewer ("this mail") |
 | `files/` | read-write | the user's files for outgoing mail (uploaded in the viewer) and files you create or edit for them (e.g. a document to attach). Change or create files here when asked; never delete or overwrite the user's files unless they ask. |
 | `attachments/<account>/<folder>/<key>/` | read-write | attachments you unpacked from received mail |
-| `drafts/` | read-write | your drafts (`.eml` + `.preview.html`); `drafts/<draft>.files/` holds files the user attached to that draft in the viewer (keep them; they go away with the draft) |
+| `drafts/` | read-write | your drafts (`.eml` + `.preview.html`); `drafts/<draft>.files/` holds files the user attached to that draft in the viewer and, for a reply or forward, `source.eml`, the draft's copy of the original mail (keep them; they go away with the draft) |
 | `config/` | read-only | accounts and signatures (only the user changes them) |
 
 ## Commands (`inkmate`)

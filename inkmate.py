@@ -1761,6 +1761,38 @@ def parse_ref(tokens, default_account=None):
     sys.exit(f"Account {acct.id} has no folder {folder!r} (have: {', '.join(acct.local_folders)})")
 
 
+def source_message(src):
+    """The mail a draft replies to / forwards, from the draft's stored source {account, folder, key, msgid, copy}: the
+    draft's own copy of it (drafts/NAME.files/source.eml, kept even if the mail is deleted), else by its Maildir key
+    (stable, unlike NUM, which shifts when a mail is deleted), else by Message-ID in any folder of that account (e.g.
+    moved to Trash). Never another mail: exits if it is gone. -> (acct, folder, key, raw bytes)"""
+    acct = accounts().get(src.get("account"))
+    folder, key = src.get("folder"), src.get("key")
+    copy = src.get("copy")
+    if acct is not None and isinstance(copy, str) and re.fullmatch(r"drafts/[A-Za-z0-9][A-Za-z0-9._-]*\.files/source\.eml", copy):
+        cp = ROOT / copy
+        if cp.is_file():
+            return acct, folder, key, cp.read_bytes()
+    hit = None
+    if acct is not None and folder in acct.local_folders and key:
+        f = Folder(acct, folder).find(key)
+        hit = (folder, key, f[0]) if f else None
+    mid = (_msg_ids(src.get("msgid")) or [None])[0]
+    if acct is not None and hit is None and mid:
+        c = _open(acct, False)
+        rows = c.execute("SELECT m.folder, m.key FROM refs r JOIN mails m ON m.id = r.mail_id WHERE r.ref=? AND r.own=1",
+                         (mid,)).fetchall() if c else []
+        for fo, k in rows:
+            f = Folder(acct, fo).find(k) if fo in acct.local_folders else None
+            if f:
+                hit = (fo, k, f[0])
+                break
+    if hit is None:
+        sys.exit(f"The mail this draft answers or forwards ({src.get('account')} {folder}, {src.get('msgid') or 'no Message-ID'}) "
+                 "is no longer in the downloaded mail; start a new reply from another copy of it, or write a new mail")
+    return acct, hit[0], hit[1], hit[2].read_bytes()
+
+
 def get_message(acct, folder, num):
     v = Folder(acct, folder)
     it = v.at(num)
@@ -2085,7 +2117,9 @@ def draft_update_args(args):
     if not side.is_file():
         sys.exit(f"{target.name} was not made by `draft` (no {side.name}); rebuild it with --name {target.stem} --force")
     old = json.loads(side.read_text())
-    full_refs(old)
+    args.source = None if (args.reply or args.forward) else old.get("source")  # a new --reply/--forward: a new source
+    if not args.source:
+        full_refs(old)
     args.text, args.html = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
     args.text_file = args.html_file = None
     new_body = args.text is not None or args.html is not None
@@ -2115,11 +2149,20 @@ def draft_cmd(args):
     drop = {n for n in (getattr(args, "drop", None) or [])}
     forwarded, fnames = [], set()
     ref_arg = args.reply or args.forward
+    source = None
     if ref_arg:
-        s_acct, s_folder, s_num = parse_ref(ref_arg, args.account)
-        src = get_message(s_acct, s_folder, s_num)[2]
-        # stored with its account ("work INBOX #55"): the source mail stays the same when the sending account changes
-        full = [f"{s_acct.id} {s_folder} #{s_num}"]
+        if getattr(args, "source", None):  # a rebuild: the very mail the draft was made from, never "whatever is #55 now"
+            s_acct, s_folder, s_key, src_raw = source_message(args.source)
+            s_num = Folder(s_acct, s_folder).num_of(s_key) if s_folder in s_acct.local_folders else 0
+        else:
+            s_acct, s_folder, s_num = parse_ref(ref_arg, args.account)
+            get_message(s_acct, s_folder, s_num)  # exits with a clear message if there is no such NUM
+            it = Folder(s_acct, s_folder).at(s_num)
+            s_key, src_raw = it["key"], it["path"].read_bytes()
+        src = email.message_from_bytes(src_raw, policy=policy.default)
+        source = {"account": s_acct.id, "folder": s_folder, "key": s_key, "msgid": str(src["Message-ID"] or "").strip()}
+        # stored with its account ("work INBOX #55", for people to read): the mail itself is found by `source`
+        full = [f"{s_acct.id} {s_folder} #{s_num}"] if s_num else (args.reply or args.forward)
         if args.reply:
             args.reply = full
         else:
@@ -2224,6 +2267,13 @@ def draft_cmd(args):
     stored = {k: getattr(args, k, None) for k in DRAFT_KEYS}
     stored["text"], stored["html"] = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
     stored["forwarded"] = forwarded
+    if source is not None:  # the draft's own copy of the original: rebuilds never depend on the mail staying downloaded
+        cp = draft_files_dir(target) / "source.eml"
+        if not cp.is_file() or cp.read_bytes() != src_raw:
+            cp.parent.mkdir(exist_ok=True)
+            write_atomic(cp, src_raw)
+        source["copy"] = f"drafts/{cp.parent.name}/source.eml"
+    stored["source"] = source
     # sidecar first, the .eml (whose hash is what gets approved) last; both replaced atomically
     write_atomic(target.with_suffix(".args.json"), json.dumps(stored, ensure_ascii=False, indent=1).encode())
     write_atomic(target, msg.as_bytes())
@@ -2319,10 +2369,11 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", acco
         acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
         if acct is None:
             raise ValueError("the draft's From is not a configured account")
-    try:
-        full_refs(old)
-    except SystemExit as e:  # the replied-to / forwarded mail is gone
-        raise ValueError(str(e.code))
+    if not old.get("source"):  # drafts made before the source was stored
+        try:
+            full_refs(old)
+        except SystemExit as e:
+            raise ValueError(str(e.code))
     subject = " ".join(str(subject or "").split())  # may be empty while writing; check_data blocks sending it
     text = str(text or "").replace("\r\n", "\n")  # may be empty while writing; check_data blocks sending an empty reply
     if len(text) > 200_000:
@@ -2333,7 +2384,7 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", acco
     ns.__dict__.update(all=False, to=addr_list(to, "To"), cc=addr_list(cc, "Cc"), bcc=addr_list(bcc, "Bcc"), subject=subject, text=text,
                        html=marks_to_html(text) if old.get("html") is not None else None, attach=attach, drop=drop, account=acct.id, text_file=None,
                        html_file=None, name=target.stem, force=True, update=None, explicit_rcpt=True,
-                       allow_empty=True)
+                       allow_empty=True, source=old.get("source"))
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
@@ -2398,7 +2449,7 @@ def draft_blank(account_id=None):
     return Path(m.group(1)).name
 
 
-def draft_new(account_id, folder, num, mode):
+def draft_new(account_id, folder, num, mode, key=None):
     """Start a reply / reply-all / forward of one downloaded mail as a new draft (viewer's buttons). Same builder as
     `draft --reply/--forward`; plain text, the body starts empty for the user (or Claude) to write. Never sends. Returns the name."""
     if mode not in ("reply", "replyall", "forward"):
@@ -2412,7 +2463,8 @@ def draft_new(account_id, folder, num, mode):
     ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
     ns.__dict__.update(reply=None if mode == "forward" else ref, forward=ref if mode == "forward" else None,
                        all=mode == "replyall", text="", html=None, text_file=None, html_file=None, name=None,
-                       force=False, update=None, explicit_rcpt=False, allow_empty=True)
+                       force=False, update=None, explicit_rcpt=False, allow_empty=True,
+                       source={"account": account_id, "folder": folder, "key": key} if key else None)
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):

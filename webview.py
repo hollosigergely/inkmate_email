@@ -805,7 +805,7 @@ class Handler(BaseHTTPRequestHandler):
         if not num:
             return self.reply(404, {"error": "message not found"})
         with DRAFT_LOCK:
-            name = inkmate.draft_new(a, f, num, str(d.get("mode", "")))
+            name = inkmate.draft_new(a, f, num, str(d.get("mode", "")), k)
         self.reply(200, {"ok": True, "draft": name})
 
     def delete_draft(self):

@@ -234,7 +234,7 @@ signature is written into the draft.
 | `--drop-attach NAME` | with `--forward`: leave this attachment of the original out |
 | `--name NAME` | the draft's file name (default: generated from the subject) |
 | `--force` | overwrite an existing draft of that `--name` |
-| `--update drafts/X.eml` | change that draft in place; options given now change, everything else stays, also edits made by hand in the viewer |
+| `--update drafts/X.eml` | change that draft in place; options given now change, everything else stays, also edits made by hand in the viewer. A reply/forward stays tied to the mail it was made from (its copy in `drafts/X.files/source.eml`), not to that mail's NUM |
 
 ```sh
 inkmate draft --reply "work INBOX #55" --text "Thank you, I will check it by Friday."

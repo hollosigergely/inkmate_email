@@ -91,7 +91,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
   mail, upload, Claude terminal pane). A draft's **Attach file…** button (or dropping files on an open draft) attaches
   a file to that draft only: it is kept in `drafts/<draft>.files/` (not `files/`) and removed when the draft is sent or
-  deleted. `scopes`: show an Outlook token's scopes.
+  deleted. A reply or forward also keeps its own copy of the original there (`source.eml`), so rebuilding the draft
+  always uses that same mail, even after NUMs shift or the original is deleted. `scopes`: show an Outlook token's scopes.
 - Docker: `docker compose up -d` (viewer + Claude terminal at http://localhost:8025). Self-contained: code is baked into the
   images, data and accounts live in named volumes. `./stack-backup.sh`, `./stack-restore.sh`. See
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).

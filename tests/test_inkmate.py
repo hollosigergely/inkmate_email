@@ -65,6 +65,13 @@ class FakeSMTP:
 
 
 inkmate.smtp_open = lambda acct: FakeSMTP(acct)
+
+
+def _offline_imap(acct):  # offline tests never reach a real mail server; tests that need IMAP put in their own fake
+    raise OSError(f"offline test: no IMAP connection to {acct.imap_host}")
+
+
+inkmate.imap_open = _offline_imap
 webview.PushWatch.loop = lambda self: None  # the viewers started by the tests never connect to a mail server (PushTests)
 
 
@@ -305,9 +312,9 @@ class T(unittest.TestCase):
         with self.assertRaises(ValueError):
             inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [], account="nope")
         self.assertEqual(path.read_bytes(), before)
-        # an older draft: ref without account ("INBOX #1", account in the sidecar)
+        # an older draft: ref without account ("INBOX #1", account in the sidecar), no stored source
         side = json.loads(path.with_suffix(".args.json").read_text())
-        side.update(reply=["INBOX", "1"], account="alpha")
+        side.update(reply=["INBOX", "1"], account="alpha", source=None)
         path.with_suffix(".args.json").write_text(json.dumps(side))
         inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [], account="beta")
         self.assertEqual(self.parse("sw1")["In-Reply-To"], irt)
@@ -315,6 +322,57 @@ class T(unittest.TestCase):
         m = self.parse("sw1")
         self.assertIn("alpha@example.test", str(m["From"]))
         self.assertEqual(m["In-Reply-To"], irt)
+
+    def test_draft_source_stable(self):
+        """A reply draft keeps answering the same mail when NUMs shift (an older mail arrives, a mail is deleted), and
+        even when the original is gone from the downloaded mail (its own copy); never another mail."""
+        self.draft("--reply", "alpha", "INBOX", "1", "--text", "hello", "--name", "src1")
+        path = R / "drafts" / "src1.eml"
+        sha = lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+        side = json.loads(path.with_suffix(".args.json").read_text())
+        src = side["source"]
+        self.assertEqual((src["account"], src["folder"], src["msgid"]), ("alpha", "INBOX", "<malpha1@example.test>"))
+        copy = R / src["copy"]
+        self.assertEqual(copy, R / "drafts" / "src1.files" / "source.eml")
+        self.assertEqual(copy.read_bytes(), inkmate.Folder(inkmate.accounts()["alpha"], "INBOX").find(src["key"])[0].read_bytes())
+        box = mailbox.Maildir(R / "Maildir" / "alpha" / "INBOX", create=False)
+        m = EmailMessage(); m["From"] = "Old <old@example.org>"; m["To"] = "alpha@example.test"; m["Subject"] = "Older"
+        m["Date"] = email.utils.formatdate(1790000000); m["Message-ID"] = "<malpha0@example.test>"; m.set_content("old")
+        k_old = box.add(m)  # now "alpha INBOX #1" is this one, the original is #2
+        try:
+            inkmate.draft_edit("src1.eml", sha(), "bob@example.org", "", "Re: Plain", "hello 2", [], [])
+            self.assertEqual(self.parse("src1")["In-Reply-To"], "<malpha1@example.test>")
+            self.assertEqual(json.loads(path.with_suffix(".args.json").read_text())["reply"], ["alpha INBOX #2"])
+            copy.unlink()  # no copy: found by its Maildir key, and the copy comes back
+            self.draft("--update", "drafts/src1.eml", "--text", "from Claude")
+            self.assertEqual(self.parse("src1")["In-Reply-To"], "<malpha1@example.test>")
+            self.assertTrue(copy.is_file())
+            # the original "deleted" (key unknown), the copy still there: the draft can still be edited
+            side = json.loads(path.with_suffix(".args.json").read_text())
+            side["source"]["key"] = "gone"
+            path.with_suffix(".args.json").write_text(json.dumps(side))
+            inkmate.draft_edit("src1.eml", sha(), "bob@example.org", "", "Re: Plain", "hello 3", [], [])
+            self.assertEqual(self.parse("src1")["In-Reply-To"], "<malpha1@example.test>")
+            # no copy, key unknown: found by Message-ID
+            copy.unlink()
+            inkmate.draft_edit("src1.eml", sha(), "bob@example.org", "", "Re: Plain", "hello 4", [], [])
+            self.assertEqual(self.parse("src1")["In-Reply-To"], "<malpha1@example.test>")
+            # nothing left to find it by: refused, draft unchanged (never rebuilt as a reply to another mail)
+            copy.unlink()
+            side = json.loads(path.with_suffix(".args.json").read_text())
+            side["source"].update(key="gone", msgid="<nowhere@example.test>")
+            path.with_suffix(".args.json").write_text(json.dumps(side))
+            before = path.read_bytes()
+            with self.assertRaises(ValueError):
+                inkmate.draft_edit("src1.eml", sha(), "bob@example.org", "", "Re: Plain", "hello 5", [], [])
+            self.assertEqual(path.read_bytes(), before)
+            # a new --reply on --update takes the new mail as the source
+            self.draft("--update", "drafts/src1.eml", "--reply", "alpha", "INBOX", "1")
+            self.assertEqual(self.parse("src1")["In-Reply-To"], "<malpha0@example.test>")
+        finally:
+            box.remove(k_old)
+        inkmate.draft_delete("src1.eml", sha())
+        self.assertFalse((R / "drafts" / "src1.files").exists())  # the copy goes with the draft
 
     def test_draft_edit_endpoint(self):
         port = 8042
@@ -665,6 +723,8 @@ class T(unittest.TestCase):
         self.assertEqual((m["Subject"], m["In-Reply-To"]), ("Re: Plain", "<malpha1@example.test>"))
         self.assertIn("bob@example.org", str(m["To"]))
         self.assertEqual(m.get_content_type(), "text/plain")  # basic mail: no HTML unless asked for
+        side = json.loads((R / "drafts" / d["draft"]).with_suffix(".args.json").read_text())
+        self.assertEqual(side["source"]["key"], keys[1])  # the clicked mail itself, not "whatever is #1"
         c, v = req(f"/api/msg?a=&f=Drafts&k={d['draft']}")
         self.assertIn("the mail has no text yet", v["check"]["problems"])  # an empty reply can't be approved
         c, e = req("/api/draft/edit", "POST", json.dumps({"draft": d["draft"], "base": v["check"]["sha256"],
