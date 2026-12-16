@@ -86,11 +86,11 @@ copied to the server's Sent folder (and which folder, as found at the last sync)
 
 ### `account sent-copy ID on|off`
 
-Like Thunderbird's "Place a copy in: Sent folder": with `on` (the default for every account) each mail you send gets a
-copy in the account's Sent folder on the server. The folder is the one the server marks `\Sent` (RFC 6154); without
+Like Thunderbird's "Place a copy in: Sent folder": with `on` each mail you send gets a copy in the account's Sent
+folder on the server. The default is `on` for `imap` accounts and `off` for `outlook` and `gmail`: Microsoft 365 and
+Gmail file every mail sent through them in Sent themselves, so a copy would show up twice there. The folder is the one the server marks `\Sent` (RFC 6154); without
 such a mark, the configured folder named like "Sent"; a `"sent_folder"` entry in the account's config overrides both.
-Servers that file sent mail themselves (Microsoft 365, Gmail) merge the copy with their own (same Message-ID), so it
-does not appear twice; if a server ever shows two, turn it `off` for that account. Refused in the Claude container.
+If an `imap` server files sent mail itself too (you see each sent mail twice), turn it `off` for that account. Refused in the Claude container.
 
 ### `account default ID`
 
@@ -252,7 +252,7 @@ This is what you review before sending.
 ### `send drafts/X.eml`
 
 Sends that one draft through its account's SMTP server and moves it to `sent/`. It refuses a From that is not a
-configured account. With `account sent-copy` on (the default) it then puts a copy into the account's Sent folder on the
+configured account. With `account sent-copy` on (the default for `imap` accounts) it then puts a copy into the account's Sent folder on the
 server (`APPEND`, marked read, exactly the mail that was sent, Bcc included). If that fails the mail is still sent: the
 copy stays queued (`Maildir/<account>/.sent-pending.json`), the viewer shows "not copied to Sent" with **Retry** under
 the account, and every sync tries again. **This is your command, not Claude's**: Claude never runs it. The usual way to send is the viewer's

@@ -55,7 +55,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   `.delete-pending.json`; in the Trash itself: deleted for good), and a mail I send (my Approve & send) gets a copy in
   the account's Sent folder, like Thunderbird's "Place a copy in: Sent" (`APPEND`, marked read, exactly the sent mail;
   the folder the server marks `\Sent`; queued in `.sent-pending.json`; per account `inkmate account sent-copy ID
-  on|off`, on by default). All happen locally at once and are pushed in the background or by the next sync. Nothing
+  on|off`: on by default for `imap` accounts, off for Outlook and Gmail, whose servers file sent mail in Sent
+  themselves). All happen locally at once and are pushed in the background or by the next sync. Nothing
   else is moved, deleted, added or flagged. Claude reading a mail (`show`) does not mark it read, and Claude's
   container cannot reach a mail server.
 - `list [FOLDER] [-n N]` / `show NUM [FOLDER]` or `show "work INBOX #55"`: read local mail as plain text.

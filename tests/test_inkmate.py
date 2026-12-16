@@ -22,7 +22,7 @@ for i, (prov, extra) in enumerate((("imap", {"imap_host": "i.test", "smtp_host":
     (R / f"config/accounts/{n}.json").write_text(json.dumps({
         "provider": prov, "address": f"{n}@example.test", "name": n.title(),
         "folders": ["INBOX", "Sent Items"] if i == 0 else ["INBOX", "[Gmail]/Sent Mail"],
-        "sent_copy": False, **extra}))  # the default is on; off here so the tests' sends never reach for a server (test_sent_copy)
+        "sent_copy": False, **extra}))  # off here (default on for imap) so the tests' sends never reach for a server (test_sent_copy)
     (R / f"config/signatures/{n}.txt").write_text(f"-- \n{n.title()} Tester\n{n}@example.test\nhttps://{n}.example.test\n")
 
 
@@ -474,7 +474,7 @@ class T(unittest.TestCase):
             (R / "drafts").unlink()
             real.rename(R / "drafts")
 
-    def test_sent_copy(self):  # like Thunderbird's "Place a copy in: Sent folder", on by default
+    def test_sent_copy(self):  # like Thunderbird's "Place a copy in: Sent folder": on by default for imap
         class FakeAppend:
             def __init__(s, lines=None, ok=True):
                 s.lines = lines if lines is not None else [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Sent) "/" "Elk\xc3\xbcld\xc3\xb6tt"'.replace(b"\xc3\xbc", b"u").replace(b"\xc3\xb6", b"o")]
@@ -489,8 +489,13 @@ class T(unittest.TestCase):
             def logout(s):
                 s.log.append("LOGOUT")
 
-        self.assertTrue(inkmate.Account("x", {"provider": "gmail", "address": "x@example.org"}).sent_copy)  # on by default
-        self.assertFalse(inkmate.Account("x", {"provider": "gmail", "address": "x@example.org", "sent_copy": False}).sent_copy)
+        imap = {"provider": "imap", "address": "x@example.org", "imap_host": "imap.example.org", "smtp_host": "smtp.example.org"}
+        self.assertTrue(inkmate.Account("x", imap).sent_copy)  # default on for a plain IMAP server
+        self.assertFalse(inkmate.Account("x", {**imap, "sent_copy": False}).sent_copy)
+        for prov in ("gmail", "outlook"):  # these servers file sent mail in Sent themselves: off by default, no duplicate
+            cfg = {"provider": prov, "address": "x@example.org", "tenant": "organizations", "client_id": "c"}
+            self.assertFalse(inkmate.Account("x", cfg).sent_copy, prov)
+            self.assertTrue(inkmate.Account("x", {**cfg, "sent_copy": True}).sent_copy)
         orig, n_sent = inkmate.imap_open, len(SENT)
         self.assertEqual(run("account", "sent-copy", "beta", "on").returncode, 0)
         beta = inkmate.accounts()["beta"]

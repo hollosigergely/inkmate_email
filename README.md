@@ -34,6 +34,8 @@ docker compose run --rm claude set-token                  # after `claude setup-
 Open http://localhost:8025. Outlook needs your own Entra app registration (public client, device-code flow, delegated
 `IMAP.AccessAsUser.All` and `SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application
 (client) ID. Everything has a flag for scripts: `docker compose exec mail inkmate account add --help`.
+Sent mail gets a copy in the server's Sent folder for `imap` accounts; Outlook and Gmail save it there themselves, so
+it is off for them. Change it per account: `inkmate account sent-copy ID on|off`.
 Details, backup/restore and the security model: [docs/STACK.md](docs/STACK.md). Every `inkmate` command and option:
 [docs/inkmate.md](docs/inkmate.md).
 

@@ -95,7 +95,9 @@ class Account:
             sys.exit(f"Account {id}: plaintext (security: none) is only allowed in the test stack (INKMATE_ALLOW_INSECURE=1)")
         self.tenant, self.client_id = cfg.get("tenant"), cfg.get("client_id")
         self.folders = cfg.get("folders") or ["INBOX"]
-        self.sent_copy = cfg.get("sent_copy", True) is not False  # like Thunderbird's "Place a copy in: Sent", on by default
+        # a copy of each sent mail into the server's Sent folder, like Thunderbird's "Place a copy in: Sent". Default on
+        # for imap only: Outlook (Microsoft 365) and Gmail file sent mail in Sent themselves, a copy would be a duplicate
+        self.sent_copy = bool(cfg.get("sent_copy", prov == "imap"))
         self.sent_folder_setting = cfg.get("sent_folder")  # the copy's folder if the server marks the wrong one (rare)
         self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
         if not self.imap_host or not self.smtp_host:
@@ -2812,7 +2814,8 @@ def build_parser():
     s.set_defaults(afn=account_rename)
     s.add_argument("old")
     s.add_argument("new")
-    s = asub.add_parser("sent-copy", help="put a copy of each sent mail into the server's Sent folder: on (default) or off")
+    s = asub.add_parser("sent-copy", help="put a copy of each sent mail into the server's Sent folder: on (default for imap) or off "
+                          "(default for outlook and gmail, whose servers file sent mail themselves)")
     s.add_argument("id")
     s.add_argument("state", choices=("on", "off"))
     s.set_defaults(afn=account_sent_copy)
