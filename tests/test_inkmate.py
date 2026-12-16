@@ -470,6 +470,32 @@ class T(unittest.TestCase):
         self.assertIn(f"/login?code=", r.stdout)
         self.assertEqual(req("/login?code=" + r.stdout.split("code=")[1].strip(), op=nr)[0], 303)
         self.assertEqual(inkmate.session_check("x" * 40), None)
+        # inline images: the body is a sandboxed iframe (its requests carry no cookie), so the signed-in body links
+        # each cid: image with a signature for exactly that image; nothing else opens without a session
+        box = mailbox.Maildir(R / "Maildir" / "alpha" / "INBOX", create=False)
+        m = EmailMessage(); m["From"] = "Org <org@example.org>"; m["To"] = "alpha@example.test"; m["Subject"] = "Inline"
+        m["Date"] = email.utils.formatdate(1890000000); m["Message-ID"] = "<inline1@example.org>"; m.set_content("plain")
+        m.add_alternative('<p>Logo</p><img src="cid:part1.abc@example.org"><img src="cid:other@example.org">', subtype="html")
+        m.get_payload()[1].add_related(b"\x89PNG\r\n\x1a\n img", "image", "png", cid="<part1.abc@example.org>")
+        m.get_payload()[1].add_related(b"\x89PNG\r\n\x1a\n two", "image", "png", cid="<other@example.org>")
+        kk = box.add(m)
+        try:
+            c, _, body = req(f"/api/body?a=alpha&f=INBOX&k={kk}", h={"Cookie": f"inkmate_{port}={SID}"})  # signed in again above
+            self.assertEqual(c, 200)
+            urls = [u.replace("&amp;", "&") for u in re.findall(r'src="(/api/cid\?[^"]+)"', body.decode())]
+            self.assertEqual(len(urls), 2)
+            c, h, img = req(urls[0])  # no cookie, as from the sandboxed iframe
+            self.assertEqual((c, h["Content-Type"], img), (200, "image/png", b"\x89PNG\r\n\x1a\n img"))
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(urls[0]).query))
+            bad = lambda **kw: "/api/cid?" + urllib.parse.urlencode({**q, **kw})
+            self.assertEqual(req(bad(c="other@example.org"))[0], 401)  # the signature is for one image only
+            self.assertEqual(req(bad(k="x"))[0], 401)
+            self.assertEqual(req(bad(t="0" * 64))[0], 401)
+            self.assertEqual(req(bad(e=str(int(time.time()) - 1)))[0], 401)  # expired
+            self.assertEqual(req(f"/api/cid?a=alpha&f=INBOX&k={kk}&c=part1.abc%40example.org")[0], 401)  # unsigned
+            self.assertEqual(req(f"/api/att?a=alpha&f=INBOX&k={kk}&i=0&" + urllib.parse.urlencode({x: q[x] for x in ("e", "t")}))[0], 401)
+        finally:
+            box.remove(kk)
 
     def test_agent_api(self):
         """Drafts from other agents: a bearer token that can only create new-mail drafts and read their status."""

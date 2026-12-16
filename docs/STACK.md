@@ -129,7 +129,9 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
   that, and a program (unlike a web page) can set any Host and Origin header. Before sign-in, such a program could read
   all mail, use the Claude terminal and, with a draft's SHA-256 (from the approval summary or computed from the file),
   call `/api/send`. Now every `/api/*` and `/term/` request needs a session; without one there is only the sign-in
-  page, the icons and `/healthz` (Docker's health check). Sessions and one-time codes are stored only as SHA-256 hashes in
+  page, the icons and `/healthz` (Docker's health check). Inline images of a mail (`cid:`) are the one exception: the
+  mail body runs in a sandboxed iframe, whose requests carry no cookie, so the signed-in body links each image with an
+  HMAC signature valid for exactly that image of that mail for 12 hours (key new at every start). Sessions and one-time codes are stored only as SHA-256 hashes in
   the `secrets` volume (`/secrets/viewer/`, mail container only). Not covered: a program running as you can still read
   your browser's cookies; this stops programs and agents that only make HTTP requests. The design is remote-ready: for
   use from other machines, put TLS in front and set `INKMATE_COOKIE_SECURE=1` (the API stays the same).

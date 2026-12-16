@@ -10,7 +10,7 @@
 - Opening a mail marks it read, here and on the mail server (the only change Inkmate makes on a server).
 - /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
-import email, email.utils, fcntl, hashlib, json, os, re, select, socket, subprocess, sys, threading, time, unicodedata
+import email, email.utils, fcntl, hashlib, hmac, json, os, re, secrets, select, socket, subprocess, sys, threading, time, unicodedata
 from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -267,6 +267,36 @@ def message(a, folder, key):
     return out
 
 
+# Inline images (cid:) of a mail body. The body is shown in a sandboxed iframe: a document without an origin of its
+# own, so its image requests are cross-site and the browser does not send the SameSite=Strict session cookie. The
+# body (served only with a session) therefore links each inline image with a signature that opens exactly that one
+# image of that one mail, for CID_TTL seconds; the key is new at every start (an open mail reloads its body).
+CID_KEY = secrets.token_bytes(32)
+CID_TTL = 12 * 3600
+
+
+def cid_sig(a, folder, key, cid, exp):
+    return hmac.new(CID_KEY, "\n".join((a, folder, key, cid, str(exp))).encode(), hashlib.sha256).hexdigest()
+
+
+def cid_url(a, folder, key, cid):
+    exp = int(time.time()) + CID_TTL
+    return (f"/api/cid?a={quote(a)}&f={quote(folder)}&k={quote(key)}&c={quote(cid)}"
+            f"&e={exp}&t={cid_sig(a, folder, key, cid, exp)}")
+
+
+def cid_signed(q):
+    """True for an /api/cid request with a valid, unexpired signature (made by render for a signed-in browser)."""
+    try:
+        exp = int(q.get("e", "0"))
+    except ValueError:
+        return False
+    if exp < time.time():
+        return False
+    want = cid_sig(q.get("a", ""), q.get("f", ""), q.get("k", ""), q.get("c", ""), exp)
+    return hmac.compare_digest(want, q.get("t", ""))
+
+
 def render(a, folder, key, dark=False):
     """The message body as a standalone HTML document (served sandboxed, scripts off). dark: the viewer's dark mode:
     plain text in dark colors; an HTML mail inverted with its hues kept (white -> dark, black -> light, blue stays
@@ -281,7 +311,7 @@ def render(a, folder, key, dark=False):
         return head + "<p><i>(no text body)</i></p>"
     if b.get_content_type() == "text/html":
         doc = re.sub(r"(?<=[\"'=(])\s*cid:([^\"'\s)>]+)",
-                     lambda x: f"/api/cid?a={quote(a)}&f={quote(folder)}&k={quote(key)}&c={quote(x.group(1))}",
+                     lambda x: cid_url(a, folder, key, x.group(1)),
                      content(b), flags=re.I)
         if dark:
             head += ("<style>html{background:#e9e9e9;filter:invert(1) hue-rotate(180deg)}"
@@ -987,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "ok", "text/plain")
         if u.path == "/login":
             return self.login(q)
-        if not self.session_ok():
+        if not (u.path == "/api/cid" and cid_signed(q)) and not self.session_ok():  # signed inline image: see CID_KEY
             if u.path == "/":
                 return self.reply(200, signin_page("This browser is not signed in to the viewer."), "text/html",
                                   {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"})
