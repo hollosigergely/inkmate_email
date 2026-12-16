@@ -16,7 +16,7 @@ Trash) and the copy of a mail you send in Sent. No account is built in; you add 
   across folders and accounts), new mail within seconds (IMAP IDLE push) and a full sync every 10 minutes, stars,
   **New mail**, Reply / Reply all / Forward / **Delete** on every mail, PDF and image attachments open in a new tab,
   upload into `files/`, and the Claude terminal beside or below.
-- Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments, **Attach file…** for a file kept with
+- Drafts are editable in the viewer (From: the sending account, To, Cc, Bcc, Subject, body, attachments, **Attach file…** for a file kept with
   that draft only; autosave; address suggestions from your mail; **Delete**). Claude's concurrent changes are detected
   and you choose whose version to keep. Drafts are plain text unless you ask Claude for a styled HTML mail.
 - Stays fast with tens of thousands of mails (the index above; the mail list draws only the visible rows).

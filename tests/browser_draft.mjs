@@ -86,6 +86,21 @@ try {
   await sleep(300); await shot("draft-light-narrow.png");
   await send("Emulation.clearDeviceMetricsOverride");
 
+  console.log("== sending account (From)");
+  const acct0 = (await disk()).check.account;
+  ok((await val("#d-from")) === acct0 && !(await ev(`document.getElementById("d-from").disabled`)), "From selector shows the draft's account");
+  const other = await ev(`[...document.getElementById("d-from").options].map(o => o.value).find(v => v && v !== ${JSON.stringify(acct0)}) || ""`);
+  if (other) {  // only with two or more accounts
+    await ev(`(() => { const s = document.getElementById("d-from"); s.value = ${JSON.stringify(other)}; s.dispatchEvent(new Event("change")); })()`);
+    await until(`document.getElementById("dstate").textContent === "Saved" && document.querySelector(".apbar .big").textContent.includes(${JSON.stringify(other)})`, "account switch saved");
+    let m = await disk(); ok(m.check.account === other && m.edit.account === other, `switched to ${other}: draft and approval bar`);
+    ok((await val("#d-text")) === "Claude v1", "body text kept");
+    await ev(`(() => { const s = document.getElementById("d-from"); s.value = ${JSON.stringify(acct0)}; s.dispatchEvent(new Event("change")); })()`);
+    await until(`document.getElementById("dstate").textContent === "Saved" && document.querySelector(".apbar .big").textContent.includes(${JSON.stringify(acct0)})`, "switch back saved");
+    m = await disk(); ok(m.check.account === acct0, "switched back");
+    await shot("draft-from.png");
+  } else console.log("  (one account: switching not tested)");
+
   console.log("== autosave");
   await type("#d-text", " plus **my** typing\n- a\n- b");
   ok((await state()) === "Not saved" && (await sendDisabled()), "right after typing: 'Not saved' and send disabled");

@@ -33,7 +33,7 @@ themselves with the **Approve & send** button in the viewer (the page you are em
   text and HTML (`--text` alone on an HTML draft rebuilds the standard card from the text).
 - **Write plain text drafts** (`--text`/`--text-file`) unless the user asks for a styled HTML mail (`--html`/`--html-file`). **When the user asks to change a draft, always use `--update` on that draft, never write a new one.**
   `--drop-attach NAME` leaves a forwarded attachment out.
-- **The user can edit a draft by hand in the viewer** (To, Cc, Subject, body text, attachments; autosaved into the same
+- **The user can edit a draft by hand in the viewer** (From = the sending account, To, Cc, Bcc, Subject, body text, attachments; autosaved into the same
   file). **Before you change a draft, re-read it** (`inkmate check drafts/<name>.eml` and look at the text) and build on
   what is there now, not on your last version; then use `--update` as above. Options you do not pass keep the user's edits.
   If you send a new `--text`, it replaces the body: include what the user wants to keep.

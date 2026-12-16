@@ -2066,6 +2066,15 @@ def recipients(msg):
 DRAFT_KEYS = ("reply", "forward", "all", "to", "cc", "bcc", "subject", "text", "html", "title", "attach", "account", "drop")
 
 
+def full_refs(old):
+    """A draft's stored reply/forward ref with its source account spelled out (drafts made before refs were stored
+    that way have "INBOX #55" with the account in old["account"]), so switching the sending account keeps the source."""
+    for k in ("reply", "forward"):
+        if old.get(k):
+            a, f, n = parse_ref(old[k], old.get("account"))
+            old[k] = [f"{a.id} {f} #{n}"]
+
+
 def draft_update_args(args):
     """--update drafts/x.eml: rebuild THAT draft (same file) from the options it was made with, overridden by the
     options given now. Body: if any body option is given, both text and HTML come from the new options only."""
@@ -2076,6 +2085,7 @@ def draft_update_args(args):
     if not side.is_file():
         sys.exit(f"{target.name} was not made by `draft` (no {side.name}); rebuild it with --name {target.stem} --force")
     old = json.loads(side.read_text())
+    full_refs(old)
     args.text, args.html = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
     args.text_file = args.html_file = None
     new_body = args.text is not None or args.html is not None
@@ -2108,6 +2118,12 @@ def draft_cmd(args):
     if ref_arg:
         s_acct, s_folder, s_num = parse_ref(ref_arg, args.account)
         src = get_message(s_acct, s_folder, s_num)[2]
+        # stored with its account ("work INBOX #55"): the source mail stays the same when the sending account changes
+        full = [f"{s_acct.id} {s_folder} #{s_num}"]
+        if args.reply:
+            args.reply = full
+        else:
+            args.forward = full
     acct = get_account(args.account) if args.account else (s_acct if src is not None else get_account(None))
     sig = acct.signature()
     text = read_arg(args.text, args.text_file) or ""
@@ -2274,13 +2290,14 @@ def draft_view(path):
     for ap in old.get("attach") or []:
         n = safe_name(Path(ap).name)
         files.append({"path": ap, "name": n, "size": sizes.get(n)})
-    return {"editable": True, "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
+    acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
+    return {"editable": True, "account": acct.id if acct else None, "from": str(msg["From"] or ""), "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
             "subject": str(msg["Subject"] or ""), "text": text, "attach": files,
             "forwarded": [{"name": n, "size": sizes.get(n)} for n in old.get("forwarded") or []],
             "drop": list(old.get("drop") or [])}
 
 
-def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc=""):
+def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", account=None):
     """Rewrite a draft from the editor's fields. Same file, same builder as `draft --update`; the sidecar is updated
     too. Refuses (DraftStale) if the file no longer hashes to base_sha. Never sends. The body is the plain text with
     simple marks. A plain draft stays plain text; a draft with HTML (Claude wrote it on request) gets its HTML rebuilt
@@ -2294,9 +2311,18 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc=""):
         raise ValueError("this draft was not made by `inkmate draft`; it cannot be edited here")
     old = json.loads(side.read_text())
     msg = email.message_from_bytes(target.read_bytes(), policy=policy.default)
-    acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
-    if acct is None:
-        raise ValueError("the draft's From is not a configured account")
+    if account:  # the editor's From selector: send from another configured account (signature and From follow)
+        acct = next((a for i, a in accounts().items() if i.lower() == str(account).lower()), None)
+        if acct is None:
+            raise ValueError(f"unknown account {account!r}")
+    else:
+        acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
+        if acct is None:
+            raise ValueError("the draft's From is not a configured account")
+    try:
+        full_refs(old)
+    except SystemExit as e:  # the replied-to / forwarded mail is gone
+        raise ValueError(str(e.code))
     subject = " ".join(str(subject or "").split())  # may be empty while writing; check_data blocks sending it
     text = str(text or "").replace("\r\n", "\n")  # may be empty while writing; check_data blocks sending an empty reply
     if len(text) > 200_000:

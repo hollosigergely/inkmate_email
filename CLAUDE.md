@@ -80,13 +80,13 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   builds the `.eml` + `.preview.html` in `drafts/`.
 - `draft --update drafts/<file>.eml [changed options]`: change that draft in place (same file); when I ask to change a
   draft, update it, never create a new one. The viewer reloads an open draft when it changes. **I may have edited the
-  draft by hand in the viewer** (To, Cc, Bcc, Subject, body text, attachments; autosaved into the same file), so
+  draft by hand in the viewer** (From = sending account, To, Cc, Bcc, Subject, body text, attachments; autosaved into the same file), so
   **re-read it first** (`check drafts/<file>.eml`, or show it) and build on what is there now, not on your last version.
   Options you do not pass are kept, including my hand edits. `--drop-attach NAME` leaves a forwarded attachment out.
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. My own command; **Claude never runs it (see top).**
-- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable To/Cc/Bcc/Subject/body/attachments with
+- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
   mail, upload, Claude terminal pane). A draft's **Attach file…** button (or dropping files on an open draft) attaches

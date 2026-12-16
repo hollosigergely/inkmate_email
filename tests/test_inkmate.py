@@ -279,6 +279,43 @@ class T(unittest.TestCase):
         self.assertEqual(len(SENT), n + 1)
         self.assertEqual(send(chk["sha256"]), 404)  # one approval, one send
 
+    def test_draft_switch_account(self):
+        """The editor's From selector: a draft moves to another account (From, signature, Message-ID domain);
+        a reply keeps replying to the same mail, also for drafts stored before refs carried the account."""
+        self.draft("--reply", "alpha", "INBOX", "1", "--text", "hello", "--name", "sw1")
+        path = R / "drafts" / "sw1.eml"
+        side = json.loads(path.with_suffix(".args.json").read_text())
+        self.assertEqual(side["reply"], ["alpha INBOX #1"])  # stored with its account
+        irt = self.parse("sw1")["In-Reply-To"]
+        sha = lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(inkmate.draft_view(path)["account"], "alpha")
+        inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [], account="BETA")
+        m = self.parse("sw1")
+        self.assertIn("beta@example.test", str(m["From"]))
+        self.assertTrue(str(m["Message-ID"]).endswith("@example.test>"))
+        plain = m.get_body(("plain",)).get_content()
+        self.assertIn("Beta Tester", plain)
+        self.assertNotIn("Alpha Tester", plain)
+        self.assertEqual(m["In-Reply-To"], irt)  # still the reply to alpha INBOX #1
+        self.assertEqual(inkmate.draft_view(path)["account"], "beta")
+        self.assertEqual(inkmate.check_data(path.read_bytes(), path.name)["account"], "beta")
+        inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [])  # no account: keeps beta
+        self.assertIn("beta@example.test", str(self.parse("sw1")["From"]))
+        before = path.read_bytes()
+        with self.assertRaises(ValueError):
+            inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [], account="nope")
+        self.assertEqual(path.read_bytes(), before)
+        # an older draft: ref without account ("INBOX #1", account in the sidecar)
+        side = json.loads(path.with_suffix(".args.json").read_text())
+        side.update(reply=["INBOX", "1"], account="alpha")
+        path.with_suffix(".args.json").write_text(json.dumps(side))
+        inkmate.draft_edit("sw1.eml", sha(), "bob@example.org", "", "Re: x", "hello", [], [], account="beta")
+        self.assertEqual(self.parse("sw1")["In-Reply-To"], irt)
+        self.draft("--update", "drafts/sw1.eml", "--account", "alpha")  # Claude's --update can switch too
+        m = self.parse("sw1")
+        self.assertIn("alpha@example.test", str(m["From"]))
+        self.assertEqual(m["In-Reply-To"], irt)
+
     def test_draft_edit_endpoint(self):
         port = 8042
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")

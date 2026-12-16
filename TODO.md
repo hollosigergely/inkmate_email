@@ -1,5 +1,29 @@
 # Inkmate TODO
 
+## Next (decided 2026-12-16)
+
+1. **Close the `/api/send` gap first.** Today any local process can send: `/api/send` (webview.py
+   `approve_and_send`) checks only Host, Origin and the draft SHA-256. curl can set all of them, and the SHA comes
+   from the approval summary or can be computed. Fix: the browser must hold a secret that a plain local program does
+   not have (e.g. an HttpOnly session cookie set from a one-time login link printed in the mail container's log,
+   or the ttyd-style credential). Required for every state-changing POST, above all `/api/send`. This must come
+   before host agents learn about Inkmate.
+2. **Drafts from other agents on the host: a drop folder.** A host folder (e.g. `~/inkmate-outbox/`) is bind-mounted
+   into the mail container (like `docker-compose.files.yml`). An agent writes a request (versioned format; JSON or
+   Markdown with frontmatter: to, cc, bcc, subject, account, body, optional html, attachment files next to it,
+   the agent's name). The mail container watches the folder (polling ~2 s), builds the draft with the normal
+   `inkmate draft` builder (From, signature, reply headers, house style), copies attachments into
+   `drafts/<draft>.files/`, and moves the request to `done/` (with the draft name) or `failed/` (with an error file).
+   The viewer marks such drafts "from agent X". The folder can only create drafts, never send. Agents need no
+   Docker, no network, no secrets.
+   - Rejected: `docker compose exec … inkmate draft` from the host (needs Docker = root, reaches `send` and the
+     secrets); an authenticated HTTP endpoint (hands out a token, widens the API next to `/api/send`). Maybe later,
+     if an agent needs an immediate answer.
+   - Open: whether requests may reply to an existing mail (`reply_to: "work INBOX #55"`, which needs the agent to
+     read mail) or only by Message-ID / new mails.
+   - Ship an example skill in `docs/`: write the request, then tell the user to review it in the viewer's Drafts
+     tab; never claim a mail was sent.
+
 ## Later
 
 - **Tokens in a keyring instead of files.** In the Docker stack, mail tokens and passwords are

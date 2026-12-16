@@ -282,6 +282,10 @@
   .dform .fld input { flex:1; min-width:0; }
   .dform .lnk { border:none; background:none; color:var(--muted); font:inherit; font-size:11.5px; padding:3px 6px; border-radius:5px; cursor:pointer; }
   .dform .lnk:hover { color:var(--accent); background:var(--soft); }
+  .dform select { justify-self:start; max-width:100%; padding:6px 9px; border-radius:7px; border:1px solid var(--line2);
+                  background:var(--solid2); color:var(--text); font:inherit; outline:none; }
+  .dform select:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--soft); }
+  .dform select:disabled { opacity:.7; }
   .dform input, .dtext { width:100%; padding:7px 11px; border-radius:7px; border:1px solid var(--line2); background:var(--solid2);
                          color:var(--text); font:inherit; outline:none; transition:border-color .15s, box-shadow .15s; }
   .dform input:focus, .dtext:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--soft); }
@@ -871,7 +875,7 @@ async function keepMine() {  // save my text over whatever is on disk now (the n
   } catch (e) { toast("Cannot load the draft: " + e.message, 4000); }
 }
 function formFields() {
-  return { to: $("d-to").value, cc: $("d-cc").value, bcc: $("d-bcc").value, subject: $("d-subject").value, text: $("d-text").value };
+  return { account: $("d-from").value, to: $("d-to").value, cc: $("d-cc").value, bcc: $("d-bcc").value, subject: $("d-subject").value, text: $("d-text").value };
 }
 function markDirty() {
   if (!D) return;
@@ -920,6 +924,8 @@ function applyDraft(m) {  // show this on-disk version (first load, Claude's ver
   $("d-to").value = on ? ed.to : m.check.to; $("d-cc").value = on ? ed.cc : m.check.cc; $("d-subject").value = on ? ed.subject : m.check.subject;
   $("d-text").value = on ? ed.text : ed.reason;
   $("d-bcc").value = on ? ed.bcc || "" : m.check.bcc || "";
+  fillFrom(on ? ed.account : m.check.account, on ? ed.from : m.check.from);
+  $("d-from").disabled = !on;
   for (const id of ["d-to", "d-cc", "d-bcc", "d-subject", "d-text"]) $(id).disabled = !on;
   showCopy("cc", !!$("d-cc").value || D.showcc, false); showCopy("bcc", !!$("d-bcc").value || D.showbcc, false);
   for (const k of ["cc", "bcc"]) $("add-" + k).disabled = !on;
@@ -932,6 +938,12 @@ async function leaveDraft() {  // before showing something else: write out unsav
   if (!D.conflict) { D.timer = null; await save(); while (D?.saving) await new Promise(r => setTimeout(r, 50)); }
   if (!D.dirty) return true;
   return confirm(D.conflict ? "Claude changed this draft and you have unsaved changes. Discard yours?" : "This draft could not be saved. Discard your changes?");
+}
+function fillFrom(id, from) {  // the sending account: every configured account; an unknown From is shown but cannot be kept
+  const sel = $("d-from"), accs = S.state?.accounts || [];
+  sel.replaceChildren(...accs.map(a => el("option", { value: a.id }, `${a.id} · ${a.name ? a.name + " <" + a.address + ">" : a.address}`)));
+  if (!accs.some(a => a.id === id)) sel.prepend(el("option", { value: "", disabled: true }, `${from || "—"} (not a configured account: pick one)`));
+  sel.value = accs.some(a => a.id === id) ? id : "";
 }
 function showCopy(k, show, focus = show) {  // Cc / Bcc lines: hidden while empty; the To line's buttons add them
   if (!D) return;
@@ -947,6 +959,8 @@ function showDraft(m, key) {
   const code = el("code", { title: "Click to copy", onclick: () => { navigator.clipboard?.writeText(ref); toast("Copied: " + ref); } }, ref);
   rd.replaceChildren(
     el("div", { class: "dform" },
+      el("label", { for: "d-from" }, "From"),
+      el("select", { id: "d-from", title: "The account this mail is sent from (its address and signature)" }),
       el("label", { for: "d-to" }, "To"),
       el("div", { class: "fld" }, el("input", { id: "d-to", autocomplete: "off", spellcheck: "false" }),
         el("button", { class: "lnk", id: "add-cc", title: "Add a Cc (copy) line", onclick: () => showCopy("cc", true) }, "Cc"),
@@ -960,6 +974,7 @@ function showDraft(m, key) {
         el("div", { class: "achips" })),
       el("div", { class: "dprev" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer", title: "Rendered mail" }))));
   for (const id of ["d-to", "d-cc", "d-bcc", "d-subject", "d-text"]) $(id).addEventListener("input", markDirty);
+  $("d-from").addEventListener("change", () => { markDirty(); save(); });  // a choice, not typing: save at once
   suggest($("d-to")); suggest($("d-cc")); suggest($("d-bcc"));
   applyDraft(m);
 }
