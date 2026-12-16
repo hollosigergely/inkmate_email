@@ -17,8 +17,8 @@ sent only by the mail container, after your approval.
 ```
 docker compose up -d
 ┌─ mail ──────────────────────────────────┐    ┌─ claude ─────────────────────────────┐
-│ sync: every account, every 2 min,       │    │ Claude Code (your subscription),     │
-│   read-only IMAP                        │    │   shown in the viewer through ttyd   │
+│ sync: IDLE push + full every 10 min;    │    │ Claude Code (your subscription),     │
+│   server changes only on my action      │    │   shown in the viewer through ttyd   │
 │ viewer :8025 (+ Claude pane, upload)    │    │ inkmate list/show/attachments/       │
 │ send + "Approve & send" button          │    │   draft/check (no sync, no send)     │
 │ tokens/passwords: volume `secrets`      │    │ no tokens, no `secrets` volume       │
@@ -265,8 +265,8 @@ Viewer features:
 Design preferences (the user's taste; keep when changing the UI):
 - Light, white theme (mint/cyan accent `#0b9a70`), sleek and modern; the Claude terminal pane stays dark.
 - Compact: small fonts (13 px body), tight list rows and headers; the mail content gets the space.
-- A quiet animated background (drifting envelopes, never distracting, paused in hidden tabs, off for reduced motion;
-  no on/off switch).
+- A quiet background of envelopes, never distracting; static since 2026-12-15 (the animation cost about one CPU core
+  in the browser); no on/off switch.
 - Movable dividers; the terminal pane can sit at the side or the bottom. Ink-drop favicon and app icon.
 
 ### Follow-up: Docker stack only, no host mode (2026-12-15)
@@ -305,3 +305,21 @@ once, queue `.seen-pending.json`, a background pusher in the viewer takes the sy
 server's read/unread over (queued marks win). UIDs are recorded per folder in `.inkmate-uids.json` at download; mails
 from before are linked once by Message-ID. Browser-only read marks (localStorage) are gone. Downloading still selects
 read-only and uses BODY.PEEK; nothing else on the server is ever changed; Claude's `show` never marks read.
+(Later extended to stars, deleting and the copy to Sent, see below.)
+
+### Follow-up: stars, delete, push, attach, copy to Sent (2026-12-15 to 2026-12-16)
+Server changes are now exactly four, all only on the user's action, each queued per account and pushed in the
+background or by the next sync: the read flag (above), **stars** (`\Flagged` both ways, `.flag-pending.json`; Claude
+reads stars, never sets them), **delete** (viewer button or `inkmate delete`, after a question; moved to the server's
+Trash, `.delete-pending.json`; Claude never deletes) and the **copy to Sent** (below).
+- **Push sync**: one IMAP IDLE connection per account on INBOX (read-only; renewed every 24 min; NOOP every minute
+  where IDLE is missing; reconnect from 15 s up to 10 min), a change there syncs that account; a full sync every 10 min.
+- **Attach file…** in an open draft: the file is kept in `drafts/<draft>.files/` for that draft only (not `files/`),
+  removed when the draft is sent or deleted.
+- **Copy to Sent**: after a send the exact mail is APPENDed (marked read) to the folder the server marks `\Sent`
+  (`.sent-pending.json`, Retry in the viewer). Per account `inkmate account sent-copy ID on|off`, default on for `imap`
+  and off for `outlook`/`gmail`: Microsoft 365 and Gmail file sent mail themselves, and Microsoft 365 does not merge
+  an APPENDed copy with its own (tried: a duplicate each time). A wait-and-check-by-Message-ID variant was built and
+  dropped as too complicated for the user's taste.
+- **Static background**: the animated envelopes with backdrop blur cost about one CPU core in Chrome; now static and
+  the page repaints only on change (~5%).

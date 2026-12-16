@@ -1,11 +1,11 @@
 # Inkmate
 
-Inkmate downloads your mail (IMAP; the only thing it changes on the server is marking a mail read when you open it)
-from several accounts, shows it in a local web viewer, and lets an AI
+Inkmate downloads your mail (IMAP) from several accounts, shows it in a local web viewer, and lets an AI
 assistant (Claude) read it and write reply drafts with attachments. **Nothing is sent without your approval**: you read the
 draft summary in the viewer and press **Approve & send**; the server sends only if the draft is byte-identical to what you
-saw. Claude never sends: in its container it cannot, and it never runs the send command for you. No account is built in;
-you add your own.
+saw. Claude never sends: in its container it cannot, and it never runs the send command for you. On the mail server
+Inkmate changes only what you do in the viewer: the read flag of a mail you open, stars, mails you delete (moved to the
+Trash) and the copy of a mail you send in Sent. No account is built in; you add your own.
 
 - Providers: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app password), any IMAP/SMTP server.
 - Search: a SQLite full-text index per account (`Maildir/<account>/.inkmate.db`), fast with tens of thousands of mails.
@@ -13,12 +13,13 @@ you add your own.
   (`kovacs` finds Kovács); `"exact phrase"`, `-word`, `a OR b`, `from:` `to:` `cc:` `subject:` `body:`,
   `after:2025-01` `before:2025-03-15`.
 - Viewer: all accounts and "All inboxes", full-text search, the conversation of the open mail (a slim box, also
-  across folders and accounts), new mail within seconds (IMAP IDLE push) and a full sync every 10 minutes, **New mail**, Reply / Reply all / Forward on every
-  mail, PDF and image attachments open in a new tab, upload into `files/`, and the Claude terminal beside or below.
-- Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments; autosave; address suggestions from your mail;
-  **Delete**). Claude's concurrent changes are detected and you choose whose version to keep. Drafts are plain text
-  unless you ask Claude for a styled HTML mail.
-- Stays fast with thousands of mails (a small index per folder; the mail list draws only the visible rows).
+  across folders and accounts), new mail within seconds (IMAP IDLE push) and a full sync every 10 minutes, stars,
+  **New mail**, Reply / Reply all / Forward / **Delete** on every mail, PDF and image attachments open in a new tab,
+  upload into `files/`, and the Claude terminal beside or below.
+- Drafts are editable in the viewer (To, Cc, Bcc, Subject, body, attachments, **Attach file…** for a file kept with
+  that draft only; autosave; address suggestions from your mail; **Delete**). Claude's concurrent changes are detected
+  and you choose whose version to keep. Drafts are plain text unless you ask Claude for a styled HTML mail.
+- Stays fast with tens of thousands of mails (the index above; the mail list draws only the visible rows).
 - Runs as a Docker stack of two containers: `mail` (sync, viewer, send, secrets) and `claude` (Claude Code in a terminal
   in the viewer; no secrets, no send, network only to Anthropic). Python standard library only, no host install.
 - Data (mail, drafts, accounts) stays on your machine, in Docker volumes; tokens and passwords are files (mode 600) in a

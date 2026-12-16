@@ -6,25 +6,23 @@ viewer (`inkmate serve`) and Claude both use the same code and data.
 Inkmate runs only as its Docker stack, so every command runs inside a container:
 
 ```sh
-docker compose exec -u 10001 mail inkmate list           # from the host, in the mail container
-inkmate list                                             # in the Claude terminal pane (the claude container)
+docker compose exec mail inkmate list    # from the host, in the mail container
+inkmate list                             # in the Claude terminal pane (the claude container)
 ```
 
-Use `-u 10001` (the app user) with `docker compose exec`: as root the command cannot read the data volumes. Interactive
-commands (`account add`, `login`) need a terminal: leave out `-T`.
+In the containers `inkmate` always runs as the unprivileged app user (uid 10001), also when `docker compose exec`
+starts it as root. Interactive commands (`account add`, `login`, `delete`) need a terminal: leave out `-T`.
 
 **Which container may run what**
 
 | Command | mail container | claude container |
 |---|---|---|
-| `account add`, `account remove`, `account rename`, `login`, `sync`, `send` | yes | refused |
+| `account add`, `account remove`, `account rename`, `account sent-copy`, `login`, `sync`, `send`, `delete` | yes | refused |
 | `account list`, `list`, `search`, `thread`, `show`, `attachments`, `draft`, `check` | yes | yes |
 | `account default`, `scopes`, `serve` | yes | not used |
 
-In the Claude container `send`, `sync`, `login`, `account add`, `account remove` and `account rename` are disabled in
-the code itself
-(`INKMATE_NO_SEND`), and the container has no secrets and no route to a mail server. Claude also never runs `send` on
-the host. Mail is sent only by your click on **Approve & send** in the viewer.
+In the Claude container these are disabled in the code itself (`INKMATE_NO_SEND`), and the container has no secrets and no route to a mail server. Claude also never runs `send` or `delete`
+from the host. Mail is sent only by your click on **Approve & send** in the viewer.
 
 ## Common rules
 
@@ -74,8 +72,8 @@ Security `none` (plain text) is refused outside the test stack (`INKMATE_ALLOW_I
 firewall picks up a new account's servers within about 20 seconds; no rebuild needed.
 
 ```sh
-docker compose exec -u 10001 mail inkmate account add gmail
-docker compose exec -u 10001 mail inkmate account add imap --non-interactive --id home \
+docker compose exec mail inkmate account add gmail
+docker compose exec mail inkmate account add imap --non-interactive --id home \
     --address me@example.org --imap-host imap.example.org --smtp-host smtp.example.org --no-login
 ```
 
@@ -88,9 +86,10 @@ copied to the server's Sent folder (and which folder, as found at the last sync)
 
 Like Thunderbird's "Place a copy in: Sent folder": with `on` each mail you send gets a copy in the account's Sent
 folder on the server. The default is `on` for `imap` accounts and `off` for `outlook` and `gmail`: Microsoft 365 and
-Gmail file every mail sent through them in Sent themselves, so a copy would show up twice there. The folder is the one the server marks `\Sent` (RFC 6154); without
-such a mark, the configured folder named like "Sent"; a `"sent_folder"` entry in the account's config overrides both.
-If an `imap` server files sent mail itself too (you see each sent mail twice), turn it `off` for that account. Refused in the Claude container.
+Gmail file every mail sent through them in Sent themselves, so a copy would show up twice there. The folder is the one
+the server marks `\Sent` (RFC 6154); without such a mark, the configured folder named like "Sent"; a `"sent_folder"`
+entry in the account's config overrides both. If an `imap` server files sent mail itself too (you see each sent mail
+twice), turn it `off` for that account. Refused in the Claude container.
 
 ### `account default ID`
 
@@ -148,7 +147,7 @@ the viewer then syncs that account), and a full sync of all folders every 10 min
 ### `list [FOLDER] [-n N]`
 
 The newest N mails (default 20) of a folder (default INBOX), oldest of them first:
-`NUM`, `*` = unread when downloaded, `@` = has attachments, date, sender, subject.
+`NUM`, `*` = unread, `!` = starred, `@` = has attachments, date, sender, subject.
 
 ```sh
 inkmate list -n 50
@@ -252,11 +251,11 @@ This is what you review before sending.
 ### `send drafts/X.eml`
 
 Sends that one draft through its account's SMTP server and moves it to `sent/`. It refuses a From that is not a
-configured account. With `account sent-copy` on (the default for `imap` accounts) it then puts a copy into the account's Sent folder on the
-server (`APPEND`, marked read, exactly the mail that was sent, Bcc included). If that fails the mail is still sent: the
-copy stays queued (`Maildir/<account>/.sent-pending.json`), the viewer shows "not copied to Sent" with **Retry** under
-the account, and every sync tries again. **This is your command, not Claude's**: Claude never runs it. The usual way to send is the viewer's
-**Approve & send**, which sends only if the draft is byte-identical to the summary you approved.
+configured account. With `account sent-copy` on (the default for `imap` accounts) it then puts a copy into the
+account's Sent folder on the server (`APPEND`, marked read, exactly the mail that was sent, Bcc included). If that
+fails the mail is still sent: the copy stays queued (`Maildir/<account>/.sent-pending.json`), the viewer shows "not
+copied to Sent" with **Retry** under the account, and every sync tries again. **This is your command, not Claude's**:
+Claude never runs it. The usual way to send is the viewer's **Approve & send**, which sends only if the draft is byte-identical to the summary you approved.
 
 ## The viewer
 
@@ -277,7 +276,7 @@ http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
 |---|---|
 | `INKMATE_ROOT` | the data folder (`/app/data` in the containers) |
 | `INKMATE_SECRETS_DIR` | the secrets folder (`/secrets`, mail container only); without it there is no sign-in |
-| `INKMATE_NO_SEND` | set in the Claude container: `send`, `sync`, `login`, `account add/remove/rename` refuse |
+| `INKMATE_NO_SEND` | set in the Claude container: `send`, `sync`, `login`, `delete`, `account add/remove/rename/sent-copy` refuse |
 | `INKMATE_ALLOW_INSECURE` | test stack only: allows plain-text IMAP/SMTP (`security: none`) |
 | `INKMATE_ALLOWED_HOSTS` | viewer: extra `Host` header values it accepts |
 | `INKMATE_TTYD`, `INKMATE_TTYD_CRED` | viewer: where the Claude terminal runs, and its credential file |

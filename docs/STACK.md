@@ -4,7 +4,7 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 
 | | `mail` | `claude` |
 |---|---|---|
-| does | sync (IMAP download; marks mails I open as read, moves mails I delete to the Trash), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
+| does | sync (IMAP download; on the server only my actions: read flag of mails I open, stars, mails I delete to the Trash, the copy of a sent mail in Sent), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
 | secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
 | data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
@@ -34,7 +34,8 @@ docker compose exec mail inkmate account add outlook   # or gmail / imap; prompt
 and the **application (client) ID of your own Entra app registration** (no client ID is shipped). Use `docker compose
 run --rm mail inkmate account add ...` if the stack is not running. The new account is picked up by the viewer's next sync;
 the mail container's firewall learns the new hosts within about 20 seconds, no restart.
-Manage with `inkmate account list|remove ID [--purge]|default ID`, sign in again with `inkmate login ID`.
+Manage with `inkmate account list|remove ID [--purge]|rename OLD NEW|default ID|sent-copy ID on|off` (see
+[inkmate.md](inkmate.md)), sign in again with `inkmate login ID`.
 
 ## Claude sign-in (once)
 
@@ -59,7 +60,7 @@ docker compose up -d claude
 - The draft form shows To and Subject; **Cc** and **Bcc** at the end of the To line add those lines (they stay visible
   while they have an address). Bcc recipients get the mail without the others seeing them; the approval bar and the send
   dialog list them.
-- **New mail** (top bar) starts an empty draft (asks which account when there are several). In To and Cc, typing two or
+- **New mail** (top bar) starts an empty draft (asks which account when there are several). In To, Cc and Bcc, typing two or
   more letters suggests addresses from the downloaded mail (people you wrote to first, accents ignored: `kovacs` finds
   Kovács); arrows + Enter/Tab pick one, Escape closes.
 - **Stars**: ☆ on a row (on hover) or on the open mail, or the `s` key, stars a mail as important (Outlook's flag, Gmail's
@@ -81,6 +82,8 @@ docker compose up -d claude
   unsaved typing (or a save gets 409) it asks "Claude changed this draft. Use Claude's version, or keep yours?"; keep mine saves
   over Claude's. Typing is never lost when the list refreshes, and autosave does not move your cursor. Editing is
   `POST /api/draft/edit` (same Host/Origin/JSON checks as send; only files in `drafts/`); it never sends.
+- After **Approve & send**, an `imap` account's server gets a copy in its Sent folder (Outlook and Gmail file it
+  themselves; `inkmate account sent-copy ID on|off`). A copy that could not be saved shows under the account with **Retry**.
 - Upload files for outgoing mail with **Upload** or by dropping them on the page (they go to `files/`).
 - In an open draft, **Attach file…** (or dropping files while the draft is open) attaches files from your computer to
   that draft only: they are kept in `drafts/<draft>.files/`, not in `files/`, and removed when the draft is sent or

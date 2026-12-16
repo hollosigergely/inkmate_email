@@ -36,8 +36,8 @@
   (`inkmate account sent-copy ID on|off`; default on for `imap`, off for `outlook` and `gmail`); after each send the
   exact mail is `APPEND`ed to the folder the server marks `\Sent`, then that account is synced. Microsoft 365 does not
   merge the copy with its own (HTE and VIK showed the test mail twice); Thunderbird gets no duplicate on HTE only
-  because its copy goes to a separate "Sent" folder (28 mails there), not "Sent Items". A failed copy stays queued, shown with Retry. Not done on purpose:
-  the two earlier TMIT mails in `sent/` (not wanted).
+  because its copy goes to a separate "Sent" folder, not "Sent Items". A failed copy stays queued, shown with Retry.
+  Not done on purpose: the two earlier TMIT mails in `sent/` (not wanted).
 - **Starring (important mails).** Done (2026-12-15): `\Flagged` both ways, star on rows / open mail / `s` key, a
   Starred view and filter, `is:starred` in search, `!` in `list`; Claude reads stars but never sets them.
 - **Search inside attachments.** Text of PDFs and Office files (`pdftotext`, `pandoc`) into the same full-text index.

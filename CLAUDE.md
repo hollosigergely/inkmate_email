@@ -18,7 +18,7 @@
 
 ## Accounts (multi-account, none built in)
 - Accounts are added from the command line only: `inkmate account add outlook|gmail|imap` (prompts, or flags with
-  `--non-interactive`), then `inkmate login ID`. `account list|remove|rename|default` manage them (ids: letters, digits, - _; matched in any case). Config is one JSON file per
+  `--non-interactive`), then `inkmate login ID`. `account list|remove|rename|default|sent-copy` manage them (ids: letters, digits, - _; matched in any case). Config is one JSON file per
   account in `<data>/config/accounts/`, the signature in `<data>/config/signatures/<id>.txt`, an optional default in
   `settings.json` (default = the only account, otherwise `--account ID` is required). No secrets in config.
 - Outlook / Microsoft 365 needs my own app registration: tenant (`organizations` or `common`) and a client ID, both asked
@@ -44,7 +44,7 @@
 
 ## Tool: [inkmate.py](inkmate.py) (`inkmate ...` in the containers; from the host: `docker compose exec mail inkmate ...`)
 Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
-- `account add|list|remove|rename|default`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
+- `account add|list|remove|rename|default|sent-copy`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
   state and stars over. The viewer runs it every 10 minutes, and for one account as soon as its push connection (IMAP
