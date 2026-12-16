@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests (stdlib unittest). Everything runs in a temp INKMATE_ROOT with fake accounts and a MOCK
 SMTP; nothing touches real mail or the network.   Run: python3 tests/test_inkmate.py"""
-import email, email.utils, hashlib, imaplib, json, mailbox, os, subprocess, sys, tempfile, threading, time, unittest
+import email, email.utils, hashlib, imaplib, json, mailbox, os, re, subprocess, sys, tempfile, threading, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -392,7 +392,7 @@ class T(unittest.TestCase):
     def test_viewer_signin(self):
         """Nothing but the sign-in page and icons without a session (also not for a local program that forges Host
         and Origin); a one-time code gives a 30-day session; logout-all ends every session."""
-        port = 8049
+        port = 8052
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
         os.environ["INKMATE_TTYD"] = "127.0.0.1:9"  # a terminal target: /term/ must be refused before connecting
         try:
@@ -470,6 +470,123 @@ class T(unittest.TestCase):
         self.assertIn(f"/login?code=", r.stdout)
         self.assertEqual(req("/login?code=" + r.stdout.split("code=")[1].strip(), op=nr)[0], 303)
         self.assertEqual(inkmate.session_check("x" * 40), None)
+
+    def test_agent_api(self):
+        """Drafts from other agents: a bearer token that can only create new-mail drafts and read their status."""
+        import base64
+        port = 8053
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        plain = urllib.request.build_opener()  # an agent: no browser session
+        bot, one = inkmate.agent_add("bot"), inkmate.agent_add("one", ["BETA"])
+        with self.assertRaises(ValueError):
+            inkmate.agent_add("bot")  # exists
+        with self.assertRaises(ValueError):
+            inkmate.agent_add("x", ["nope"])
+
+        def call(path, body=None, token=bot, h=None, raw=None):
+            data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+            hd = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {}), **(h or {})}
+            r = urllib.request.Request(B + path, data=data, method="POST" if data is not None else "GET", headers=hd)
+            try:
+                with plain.open(r) as x: return x.status, json.loads(x.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+        b64 = lambda b: base64.b64encode(b).decode()
+        mail = {"to": ["Anna <anna@example.org>"], "subject": "Weekly report", "text": "Hello Anna,\n\nthe report.",
+                "attachments": [{"name": "../../report.txt", "content_base64": b64(b"numbers")}]}
+        # who may call
+        self.assertEqual(call("/agent/v1/drafts", mail, token=None)[0], 401)
+        self.assertEqual(call("/agent/v1/drafts", mail, token="ink_" + "x" * 43)[0], 401)
+        self.assertEqual(call("/agent/v1/drafts", mail, token=None, h={"Cookie": f"inkmate_{port}={SID}"})[0], 401)  # not the session
+        self.assertEqual(call("/agent/v1/drafts", mail, h={"Origin": "http://evil.test"})[0], 403)
+        self.assertEqual(call("/api/state", token=bot)[0], 401)  # the token opens nothing of the viewer (no mail)
+        self.assertEqual(call("/agent/v1/drafts", raw=b"to=x", h={"Content-Type": "text/plain"})[0], 415)
+        # a draft
+        c, d = call("/agent/v1/drafts", mail)
+        self.assertEqual(c, 201, d)
+        name = d["draft"]
+        self.assertTrue(name.startswith("bot-weekly-report-"))
+        self.assertEqual((d["status"], d["check"]["account"], d["check"]["problems"]), ("waiting", "alpha", []))
+        m = self.parse(name[:-4])
+        self.assertEqual((str(m["To"]), str(m["Subject"])), ("Anna <anna@example.org>", "Weekly report"))
+        self.assertIn("alpha@example.test", str(m["From"]))
+        self.assertEqual(m.get_content_type(), "multipart/mixed")
+        self.assertIn("Alpha Tester", m.get_body(("plain",)).get_content())  # the account's signature
+        self.assertEqual([(a.get_filename(), a.get_payload(decode=True)) for a in m.iter_attachments()], [("report.txt", b"numbers")])
+        side = json.loads((R / "drafts" / name).with_suffix(".args.json").read_text())
+        self.assertEqual(side["agent"], "bot")
+        lst = json.loads(urllib.request.urlopen(f"{B}/api/list?a=&f=Drafts").read())  # the viewer (signed in) marks it
+        self.assertEqual(next(x for x in lst if x["key"] == name)["agent"], "bot")
+        self.assertIn({"key": name, "agent": "bot"}, json.loads(urllib.request.urlopen(f"{B}/api/state").read())["agent_drafts"])
+        # idempotency
+        k = dict(mail, idempotency_key="report-2026-50")
+        c, d1 = call("/agent/v1/drafts", k); self.assertEqual(c, 201)
+        c, d2 = call("/agent/v1/drafts", k); self.assertEqual((c, d2["draft"]), (200, d1["draft"]))
+        self.assertEqual(call("/agent/v1/drafts", dict(k, subject="Other"))[0], 409)
+        # accounts
+        self.assertEqual(call("/agent/v1/drafts", dict(mail, attachments=[]), token=one)[1]["check"]["account"], "beta")
+        self.assertEqual(call("/agent/v1/drafts", dict(mail, account="alpha"), token=one)[0], 403)
+        self.assertEqual(call("/agent/v1/drafts", dict(mail, account="nope"))[0], 400)
+        self.assertEqual(call("/agent/v1/drafts", dict(mail, account="BETA"))[1]["check"]["account"], "beta")
+        # validation: nothing written
+        n_drafts = len(list((R / "drafts").glob("*.eml")))
+        for bad in (dict(mail, to=[]), dict(mail, to=["not an address"]), dict(mail, subject=" "), dict(mail, text=""),
+                    dict(mail, in_reply_to="<x@y>"), dict(mail, attachments=[{"name": "a", "content_base64": "!!"}]),
+                    dict(mail, attachments=[{"name": "a"}]), dict(mail, to="anna@example.org; x"), ["a list"]):
+            c, e = call("/agent/v1/drafts", bad)
+            self.assertEqual(c, 400, (bad, e))
+        self.assertEqual(call("/agent/v1/drafts", raw=b"{not json")[0], 400)
+        old = inkmate.MAX_ATTACH
+        inkmate.MAX_ATTACH = 4
+        try:
+            self.assertEqual(call("/agent/v1/drafts", mail)[0], 413)
+        finally:
+            inkmate.MAX_ATTACH = old
+        self.assertEqual(len(list((R / "drafts").glob("*.eml"))), n_drafts)
+        self.assertEqual([p for p in (R / "drafts").glob("bot-*.files") if not p.with_suffix(".eml").exists()], [])
+        c, d = call("/agent/v1/drafts", dict(mail, html="<p>Hello <b>Anna</b></p>", attachments=[]))
+        self.assertEqual(c, 201)
+        self.assertIn("<b>Anna</b>", self.parse(d["draft"][:-4]).get_body(("html",)).get_content())  # house style on request
+        # status: own drafts only; waiting -> edited by the user (still the agent's) -> sent / deleted
+        self.assertEqual(call(f"/agent/v1/drafts/{name}", token=one)[0], 404)
+        self.assertEqual(call("/agent/v1/drafts/nothing.eml")[0], 404)
+        path = R / "drafts" / name
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        inkmate.draft_edit(name, sha, "anna@example.org", "", "Weekly report", "Edited by me", side["attach"], [])
+        self.assertEqual(json.loads(path.with_suffix(".args.json").read_text())["agent"], "bot")  # the mark stays
+        c, st = call(f"/agent/v1/drafts/{name}")
+        self.assertEqual((c, st["status"]), (200, "waiting"))
+        self.assertEqual(call("/api/send", {"draft": name, "sha256": st["check"]["sha256"]})[0], 401)  # a token never sends
+        n_sent = len(SENT)
+        r = urllib.request.Request(f"{B}/api/send", data=json.dumps({"draft": name, "sha256": st["check"]["sha256"]}).encode(),
+                                   method="POST", headers={"Content-Type": "application/json", "Origin": B})
+        self.assertEqual(urllib.request.urlopen(r).status, 200)  # the user's Approve & send
+        self.assertEqual(len(SENT), n_sent + 1)
+        del SENT[n_sent:]
+        self.assertEqual(call(f"/agent/v1/drafts/{name}")[1]["status"], "sent")
+        p2 = R / "drafts" / d1["draft"]
+        inkmate.draft_delete(d1["draft"], hashlib.sha256(p2.read_bytes()).hexdigest())
+        self.assertEqual(call(f"/agent/v1/drafts/{d1['draft']}")[1]["status"], "deleted")
+        # rate limit, then revoke
+        old = inkmate.AGENT_RATE
+        inkmate.AGENT_RATE = len(inkmate._ledger("bot"))
+        try:
+            self.assertEqual(call("/agent/v1/drafts", mail)[0], 429)
+        finally:
+            inkmate.AGENT_RATE = old
+        self.assertTrue(inkmate.agent_revoke("bot"))
+        self.assertEqual(call("/agent/v1/drafts", mail)[0], 401)
+        # CLI
+        r = run("agent", "add", "CliBot", "--accounts", "beta")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tok = re.search(r"ink_[A-Za-z0-9_-]+", r.stdout).group(0)
+        self.assertNotIn(tok, (Path(os.environ["INKMATE_SECRETS_DIR"]) / "agents" / "agents.json").read_text())  # hash only
+        self.assertEqual(call("/agent/v1/drafts", dict(mail, attachments=[]), token=tok)[0], 201)
+        self.assertRegex(run("agent", "list").stdout, r"clibot\s+accounts: beta\s+drafts: 1")
+        self.assertIn("revoked", run("agent", "revoke", "clibot").stdout)
+        self.assertEqual(call("/agent/v1/drafts", mail, token=tok)[0], 401)
+        self.assertNotEqual(run("agent", "add", "bad name").returncode, 0)
 
     def test_draft_edit_endpoint(self):
         port = 8042

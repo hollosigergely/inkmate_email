@@ -15,7 +15,7 @@ from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import inkmate
 
@@ -99,7 +99,11 @@ def draft_summary(key, path):
         if ck in _cache:
             return _cache[ck]
     s = inkmate.summarize(path)
-    s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime,
+    try:
+        agent = json.loads(path.with_suffix(".args.json").read_text()).get("agent")
+    except (OSError, ValueError):
+        agent = None
+    s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime, agent=agent,
              text=fold(" ".join([s["frm_all"], s["rcpt_all"], s["subject"], s["body"]])))
     with _lock:
         _cache[ck] = s
@@ -129,7 +133,7 @@ def numbered(a, folder, q=""):
             items = [i for i in items if i["key"] in keys]
     return [{"key": s["key"], "ts": s["ts"], "from": s["from"], "to": s["to"], "subject": s["subject"],
              "snippet": s["snippet"], "unread": s["unread"], "starred": s.get("starred", False), "att": s["att"],
-             "num": s["num"]} for s in items]
+             "num": s["num"], "agent": s.get("agent")} for s in items]
 
 
 def num_of(a, folder, key):
@@ -508,12 +512,13 @@ def state():
                              "folders": acct.local_folders, "unread": unread, "sent_pending": pend})
     dr = files_of("", DRAFTS)
     drafts = len(dr)
+    agent_drafts = [{"key": k, "agent": a} for k, p, _ in dr if (a := draft_summary(k, p).get("agent"))]
     for k, p, fl in dr:
         h.update(f"drafts/{p.name}/{p.stat().st_mtime_ns}\n".encode())
     files = sorted((ROOT / "files").glob("*")) if (ROOT / "files").is_dir() else []
     for p in files:
         h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
-    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts, "starred": starred,
+    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts, "starred": starred, "agent_drafts": agent_drafts,
             "default_account": inkmate.settings().get("default_account"),
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
@@ -695,9 +700,45 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             up.close()
 
+    # ----- agent API (drafts from other agents; a bearer token, never the browser session) -----
+    def agent_api(self, u):
+        self.close_connection = True  # a refused request may leave its body unread
+        if not self.origin_ok():  # agents send no Origin; a web page that tries gets nothing
+            return self.reply(403, {"error": "forbidden"})
+        agent = inkmate.agent_auth(self.headers.get("Authorization"))
+        if not agent:
+            return self.reply(401, {"error": "missing or invalid agent token"}, headers={"WWW-Authenticate": "Bearer"})
+        try:
+            if self.command == "POST" and u.path == "/agent/v1/drafts":
+                if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                    return self.reply(415, {"error": "send application/json"})
+                d = json.loads(self.body_bytes(inkmate.AGENT_MAX_BODY) or b"null")
+                with DRAFT_LOCK:
+                    code, out = inkmate.agent_draft(agent, d)
+                if code == 201:
+                    print(time.strftime("%H:%M:%S"), f"agent {agent}: new draft {out['draft']} (waiting for approval)", flush=True)
+                return self.reply(code, out)
+            m = re.fullmatch(r"/agent/v1/drafts/([^/]+)", u.path)
+            if self.command in ("GET", "HEAD") and m:
+                out = inkmate.agent_status(agent, unquote(m.group(1)))
+                return self.reply(404, {"error": "no such draft of this agent"}) if out is None else self.reply(200, out)
+        except OverflowError:
+            return self.reply(413, {"error": "request too large"})
+        except inkmate.AgentError as e:
+            return self.reply(e.code, {"error": str(e)})
+        except ValueError as e:  # bad JSON
+            return self.reply(400, {"error": f"bad request: {e}"})
+        except Exception as e:
+            return self.reply(500, {"error": str(e)})
+        return self.reply(404, {"error": "not found"})
+
     def do_POST(self):
         u = urlsplit(self.path)
-        if not self.local() or not self.origin_ok():
+        if not self.local():
+            return self.reply(403, {"error": "forbidden"})
+        if u.path.startswith("/agent/"):
+            return self.agent_api(u)
+        if not self.origin_ok():
             return self.reply(403, {"error": "forbidden"})
         if not self.session_ok():
             return self.reply(401, {"error": "not signed in", "signin": True})
@@ -922,6 +963,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():
             return self.reply(403, "forbidden", "text/plain")
         u = urlsplit(self.path)
+        if u.path.startswith("/agent/"):
+            return self.agent_api(u)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path in STATIC:  # icons only: no data
             return self.reply(200, (CODE / "web" / u.path[1:]).read_bytes(), STATIC[u.path],

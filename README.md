@@ -36,6 +36,9 @@ Open http://localhost:8025 and sign in: the viewer needs a session, also on loca
 machine could read mail or send). The first start prints a one-time sign-in link in `docker compose logs mail`; get a
 new one any time with `docker compose exec mail inkmate viewer link`. A link works once, within 10 minutes; you then
 stay signed in for 30 days, renewed while you use the viewer. `inkmate viewer logout-all` ends every session.
+Other agents (e.g. a Claude Code agent with a skill) can prepare new mails as drafts for you to approve: give each a
+token (`docker compose exec mail inkmate agent add NAME`); see [docs/agent-api.md](docs/agent-api.md) and the example
+skill in [docs/skills/inkmate-draft/](docs/skills/inkmate-draft/SKILL.md).
 Outlook needs your own Entra app registration (public client, device-code flow, delegated
 `IMAP.AccessAsUser.All` and `SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application
 (client) ID. Everything has a flag for scripts: `docker compose exec mail inkmate account add --help`.

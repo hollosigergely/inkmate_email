@@ -200,6 +200,7 @@
   .row .subj { margin-top:1px; font-size:12px; height:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row .snip { color:var(--muted); font-size:11px; height:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row.unread .who, .row.unread .subj { font-weight:640; color:var(--text); }
+  .chip.agent { background:#fff1d6; color:#8a5a00; }
   .chip { font-size:10px; font-weight:650; background:var(--soft); color:var(--accent); border-radius:5px; padding:0 6px; line-height:15px; white-space:nowrap; }
 
   /* ---------- reader ---------- */
@@ -654,6 +655,7 @@ async function poll() {
     if (!st.terminal && L.open && $("app").classList.contains("open")) $("app").classList.remove("open");
     if (st.version !== S.version) {
       S.version = st.version;
+      checkAgentDrafts(st.agent_drafts || []);
       checkNew(st.accounts.flatMap(a => (a.unread.INBOX || []).map(k => a.id + "/" + k)));
       await loadList();
       await checkStale();
@@ -663,6 +665,15 @@ async function poll() {
   } catch (e) {
     $("offline").style.display = "block";
   }
+}
+function checkAgentDrafts(list) {  // a new draft from another agent: say so (it waits in Drafts for your approval)
+  if (S.agentKnown) {
+    const fresh = list.filter(d => !S.agentKnown.has(d.key));
+    for (const d of fresh) toast(`New draft from agent ${d.agent}: review it in Drafts`, 6000);
+    if (fresh.length && window.Notification?.permission === "granted" && localStorage.getItem("notify") === "1")
+      new Notification("Inkmate", { body: `New draft from agent ${fresh[0].agent}` + (fresh.length > 1 ? ` (+${fresh.length - 1})` : "") });
+  }
+  S.agentKnown = new Set(list.map(d => d.key));
 }
 function checkNew(keys) {
   if (S.known) {
@@ -732,6 +743,7 @@ function rowEl(m, i) {
     el("div", { class: "top" },
       all ? el("span", { class: "chip" }, m.account) : null,
       starView && m.folder !== "INBOX" ? el("span", { class: "chip fchip" }, label(m.folder)) : null,
+      m.agent ? el("span", { class: "chip agent", title: `Made by agent ${m.agent} (agent API); nothing is sent until you approve it` }, "agent " + m.agent) : null,
       el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
       m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
       el("span", { class: "when" }, fmtDate(m.ts)),
@@ -970,7 +982,8 @@ function showDraft(m, key) {
         el("button", { class: "lnk", id: "add-cc", title: "Add a Cc (copy) line", onclick: () => showCopy("cc", true) }, "Cc"),
         el("button", { class: "lnk", id: "add-bcc", title: "Add a Bcc (blind copy) line: they get the mail, the others do not see them", onclick: () => showCopy("bcc", true) }, "Bcc")),
       ...f("d-cc", "Cc"), ...f("d-bcc", "Bcc"), ...f("d-subject", "Subject", "subj")),
-    el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name"), el("span", { id: "dstate", class: "saved" }, "Saved"),
+    el("div", { class: "dmeta" }, el("div", { class: "ref" }, "Draft file ", code, " · ask Claude about it by this name",
+        m.edit?.agent ? el("span", { class: "chip agent", style: "margin-left:8px", title: "Made by another agent through the agent API" }, "from agent " + m.edit.agent) : null), el("span", { id: "dstate", class: "saved" }, "Saved"),
       el("button", { class: "abtn del", title: "Delete this draft (nothing is sent)", onclick: ev => deleteDraft(ev.currentTarget) }, icon("trash", 13), "Delete")),
     el("div", { class: "dmain" },
       el("div", { class: "dedit" },

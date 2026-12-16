@@ -176,6 +176,38 @@ else: print("NOTFOUND")')
 echo "    $out"
 echo "$out" | grep -q "FOUND True True True True True True" && ok "mail arrived with the hand-edited text (bold, list, link, escaped script)" || fail "edited mail did not arrive correctly"
 
+echo "== agent API: another agent asks for a new mail as a draft; the user approves it in the viewer"
+AT=$($DC exec -T mail inkmate agent add e2ebot --accounts test | grep -o 'ink_[A-Za-z0-9_-]*')   # never printed
+[ -n "$AT" ] && ok "agent token created (shown once by inkmate agent add)" || fail "no agent token"
+agent() { curl -s -w '\n%{http_code}' -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' "$@"; }
+check "without a token: 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' '$BASE/agent/v1/drafts')\" = 401 ]"
+check "the token opens nothing of the viewer (/api/state 401)" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $AT' '$BASE/api/state')\" = 401 ]"
+ATT=$(printf 'agent report' | base64)
+R=$(agent -d "{\"to\":[\"anna@example.test\"],\"subject\":\"Agent jelentés e2e\",\"text\":\"Szia Anna,\\n\\naz agent írta.\",\"attachments\":[{\"name\":\"jelentes.txt\",\"content_base64\":\"$ATT\"}],\"idempotency_key\":\"e2e-1\"}" "$BASE/agent/v1/drafts")
+[ "$(echo "$R" | tail -1)" = 201 ] && ok "agent draft created (201)" || fail "agent draft: $R"
+AD=$(echo "$R" | head -n -1 | python3 -c "import json,sys; print(json.load(sys.stdin)['draft'])")
+check "the agent cannot send (/api/send with the token: 401)" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $AT' -H 'Content-Type: application/json' -d '{\"draft\":\"$AD\",\"sha256\":\"$(printf %064d 0)\"}' '$BASE/api/send')\" = 401 ]"
+check "status: waiting" sh -c "curl -s -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD' | grep -q '\"status\": \"waiting\"'"
+api "/api/list?a=&f=Drafts" | grep -q '"agent": "e2ebot"' && ok "the viewer marks the draft (from agent e2ebot)" || fail "draft not marked as the agent's"
+ASHA=$(api "/api/msg?a=&f=Drafts&k=$AD" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "{\"draft\":\"$AD\",\"sha256\":\"$ASHA\"}" "$BASE/api/send")" = 200 ] \
+  && ok "the user approved and sent the agent's draft" || fail "agent draft not sent"
+check "status: sent" sh -c "curl -s -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD' | grep -q '\"status\": \"sent\"'"
+sleep 1
+out=$($DC exec -T -u 10001 mail python3 -c '
+import imaplib, email, email.policy
+M=imaplib.IMAP4("greenmail",3143); M.login("anna","x"); M.select("INBOX")
+_,d=M.search(None,"ALL")
+for i in reversed(d[0].split()):
+    m=email.message_from_bytes(M.fetch(i,"(RFC822)")[1][0][1], policy=email.policy.default)
+    if "Agent jelent" in str(m["Subject"]):
+        a=[(p.get_filename(), p.get_payload(decode=True)) for p in m.iter_attachments()]
+        print("FOUND", "az agent" in m.get_body(("plain",)).get_content(), "Teszt Elek" in m.get_body(("plain",)).get_content(), a==[("jelentes.txt", b"agent report")]); break
+else: print("NOTFOUND")')
+echo "$out" | grep -q "FOUND True True True" && ok "agent's mail arrived (text, signature, attachment)" || fail "agent mail did not arrive correctly: $out"
+$DC exec -T mail inkmate agent revoke e2ebot >/dev/null
+check "revoked token: 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD')\" = 401 ]"
+
 if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v google-chrome >/dev/null; then
   echo "== draft editor in headless Chrome (autosave, conflicts with Claude's updates)"
   $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'

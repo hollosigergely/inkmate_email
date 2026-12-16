@@ -426,6 +426,266 @@ def viewer_cmd(args):
         print(f"{n} signed-in session{'s' if n != 1 else ''} (each lasts {SESSION_TTL // 86400} days, renewed while used).")
 
 
+# ---------- agent API: drafts from other agents (POST /agent/v1/drafts) ----------
+# Another agent (on this machine now, maybe remote later) asks for a NEW mail as a draft; the user reviews it in the
+# viewer and sends it with Approve & send, like any other draft. An agent token can only create drafts and read their
+# status: never send, never read mail, never touch other drafts. Tokens are made by the user (`inkmate agent add`,
+# printed once); only their SHA-256 is kept, in $INKMATE_SECRETS_DIR/agents/ (mail container only), with a small
+# ledger per agent (its drafts, for status, idempotency and the rate limit).
+
+AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+AGENT_RATE = 30               # new drafts per agent per hour (429 above)
+AGENT_MAX_FILES = 50
+AGENT_MAX_BODY = MAX_ATTACH * 4 // 3 + 2_000_000   # the JSON request: base64 attachments plus the text
+
+
+class AgentError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def _agents_dir():
+    base = os.environ.get("INKMATE_SECRETS_DIR")
+    if not base:
+        sys.exit("Agent tokens live in the secrets folder (INKMATE_SECRETS_DIR): run this in the mail container, "
+                 "e.g. docker compose exec mail inkmate agent add NAME")
+    d = Path(base) / "agents"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+@contextlib.contextmanager
+def _agents_lock():
+    with open(_agents_dir() / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _agents_load(name):
+    try:
+        return json.loads((_agents_dir() / name).read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _agents_save(name, data):
+    p = _agents_dir() / name
+    tmp = p.with_name("." + name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, p)
+
+
+def agent_add(name, accts=None):
+    """A new agent token (returned once, never stored). accts: the only accounts it may send from (None = any)."""
+    name = str(name or "").lower()
+    if not AGENT_NAME.fullmatch(name):
+        raise ValueError("agent name: letters, digits, - and _ (up to 40), starting with a letter or digit")
+    have = accounts()
+    ids = None
+    if accts:
+        ids = []
+        for a in accts:
+            m = next((i for i in have if i.lower() == a.strip().lower()), None)
+            if m is None:
+                raise ValueError(f"unknown account {a!r} (have: {', '.join(have)})")
+            ids.append(m)
+    token = "ink_" + secrets.token_urlsafe(32)
+    with _agents_lock():
+        ag = _agents_load("agents.json")
+        if name in ag:
+            raise ValueError(f"agent {name} exists; `inkmate agent revoke {name}` first for a new token")
+        ag[name] = {"hash": _h(token), "accounts": ids, "created": time.time()}
+        _agents_save("agents.json", ag)
+    return token
+
+
+def agent_revoke(name):
+    with _agents_lock():
+        ag = _agents_load("agents.json")
+        if ag.pop(str(name or "").lower(), None) is None:
+            return False
+        _agents_save("agents.json", ag)
+    return True
+
+
+def agent_auth(header):
+    """The agent's name for an `Authorization: Bearer ink_...` header, or None."""
+    m = re.fullmatch(r"Bearer\s+(ink_[A-Za-z0-9_-]{20,100})", str(header or "").strip())
+    if not m:
+        return None
+    h = _h(m.group(1))
+    return next((n for n, a in _agents_load("agents.json").items() if secrets.compare_digest(a.get("hash", ""), h)), None)
+
+
+def _ledger(name):
+    return _agents_load(f"{name}.ledger.json").get("drafts", [])
+
+
+def _addrs_in(v, what):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise AgentError(400, f"{what}: a list of addresses")
+    return addr_list(", ".join(v), what.title())
+
+
+def agent_draft(agent, req):
+    """POST /agent/v1/drafts: build a NEW mail as a draft (the normal builder: From, signature, house style) and return
+    (http code, {draft, status, check}). Never sends. Raises AgentError for a bad request."""
+    if not isinstance(req, dict):
+        raise AgentError(400, "the body must be a JSON object")
+    known = {"account", "to", "cc", "bcc", "subject", "text", "html", "attachments", "idempotency_key"}
+    extra = set(req) - known
+    if extra:
+        raise AgentError(400, f"unknown field(s): {', '.join(sorted(extra))} (new mails only: no replies or forwards)")
+    rec = _agents_load("agents.json").get(agent)
+    if rec is None:
+        raise AgentError(401, "unknown agent")
+    key = req.get("idempotency_key")
+    if key is not None and (not isinstance(key, str) or not 0 < len(key) <= 200):
+        raise AgentError(400, "idempotency_key: a string of up to 200 characters")
+    body_hash = _h(json.dumps({k: v for k, v in req.items() if k != "idempotency_key"}, sort_keys=True))
+    now = time.time()
+    with _agents_lock():
+        led = _ledger(agent)
+        if key is not None:
+            old = next((e for e in led if e.get("key") == key), None)
+            if old is not None:
+                if old["body"] != body_hash:
+                    raise AgentError(409, "this idempotency_key was used for a different request")
+                return 200, agent_status(agent, old["draft"])
+        if sum(1 for e in led if e["created"] > now - 3600) >= AGENT_RATE:
+            raise AgentError(429, f"rate limit: {AGENT_RATE} drafts per hour")
+    # what to send, checked before anything is written
+    allowed = rec.get("accounts")
+    acct_id = req.get("account")
+    have = accounts()
+    if acct_id is not None:
+        if not isinstance(acct_id, str):
+            raise AgentError(400, "account: an account id")
+        acct_id = next((i for i in have if i.lower() == acct_id.lower()), None)
+        if acct_id is None:
+            raise AgentError(400, f"unknown account {req['account']!r}")
+        if allowed and acct_id not in allowed:
+            raise AgentError(403, f"this agent may not send from {acct_id} (allowed: {', '.join(allowed)})")
+    elif allowed:
+        if len(allowed) > 1:
+            raise AgentError(400, f"give the account (allowed: {', '.join(allowed)})")
+        acct_id = allowed[0]
+    else:
+        try:
+            acct_id = get_account(None).id
+        except SystemExit as e:
+            raise AgentError(400, f"give the account: {e.code}")
+    try:
+        to, cc, bcc = _addrs_in(req.get("to"), "to"), _addrs_in(req.get("cc"), "cc"), _addrs_in(req.get("bcc"), "bcc")
+    except ValueError as e:
+        raise AgentError(400, str(e))
+    if not to:
+        raise AgentError(400, "to: at least one recipient")
+    subject, text, html = req.get("subject"), req.get("text"), req.get("html")
+    if not isinstance(subject, str) or not subject.strip():
+        raise AgentError(400, "subject: required")
+    subject = " ".join(subject.split())
+    if text is not None and not isinstance(text, str) or html is not None and not isinstance(html, str):
+        raise AgentError(400, "text and html: strings")
+    if not (text or "").strip() and not (html or "").strip():
+        raise AgentError(400, "text (or html): required")
+    if len(text or "") + len(html or "") > 1_000_000:
+        raise AgentError(413, "the text is too long")
+    files = req.get("attachments") or []
+    if not isinstance(files, list) or len(files) > AGENT_MAX_FILES:
+        raise AgentError(400, f"attachments: a list of up to {AGENT_MAX_FILES} {{name, content_base64}}")
+    decoded, total = [], 0
+    for f in files:
+        if not isinstance(f, dict) or set(f) - {"name", "content_base64"} or not isinstance(f.get("name"), str) \
+                or not isinstance(f.get("content_base64"), str):
+            raise AgentError(400, "attachments: each one is {name, content_base64}")
+        try:
+            data = base64.b64decode(f["content_base64"], validate=True)
+        except ValueError:
+            raise AgentError(400, f"attachments: {f['name']!r} is not valid base64")
+        total += len(data)
+        if total > MAX_ATTACH:
+            raise AgentError(413, f"attachments above {MAX_ATTACH // 1048576} MB in total; put a cloud link in the text")
+        decoded.append((safe_name(f["name"], "attachment"), data))
+    # build: the attachments are kept with the draft (drafts/NAME.files/), then the normal draft builder
+    name = f"{agent}-{slug(subject, 40)}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    fdir = ROOT / "drafts" / f"{name}.files"
+    paths = []
+    try:
+        for fn, data in decoded:
+            rel = f"drafts/{name}.files/{secrets.token_hex(4)}"
+            (ROOT / rel).mkdir(parents=True)
+            (ROOT / rel / fn).write_bytes(data)
+            paths.append(f"{rel}/{fn}")
+        ns = argparse.Namespace(**{k: None for k in DRAFT_KEYS})
+        ns.__dict__.update(account=acct_id, to=to, cc=cc, bcc=bcc, subject=subject, text=text or None,
+                           html=html if (html or "").strip() else None, attach=paths, name=name, force=False,
+                           update=None, explicit_rcpt=True, allow_empty=False, text_file=None, html_file=None, agent=agent)
+        with contextlib.redirect_stdout(io.StringIO()):
+            draft_cmd(ns)
+    except SystemExit as e:
+        shutil.rmtree(fdir, ignore_errors=True)
+        raise AgentError(400, str(e.code))
+    except Exception:
+        shutil.rmtree(fdir, ignore_errors=True)
+        raise
+    with _agents_lock():
+        led = _ledger(agent)
+        led.append({"draft": f"{name}.eml", "created": now, "key": key, "body": body_hash})
+        _agents_save(f"{agent}.ledger.json", {"drafts": led[-1000:]})
+    return 201, agent_status(agent, f"{name}.eml")
+
+
+def agent_status(agent, draft):
+    """GET /agent/v1/drafts/NAME: waiting (in drafts/, for the user's approval) / sent / deleted, only for the agent's
+    own drafts (None otherwise). While waiting, also the approval summary of the draft."""
+    if not isinstance(draft, str) or not DRAFT_NAME.fullmatch(draft):
+        return None
+    e = next((x for x in _ledger(agent) if x["draft"] == draft), None)
+    if e is None:
+        return None
+    out = {"draft": draft, "created": e["created"]}
+    d, sent = ROOT / "drafts" / draft, ROOT / "sent" / draft
+    if d.is_file():
+        out.update(status="waiting", check=check_data(d.read_bytes(), draft))
+    elif sent.is_file():
+        out.update(status="sent", sent=sent.stat().st_mtime)
+    else:
+        out.update(status="deleted")
+    return out
+
+
+def agent_cmd(args):
+    """`inkmate agent add NAME [--accounts a,b] | list | revoke NAME`: tokens for the agent API (drafts only)."""
+    if args.action in ("add", "revoke") and not args.name:
+        sys.exit(f"inkmate agent {args.action} NAME")
+    if args.action == "add":
+        try:
+            token = agent_add(args.name, [x for x in (args.accounts or "").split(",") if x.strip()] or None)
+        except ValueError as e:
+            sys.exit(str(e))
+        print(f"Agent {args.name.lower()} added. Its token (shown only now; give it to that agent, e.g. as "
+              f"INKMATE_AGENT_TOKEN):\n  {token}\nIt can only create drafts (new mails) and read their status; "
+              f"you still approve every mail. API: {viewer_url()}/agent/v1/drafts (docs/agent-api.md)")
+    elif args.action == "revoke":
+        print(f"Agent {args.name} revoked." if agent_revoke(args.name) else f"No agent {args.name}.")
+    else:
+        ag = _agents_load("agents.json")
+        if not ag:
+            print("No agents. Add one: inkmate agent add NAME [--accounts ID,ID]")
+        for n, a in sorted(ag.items()):
+            led = _ledger(n)
+            last = time.strftime("%Y-%m-%d %H:%M", time.localtime(led[-1]["created"])) if led else "never"
+            print(f"{n:<20} accounts: {', '.join(a.get('accounts') or ['any']):<20} drafts: {len(led):<5} last draft: {last}")
+
+
 # ---------- server connections ----------
 
 def imap_open(acct):
@@ -2406,6 +2666,9 @@ def draft_cmd(args):
     stored = {k: getattr(args, k, None) for k in DRAFT_KEYS}
     stored["text"], stored["html"] = read_arg(args.text, args.text_file), read_arg(args.html, args.html_file)
     stored["forwarded"] = forwarded
+    prev = target.with_suffix(".args.json")
+    stored["agent"] = getattr(args, "agent", None) or (
+        json.loads(prev.read_text()).get("agent") if prev.is_file() and args.force else None)  # made by the agent API
     if source is not None:  # the draft's own copy of the original: rebuilds never depend on the mail staying downloaded
         cp = draft_files_dir(target) / "source.eml"
         if not cp.is_file() or cp.read_bytes() != src_raw:
@@ -2480,7 +2743,7 @@ def draft_view(path):
         n = safe_name(Path(ap).name)
         files.append({"path": ap, "name": n, "size": sizes.get(n)})
     acct = account_for_address(email.utils.parseaddr(str(msg["From"] or ""))[1])
-    return {"editable": True, "account": acct.id if acct else None, "from": str(msg["From"] or ""), "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
+    return {"editable": True, "agent": old.get("agent"), "account": acct.id if acct else None, "from": str(msg["From"] or ""), "to": str(msg["To"] or ""), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or ""),
             "subject": str(msg["Subject"] or ""), "text": text, "attach": files,
             "forwarded": [{"name": n, "size": sizes.get(n)} for n in old.get("forwarded") or []],
             "drop": list(old.get("drop") or [])}
@@ -3089,6 +3352,10 @@ def build_parser():
     s.add_argument("--force", action="store_true")
     s = add("check", check_cmd, help="approval summary of a draft")
     s.add_argument("file")
+    s = add("agent", agent_cmd, help="agent API tokens: add NAME [--accounts a,b] (prints the token once), list, revoke NAME")
+    s.add_argument("action", choices=["add", "list", "revoke"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--accounts", help="add: the only accounts this agent may send from (comma-separated; default any)")
     s = add("viewer", viewer_cmd, help="viewer sign-in: link (one-time sign-in link), logout-all, status")
     s.add_argument("action", choices=["link", "logout-all", "status"])
     s = add("serve", serve, help="web viewer with automatic sync")

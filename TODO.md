@@ -11,7 +11,8 @@ bound to 127.0.0.1; opening it later means TLS (e.g. a reverse proxy) and the bi
    session (HttpOnly SameSite=Strict cookie, 30 days, renewed while used) from a one-time link (`inkmate viewer link`,
    10 minutes; printed at start while nobody is signed in); `viewer logout-all`. Later, for remote use: a password or
    passkey in front, TLS, `INKMATE_COOKIE_SECURE=1`.
-2. **Agent API for drafts from other agents (local now, remote later).** Separate from the browser's `/api/*`:
+2. ~~**Agent API for drafts from other agents (local now, remote later).**~~ Done 2026-12-16 (docs/agent-api.md,
+   example skill docs/skills/inkmate-draft/). As planned:
    - `POST /agent/v1/drafts`: a **new mail only** (agent drafts are mostly new mails; replies stay with the Claude
      inside Inkmate and the viewer's Reply button). JSON with account, to/cc/bcc, subject, text (optional html),
      attachments inline as base64 (25 MB total limit), an idempotency key. Built with the normal `inkmate draft`
