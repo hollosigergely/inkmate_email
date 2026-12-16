@@ -270,6 +270,13 @@ mail, a mail removed or a flag changed there is synced within seconds. A server 
 sync indicator says `live` while push works; its tooltip shows each account's state. The stack starts it in the mail container (published on
 http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
 
+### `viewer link | logout-all | status`
+
+Viewer sign-in (mail container only; the sessions live in the secrets folder). `link` prints a one-time sign-in link
+(`http://localhost:PORT/login?code=...`, works once, within 10 minutes); opening it signs that browser in for 30 days,
+renewed while used. `logout-all` ends every session and cancels unused links. `status` counts the sessions. Without a
+session the viewer shows only how to sign in; its API answers 401.
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -280,3 +287,4 @@ http://localhost:8025); `--host 0.0.0.0` is only for inside the container.
 | `INKMATE_ALLOW_INSECURE` | test stack only: allows plain-text IMAP/SMTP (`security: none`) |
 | `INKMATE_ALLOWED_HOSTS` | viewer: extra `Host` header values it accepts |
 | `INKMATE_TTYD`, `INKMATE_TTYD_CRED` | viewer: where the Claude terminal runs, and its credential file |
+| `INKMATE_COOKIE_SECURE` | viewer: `1` marks the session cookie `Secure` (only behind TLS, for remote use) |

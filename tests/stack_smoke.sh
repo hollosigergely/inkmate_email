@@ -16,9 +16,10 @@ $D exec -T -u "10001" claude sh -c 'inkmate send drafts/none.eml 2>&1 | tail -1'
 echo "--- mail container (expect: example.com and api.anthropic.com blocked)"
 for t in example.com:443 api.anthropic.com:443 login.microsoftonline.com:443; do
   $D exec -T -u "10001" mail python3 -c "$reach" "${t%:*}" "${t#*:}"; done
-echo "--- terminal: direct access without credential must be 401, viewer proxy 200"
+echo "--- terminal: direct access without credential must be 401; through the viewer without a session also 401"
 $D exec -T -u "10001" mail python3 -c "
 import urllib.request,urllib.error
 try: urllib.request.urlopen('http://claude:7681/term/')
 except urllib.error.HTTPError as e: print('direct', e.code)"
-curl -s -o /dev/null -w "viewer /term/ %{http_code}\n" "http://localhost:${VIEWER_PORT:-8025}/term/"
+curl -s -o /dev/null -w "viewer /term/ without session %{http_code}\n" "http://localhost:${VIEWER_PORT:-8025}/term/"
+curl -s -o /dev/null -w "viewer /api/state without session %{http_code}\n" "http://localhost:${VIEWER_PORT:-8025}/api/state"

@@ -28,8 +28,14 @@ protects against the browser and other hosts, not against Claude (which owns the
 ```
 docker compose build
 docker compose up -d                                   # open http://localhost:8025  (VIEWER_PORT=8026 to change the port)
+docker compose exec mail inkmate viewer link           # one-time sign-in link for the viewer (also in `docker compose logs mail`)
 docker compose exec mail inkmate account add outlook   # or gmail / imap; prompts for everything, offers to sign in
 ```
+**Viewer sign-in.** Everything the viewer serves (mail, drafts, Approve & send, the Claude terminal) needs a session.
+`inkmate viewer link` prints a link that works once, within 10 minutes; opening it sets a cookie (HttpOnly,
+SameSite=Strict, per port) and you stay signed in for 30 days, renewed while you use the viewer, across browser and
+stack restarts. While nobody is signed in, the mail container prints a link at start. `inkmate viewer status` counts
+sessions; `inkmate viewer logout-all` ends them all (and cancels unused links). A new browser or device needs a new link.
 `account add` asks for id, address, display name, signature, and for Outlook the **tenant** (`organizations` or `common`)
 and the **application (client) ID of your own Entra app registration** (no client ID is shipped). Use `docker compose
 run --rm mail inkmate account add ...` if the stack is not running. The new account is picked up by the viewer's next sync;
@@ -118,7 +124,15 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
   container's list is `inkmate firewall-hosts` (from the account config) plus `claude:7681` and `MAIL_FW_EXTRA="host:port ..."`.
   IPv6 is blocked; only Docker's loopback DNS resolver is reachable.
 - The terminal is not published at all: the viewer proxies `/term/` (HTTP + WebSocket) and adds the credential, with the same
-  Host/Origin checks as the rest of the page.
+  sign-in and Host/Origin checks as the rest of the page; the viewer's session cookie is not passed on to the Claude container.
+- Viewer sign-in, the threat it answers: the viewer listens on 127.0.0.1, but every program on this machine can reach
+  that, and a program (unlike a web page) can set any Host and Origin header. Before sign-in, such a program could read
+  all mail, use the Claude terminal and, with a draft's SHA-256 (from the approval summary or computed from the file),
+  call `/api/send`. Now every `/api/*` and `/term/` request needs a session; without one there is only the sign-in
+  page, the icons and `/healthz` (Docker's health check). Sessions and one-time codes are stored only as SHA-256 hashes in
+  the `secrets` volume (`/secrets/viewer/`, mail container only). Not covered: a program running as you can still read
+  your browser's cookies; this stops programs and agents that only make HTTP requests. The design is remote-ready: for
+  use from other machines, put TLS in front and set `INKMATE_COOKIE_SECURE=1` (the API stays the same).
 - Secrets in a Docker volume are readable by anyone with Docker access on this machine (already root-equivalent).
 
 ## Testing

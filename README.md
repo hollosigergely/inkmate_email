@@ -32,7 +32,11 @@ docker compose build && docker compose up -d
 docker compose exec mail inkmate account add outlook      # no rebuild needed for new accounts
 docker compose run --rm claude set-token                  # after `claude setup-token`, for the Claude pane
 ```
-Open http://localhost:8025. Outlook needs your own Entra app registration (public client, device-code flow, delegated
+Open http://localhost:8025 and sign in: the viewer needs a session, also on localhost (else any program on this
+machine could read mail or send). The first start prints a one-time sign-in link in `docker compose logs mail`; get a
+new one any time with `docker compose exec mail inkmate viewer link`. A link works once, within 10 minutes; you then
+stay signed in for 30 days, renewed while you use the viewer. `inkmate viewer logout-all` ends every session.
+Outlook needs your own Entra app registration (public client, device-code flow, delegated
 `IMAP.AccessAsUser.All` and `SMTP.Send`); you are asked for its tenant (`organizations` or `common`) and application
 (client) ID. Everything has a flag for scripts: `docker compose exec mail inkmate account add --help`.
 Sent mail gets a copy in the server's Sent folder for `imap` accounts; Outlook and Gmail save it there themselves, so

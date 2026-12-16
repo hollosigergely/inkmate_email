@@ -1,5 +1,6 @@
 // Browser test of the draft editor with headless Chrome over the DevTools protocol (node >= 22, google-chrome).
 //   BASE=http://localhost:8046 DRAFT=e2e-edit.eml CLAUDE_CMD='...{TEXT}...' node tests/browser_draft.mjs
+// LOGIN: a one-time sign-in link (BASE/login?code=...; `inkmate viewer link`), the viewer needs a session.
 // The draft must exist (made by `inkmate draft`, body text "Claude v1") and files/ should hold at least one file.
 // CLAUDE_CMD simulates Claude: a shell command that runs `inkmate draft --update drafts/$DRAFT --text {TEXT}`
 // wherever Claude runs ({TEXT} is replaced by the shell-quoted new text). The test never presses a real send:
@@ -64,7 +65,7 @@ try {
   await connect();
   await send("Page.enable"); await send("Runtime.enable");
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
-  await send("Page.navigate", { url: BASE + "/" });
+  await send("Page.navigate", { url: process.env.LOGIN || BASE + "/" });  // a one-time sign-in link (then on to /)
   await until(`document.querySelectorAll("#folders a").length > 0`, "page loaded");
   await ev(`localStorage.setItem("bg","off"); document.body.classList.add("still"); [...document.querySelectorAll("#folders a")].find(a => a.textContent.startsWith("Drafts")).click()`);
   await until(`document.querySelector('.row[data-key="${DRAFT}"]')`, "draft in the list");

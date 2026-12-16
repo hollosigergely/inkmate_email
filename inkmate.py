@@ -287,6 +287,145 @@ def login(args):
     print(f"Logged in {acct.id} ({acct.address}); secret stored in {os.environ['INKMATE_SECRETS_DIR']}.")
 
 
+# ---------- viewer sign-in (one-time links, sessions) ----------
+# Everything the viewer serves (mail, drafts, the send button, the Claude terminal) needs a session, also on
+# localhost: without it any program on the machine could read mail or send (curl can forge Host and Origin).
+# Sessions start from a one-time link (`inkmate viewer link`, or printed at start while nobody is signed in) and last
+# 30 days, renewed while used. Only SHA-256 hashes are stored, in $INKMATE_SECRETS_DIR/viewer/ (mail container only).
+
+SESSION_TTL = 30 * 86400
+SESSION_RENEW = 86400        # a used session gets its 30 days back at most once a day (one write a day, not per request)
+LOGIN_CODE_TTL = 600         # a sign-in link works once, within 10 minutes
+_SESS_CACHE = {}             # (mtime_ns, size) -> sessions, so a check does not read the file on every request
+
+
+def _auth_dir():
+    base = os.environ.get("INKMATE_SECRETS_DIR")
+    if not base:
+        sys.exit("Viewer sign-in lives in the secrets folder (INKMATE_SECRETS_DIR): run this in the mail container, "
+                 "e.g. docker compose exec mail inkmate viewer link")
+    d = Path(base) / "viewer"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+@contextlib.contextmanager
+def _auth_lock():
+    with open(_auth_dir() / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _auth_load(name):
+    try:
+        return json.loads((_auth_dir() / name).read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _auth_save(name, data):
+    p = _auth_dir() / name
+    tmp = p.with_name("." + name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, p)
+
+
+def _h(secret):
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def viewer_url():
+    """The viewer's address as the browser sees it (the published port, from INKMATE_ALLOWED_HOSTS)."""
+    hosts = [h for h in os.environ.get("INKMATE_ALLOWED_HOSTS", "").split(",") if h]
+    return f"http://{hosts[0] if hosts else 'localhost:8025'}"
+
+
+def login_code_new():
+    """A one-time sign-in code (only its hash is kept), valid for LOGIN_CODE_TTL seconds."""
+    code, now = secrets.token_urlsafe(24), time.time()
+    with _auth_lock():
+        codes = {k: v for k, v in _auth_load("codes.json").items() if v > now}
+        codes[_h(code)] = now + LOGIN_CODE_TTL
+        _auth_save("codes.json", codes)
+    return code
+
+
+def login_code_use(code):
+    """Spend a sign-in code: a new session id, or None if the code is unknown, used or expired."""
+    if not isinstance(code, str) or not 10 < len(code) < 200:
+        return None
+    now = time.time()
+    with _auth_lock():
+        codes = _auth_load("codes.json")
+        exp = codes.pop(_h(code), None)
+        _auth_save("codes.json", {k: v for k, v in codes.items() if v > now})
+        if not exp or exp <= now:
+            return None
+        sid = secrets.token_urlsafe(32)
+        sess = {k: v for k, v in _auth_load("sessions.json").items() if v.get("expires", 0) > now}
+        sess[_h(sid)] = {"created": now, "expires": now + SESSION_TTL}
+        _auth_save("sessions.json", sess)
+    return sid
+
+
+def session_check(sid):
+    """None if sid is no valid session; else True when it was renewed now (the caller re-sends the cookie), or False."""
+    if not isinstance(sid, str) or not 10 < len(sid) < 200:
+        return None
+    p, now = _auth_dir() / "sessions.json", time.time()
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None
+    ck = (st.st_mtime_ns, st.st_size)
+    sess = _SESS_CACHE.get(ck)
+    if sess is None:
+        sess = _auth_load("sessions.json")
+        _SESS_CACHE.clear()
+        _SESS_CACHE[ck] = sess
+    e = sess.get(_h(sid))
+    if not e or e.get("expires", 0) <= now:
+        return None
+    if e["expires"] - now > SESSION_TTL - SESSION_RENEW:
+        return False
+    with _auth_lock():
+        cur = _auth_load("sessions.json")
+        if _h(sid) not in cur:  # signed out meanwhile (logout-all)
+            return None
+        cur[_h(sid)]["expires"] = now + SESSION_TTL
+        _auth_save("sessions.json", {k: v for k, v in cur.items() if v.get("expires", 0) > now})
+    return True
+
+
+def sessions_valid():
+    now = time.time()
+    return sum(1 for v in _auth_load("sessions.json").values() if v.get("expires", 0) > now)
+
+
+def sessions_clear():
+    with _auth_lock():
+        n = sessions_valid()
+        _auth_save("sessions.json", {})
+        _auth_save("codes.json", {})
+    return n
+
+
+def viewer_cmd(args):
+    """`inkmate viewer link`: a one-time sign-in link for the browser. `inkmate viewer logout-all`: end every session."""
+    if args.action == "link":
+        code = login_code_new()
+        print(f"Open this link in your browser to sign in to the viewer (works once, within "
+              f"{LOGIN_CODE_TTL // 60} minutes):\n  {viewer_url()}/login?code={code}")
+    elif args.action == "logout-all":
+        n = sessions_clear()
+        print(f"Signed out everywhere ({n} session{'s' if n != 1 else ''} ended; unused sign-in links cancelled).")
+    else:
+        n = sessions_valid()
+        print(f"{n} signed-in session{'s' if n != 1 else ''} (each lasts {SESSION_TTL // 86400} days, renewed while used).")
+
+
 # ---------- server connections ----------
 
 def imap_open(acct):
@@ -2950,6 +3089,8 @@ def build_parser():
     s.add_argument("--force", action="store_true")
     s = add("check", check_cmd, help="approval summary of a draft")
     s.add_argument("file")
+    s = add("viewer", viewer_cmd, help="viewer sign-in: link (one-time sign-in link), logout-all, status")
+    s.add_argument("action", choices=["link", "logout-all", "status"])
     s = add("serve", serve, help="web viewer with automatic sync")
     s.add_argument("--port", type=int, default=8025)
     s.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 only inside the container)")

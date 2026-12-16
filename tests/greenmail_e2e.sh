@@ -16,13 +16,27 @@ fails=0
 ok()   { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; fails=$((fails + 1)); }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else fail "$d"; fi; }
-api()  { curl -fsS -H "Origin: $BASE" "$BASE$1"; }
+api()  { curl -fsS -H "Origin: $BASE" -H "Cookie: $CK" "$BASE$1"; }
 cleanup() { if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: stack left running at $BASE (stop: VIEWER_PORT=$PORT $DC down -v)"; else echo "== teardown"; $DC down -v >/dev/null 2>&1 || true; fi; }
 trap cleanup EXIT
 
 echo "== up (build + start, project $P, port $PORT)"
 $DC up -d --build --wait --wait-timeout 240 >/dev/null 2>&1 || { $DC logs --tail 30; echo "stack did not become healthy"; exit 1; }
 ok "stack healthy"
+echo "== viewer sign-in (every viewer request needs a session)"
+check "without a session: /api/state is 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/api/state')\" = 401 ]"
+check "without a session: /term/ is 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/term/')\" = 401 ]"
+signin() {  # a one-time link from the mail container -> the session cookie's value
+  local code; code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)
+  curl -s -o /dev/null -D - "$BASE/login?code=$code" | tr -d '\r' | sed -n "s/^[Ss]et-[Cc]ookie: \(inkmate_$PORT=[^;]*\).*/\1/p"
+}
+CK=$(signin)
+[ -n "$CK" ] && ok "signed in with a one-time link" || { fail "sign-in failed"; exit 1; }
+check "with the session: /api/state is 200" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Cookie: $CK' '$BASE/api/state')\" = 200 ]"
+for i in $(seq 1 30); do  # the claude container starts after mail is healthy
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $CK" "$BASE/term/")" = 200 ] && break; sleep 2
+done
+[ "$i" -lt 30 ] && ok "with the session: /term/ (Claude terminal) is 200" || fail "with the session: /term/ is not 200"
 echo "== add the fake account from the command line (into the test stack's own volume), sign in, seed"
 printf 'secret\n' | $DC exec -T mail inkmate account add imap --non-interactive --address test@example.test --id test \
   --display-name "Teszt Elek" --imap-host greenmail --imap-port 3143 --imap-security none \
@@ -58,17 +72,17 @@ base="$BASE"; L=json.loads(os.environ["LIST"])
 assert len(L)==8, len(L)
 def msg(subj):
     k=next(m["key"] for m in L if m["subject"].startswith(subj))
-    r=urllib.request.Request(f"{base}/api/msg?a=test&f=INBOX&k={k}",headers={"Origin":base}); return json.load(urllib.request.urlopen(r))
+    r=urllib.request.Request(f"{base}/api/msg?a=test&f=INBOX&k={k}",headers={"Origin":base,"Cookie":"$CK"}); return json.load(urllib.request.urlopen(r))
 a={x["name"] for x in msg("Szerződéstervezet")["attachments"]}; assert a=={"szerzodes.pdf","jegyzet.docx"}, a
 a=msg("Ékezetes")["attachments"]; assert a[0]["name"]=="Árvíztűrő tükörfúrógép.pdf", a
 a=msg("Nagy")["attachments"]; assert a[0]["name"]=="nagy-adat.bin" and a[0]["size"]==20*1024*1024, a
 h=msg("HTML"); assert h["html"] and h["remote_images"], h
 print("  ok    8 mails; attachment names/sizes correct; HTML flagged as having remote images")
 PYEND
-csp=$(curl -fsS -D - -o /dev/null -H "Origin: $BASE" "$BASE/api/body?a=test&f=INBOX&k=$KH&images=0" | grep -i '^content-security-policy')
+csp=$(curl -fsS -D - -o /dev/null -H "Origin: $BASE" -H "Cookie: $CK" "$BASE/api/body?a=test&f=INBOX&k=$KH&images=0" | grep -i '^content-security-policy')
 if echo "$csp" | grep -q "https:"; then fail "remote images NOT blocked: $csp"; else ok "remote tracking pixel blocked by CSP (images=0)"; fi
-check "inline cid image referenced" sh -c "curl -fsS -H 'Origin: $BASE' '$BASE/api/body?a=test&f=INBOX&k=$KH' | grep -q '/api/cid'"
-check "cid image is image/png" sh -c "curl -fsS -D - -o /dev/null -H 'Origin: $BASE' '$BASE/api/cid?a=test&f=INBOX&k=$KH&c=logo1' | grep -qi 'image/png'"
+check "inline cid image referenced" sh -c "curl -fsS -H 'Origin: $BASE' -H 'Cookie: $CK' '$BASE/api/body?a=test&f=INBOX&k=$KH' | grep -q '/api/cid'"
+check "cid image is image/png" sh -c "curl -fsS -D - -o /dev/null -H 'Origin: $BASE' -H 'Cookie: $CK' '$BASE/api/cid?a=test&f=INBOX&k=$KH&c=logo1' | grep -qi 'image/png'"
 
 echo "== Claude container (uid 10001) reads, extracts"
 CL="$DC exec -T -u 10001 claude"
@@ -111,7 +125,7 @@ $CL truncate -s 0 /app/data/attachments/big.bin
 
 echo "== Approve & send through the viewer API (GreenMail only)"
 SHA=$(api "/api/msg?a=&f=Drafts&k=e2e-reply.eml" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
-post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H 'Content-Type: application/json' -d "{\"draft\":\"e2e-reply.eml\",\"sha256\":\"$1\"}" "$BASE/api/send"; }
+post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "{\"draft\":\"e2e-reply.eml\",\"sha256\":\"$1\"}" "$BASE/api/send"; }
 [ "$(post 0000000000000000000000000000000000000000000000000000000000000000)" = 409 ] && ok "wrong hash refused (409)" || fail "wrong hash not refused"
 [ "$(post "$SHA")" = 200 ] && ok "right hash sent (200)" || fail "send failed"
 [ "$(post "$SHA")" = 404 ] && ok "second click does not send again (404)" || fail "draft still there after send"
@@ -132,7 +146,7 @@ echo "== editing by hand (viewer endpoint) after Claude's draft, then send; Gree
 $CL inkmate draft --reply "test INBOX #$N_THREAD" --text "Claude szövege" --html "<p>Claude html</p>" --name e2e-edit >/dev/null
 ED=$(api "/api/msg?a=&f=Drafts&k=e2e-edit.eml"); export ED
 SHA0=$(echo "$ED" | python3 -c "import json,sys; print(json.load(sys.stdin)['check']['sha256'])")
-edit() { curl -s -w '\n%{http_code}' -X POST -H "Origin: $BASE" -H 'Content-Type: application/json' -d "$1" "$BASE/api/draft/edit"; }
+edit() { curl -s -w '\n%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "$1" "$BASE/api/draft/edit"; }
 EDITBODY() { python3 -c "
 import json,sys
 print(json.dumps({'draft':'e2e-edit.eml','base':sys.argv[1],'to':'anna@example.test','cc':'','subject':'Re: Projekt (kézzel szerkesztve)',
@@ -145,7 +159,7 @@ $CL inkmate check drafts/e2e-edit.eml | grep -q "Draft SHA-256: $SHA1" && ok "Cl
 $CL inkmate draft --update drafts/e2e-edit.eml --cc anna@example.test >/dev/null
 SHA2=$(api "/api/msg?a=&f=Drafts&k=e2e-edit.eml" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['edit']['text'].startswith('Szia Anna'), d['edit']['text']; assert d['check']['cc']=='anna@example.test'; print(d['check']['sha256'])") \
   && ok "Claude's --update after the hand edit keeps the hand-edited text and subject" || fail "claude update lost the edit"
-post2() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H 'Content-Type: application/json' -d "{\"draft\":\"e2e-edit.eml\",\"sha256\":\"$1\"}" "$BASE/api/send"; }
+post2() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "{\"draft\":\"e2e-edit.eml\",\"sha256\":\"$1\"}" "$BASE/api/send"; }
 [ "$(post2 "$SHA1")" = 409 ] && ok "send with the pre-update hash refused (409)" || fail "stale send accepted"
 [ "$(post2 "$SHA2")" = 200 ] && ok "edited draft sent (200)" || fail "edited draft not sent"
 sleep 1
@@ -167,6 +181,7 @@ if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v googl
   $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'
   $CL inkmate draft --reply "test INBOX #$N_THREAD" --text "Claude v1" --html "<p>Claude v1</p>" --name e2e-browser >/dev/null
   mkdir -p "${TMPDIR:-/tmp}/e2e-shots"
+  LOGIN="$BASE/login?code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)" \
   BASE=$BASE DRAFT=e2e-browser.eml SHOTS="${TMPDIR:-/tmp}/e2e-shots" \
     CLAUDE_CMD="$DC exec -T -u 10001 claude inkmate draft --update drafts/e2e-browser.eml --text {TEXT} >/dev/null" \
     node tests/browser_draft.mjs </dev/null | sed 's/^/  /'

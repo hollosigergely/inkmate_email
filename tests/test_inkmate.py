@@ -10,8 +10,23 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 TMP = tempfile.mkdtemp(prefix="inkmate-test-")
 os.environ["INKMATE_ROOT"] = TMP
+os.environ["INKMATE_SECRETS_DIR"] = str(Path(TMP) / "secrets")  # viewer sessions (and secrets) like in the mail container
 sys.path.insert(0, str(HERE))
 import inkmate, webview  # noqa: E402
+
+# Every viewer request needs a session (viewer sign-in). The test viewers get one, sent with every urllib request;
+# test_viewer_signin checks the refusals with an opener that has no cookie.
+SID = inkmate.login_code_use(inkmate.login_code_new())
+
+
+class _SignedIn(urllib.request.BaseHandler):
+    def http_request(self, req):
+        if not req.has_header("Cookie"):
+            req.add_unredirected_header("Cookie", f"inkmate_{urllib.parse.urlsplit(req.full_url).port}={SID}")
+        return req
+
+
+urllib.request.install_opener(urllib.request.build_opener(_SignedIn()))
 
 R = Path(TMP)
 for d in ("config/accounts", "config/signatures", "drafts", "sent", "files", "attachments", "state"):
@@ -373,6 +388,88 @@ class T(unittest.TestCase):
             box.remove(k_old)
         inkmate.draft_delete("src1.eml", sha())
         self.assertFalse((R / "drafts" / "src1.files").exists())  # the copy goes with the draft
+
+    def test_viewer_signin(self):
+        """Nothing but the sign-in page and icons without a session (also not for a local program that forges Host
+        and Origin); a one-time code gives a 30-day session; logout-all ends every session."""
+        port = 8049
+        webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        os.environ["INKMATE_TTYD"] = "127.0.0.1:9"  # a terminal target: /term/ must be refused before connecting
+        try:
+            threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        finally:
+            os.environ.pop("INKMATE_TTYD", None)
+        B = f"http://localhost:{port}"
+        plain = urllib.request.build_opener()  # no session cookie
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a): return None
+
+        def req(path, method="GET", data=None, h=None, op=plain):
+            r = urllib.request.Request(B + path, data=data, method=method, headers={"Origin": B, **(h or {})})
+            try:
+                with op.open(r) as x: return x.status, x.headers, x.read()
+            except urllib.error.HTTPError as e: return e.code, e.headers, e.read()
+        self.draft("--to", "x@example.org", "--subject", "Auth", "--text", "t", "--name", "auth1")
+        sha = hashlib.sha256((R / "drafts" / "auth1.eml").read_bytes()).hexdigest()
+        JSON = {"Content-Type": "application/json"}
+        n_sent = len(SENT)
+        for path in ("/api/state", "/api/list?a=alpha&f=INBOX", "/api/msg?a=&f=Drafts&k=auth1.eml",
+                     "/api/body?a=alpha&f=INBOX&k=x", "/api/att?a=alpha&f=INBOX&k=x&i=0", "/term/", "/term/ws"):
+            self.assertEqual(req(path)[0], 401, path)
+        self.assertEqual(req("/api/send", "POST", json.dumps({"draft": "auth1.eml", "sha256": sha}).encode(), JSON)[0], 401)
+        self.assertEqual(req("/api/draft/edit", "POST", b"{}", JSON)[0], 401)
+        self.assertEqual(len(SENT), n_sent)  # curl with a forged Host/Origin and the right hash cannot send
+        self.assertTrue((R / "drafts" / "auth1.eml").exists())
+        c, h, body = req("/")
+        self.assertEqual(c, 200)
+        self.assertIn(b"inkmate viewer link", body)
+        self.assertNotIn(b"/api/state", body)  # the sign-in page, not the app
+        self.assertEqual(req("/favicon.svg")[0], 200)
+        self.assertEqual(req("/healthz")[:3:2], (200, b"ok"))  # Docker's health check, nothing else
+        self.assertEqual(req(f"/api/state", h={"Cookie": f"inkmate_{port}=wrong-session-id-123"})[0], 401)
+        self.assertEqual(req(f"/api/state", h={"Cookie": f"inkmate_8025={SID}"})[0], 401)  # another port's cookie name
+        # sign in with a one-time code
+        code = inkmate.login_code_new()
+        nr = urllib.request.build_opener(NoRedirect())
+        c, h, _ = req(f"/login?code={code}", op=nr)
+        self.assertEqual((c, h["Location"]), (303, "/"))
+        ck = h["Set-Cookie"]
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={inkmate.SESSION_TTL}"):
+            self.assertIn(part, ck)
+        sid = ck.split(";")[0].split("=", 1)[1]
+        self.assertNotIn(sid, (Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json").read_text())  # hashes only
+        self.assertEqual(oct((Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json").stat().st_mode & 0o777), "0o600")
+        cookie = {"Cookie": f"inkmate_{port}={sid}"}
+        c, _, body = req("/", h=cookie)
+        self.assertEqual(c, 200); self.assertIn(b"/api/state", body)
+        self.assertEqual(req("/api/state", h=cookie)[0], 200)
+        self.assertEqual(req(f"/login?code={code}", op=nr)[0], 403)  # a code works once
+        old = inkmate.LOGIN_CODE_TTL
+        inkmate.LOGIN_CODE_TTL = -1
+        try:
+            late = inkmate.login_code_new()
+        finally:
+            inkmate.LOGIN_CODE_TTL = old
+        self.assertEqual(req(f"/login?code={late}", op=nr)[0], 403)  # expired
+        # renewal: a session older than a day gets its 30 days back, and the cookie again
+        d = Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json"
+        ss = json.loads(d.read_text()); ss[hashlib.sha256(sid.encode()).hexdigest()]["expires"] = time.time() + 3600
+        d.write_text(json.dumps(ss))
+        c, h, _ = req("/api/state", h=cookie)
+        self.assertEqual(c, 200)
+        self.assertIn(f"inkmate_{port}={sid}", h["Set-Cookie"] or "")
+        self.assertGreater(json.loads(d.read_text())[hashlib.sha256(sid.encode()).hexdigest()]["expires"], time.time() + 29 * 86400)
+        self.assertIsNone(req("/api/state", h=cookie)[1]["Set-Cookie"])  # not again on the next request
+        # logout-all ends every session (also the test module's own: sign that one in again)
+        r = run("viewer", "logout-all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(req("/api/state", h=cookie)[0], 401)
+        globals()["SID"] = inkmate.login_code_use(inkmate.login_code_new())
+        r = run("viewer", "link")
+        self.assertIn(f"/login?code=", r.stdout)
+        self.assertEqual(req("/login?code=" + r.stdout.split("code=")[1].strip(), op=nr)[0], 303)
+        self.assertEqual(inkmate.session_check("x" * 40), None)
 
     def test_draft_edit_endpoint(self):
         port = 8042

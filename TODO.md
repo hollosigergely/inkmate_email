@@ -1,28 +1,32 @@
 # Inkmate TODO
 
-## Next (decided 2026-12-16)
+## Next (decided 2026-12-16, revised the same day)
 
-1. **Close the `/api/send` gap first.** Today any local process can send: `/api/send` (webview.py
-   `approve_and_send`) checks only Host, Origin and the draft SHA-256. curl can set all of them, and the SHA comes
-   from the approval summary or can be computed. Fix: the browser must hold a secret that a plain local program does
-   not have (e.g. an HttpOnly session cookie set from a one-time login link printed in the mail container's log,
-   or the ttyd-style credential). Required for every state-changing POST, above all `/api/send`. This must come
-   before host agents learn about Inkmate.
-2. **Drafts from other agents on the host: a drop folder.** A host folder (e.g. `~/inkmate-outbox/`) is bind-mounted
-   into the mail container (like `docker-compose.files.yml`). An agent writes a request (versioned format; JSON or
-   Markdown with frontmatter: to, cc, bcc, subject, account, body, optional html, attachment files next to it,
-   the agent's name). The mail container watches the folder (polling ~2 s), builds the draft with the normal
-   `inkmate draft` builder (From, signature, reply headers, house style), copies attachments into
-   `drafts/<draft>.files/`, and moves the request to `done/` (with the draft name) or `failed/` (with an error file).
-   The viewer marks such drafts "from agent X". The folder can only create drafts, never send. Agents need no
-   Docker, no network, no secrets.
-   - Rejected: `docker compose exec … inkmate draft` from the host (needs Docker = root, reaches `send` and the
-     secrets); an authenticated HTTP endpoint (hands out a token, widens the API next to `/api/send`). Maybe later,
-     if an agent needs an immediate answer.
-   - Open: whether requests may reply to an existing mail (`reply_to: "work INBOX #55"`, which needs the agent to
-     read mail) or only by Message-ID / new mails.
-   - Ship an example skill in `docs/`: write the request, then tell the user to review it in the viewer's Drafts
-     tab; never claim a mail was sent.
+**Design principle: remote-ready.** Inkmate may later be reached from other machines, not only localhost. So the
+browser and agents talk to it only over HTTP, never through shared files; every call is authenticated (also on
+localhost); large data comes in pages (the viewer's list paging under "Later" follows this too). For now it stays
+bound to 127.0.0.1; opening it later means TLS (e.g. a reverse proxy) and the bind address, not a new API.
+
+1. ~~**Viewer login (closes the `/api/send` gap).**~~ Done 2026-12-16: every `/api/*` and `/term/` request needs a
+   session (HttpOnly SameSite=Strict cookie, 30 days, renewed while used) from a one-time link (`inkmate viewer link`,
+   10 minutes; printed at start while nobody is signed in); `viewer logout-all`. Later, for remote use: a password or
+   passkey in front, TLS, `INKMATE_COOKIE_SECURE=1`.
+2. **Agent API for drafts from other agents (local now, remote later).** Separate from the browser's `/api/*`:
+   - `POST /agent/v1/drafts`: a **new mail only** (agent drafts are mostly new mails; replies stay with the Claude
+     inside Inkmate and the viewer's Reply button). JSON with account, to/cc/bcc, subject, text (optional html),
+     attachments inline as base64 (25 MB total limit), an idempotency key. Built with the normal `inkmate draft`
+     builder (From, signature, house style). Answers with the draft name and the approval check (problems).
+   - `GET /agent/v1/drafts/{id}`: status (waiting for approval / sent / deleted), so the agent can report back.
+   - Per-agent tokens: `inkmate agent add NAME [--accounts a,b]` (prints the token once, stores only its hash;
+     `--accounts` limits the sending accounts, decided 2026-12-16), `agent list`, `agent revoke`. Rate limit: 30
+     drafts per hour per agent (429). A token can only create drafts and read their status: never send, never read mail, never
+     touch other drafts. The draft records the agent; the viewer marks it "from agent X".
+   - Ship an example skill in `docs/`: call the API, then tell the user to review the draft in the viewer's
+     Drafts tab; never claim a mail was sent.
+   - Rejected: a drop folder (an agent on another machine cannot reach it); `docker compose exec … inkmate draft`
+     from the host (needs Docker = root, reaches `send` and the secrets).
+   - Maybe later: scoped read access to mail for agents, and with it replies (by Message-ID: In-Reply-To,
+     References, quote). Not in v1: without read access an agent has no Message-ID to give.
 
 ## Later
 

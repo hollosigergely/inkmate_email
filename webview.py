@@ -548,6 +548,19 @@ PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'u
             "img-src 'self' data:; frame-src 'self'; frame-ancestors 'none'; connect-src 'self'")
 
 
+def signin_page(msg):
+    """What a browser without a session sees: how to get a sign-in link. No mail data."""
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Inkmate: sign in</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg">
+<style>body{{font:15px/1.55 system-ui,sans-serif;max-width:620px;margin:12vh auto;padding:0 20px;color:#1d2733}}
+code{{background:#eef2f6;padding:2px 6px;border-radius:5px}}h1{{font-size:20px}}.m{{color:#5a6b7d}}</style></head><body>
+<h1>Inkmate: not signed in</h1><p>{escape(msg)}</p>
+<p>Get a sign-in link: in the Inkmate folder run</p><p><code>docker compose exec mail inkmate viewer link</code></p>
+<p class="m">Open the printed link in this browser. It works once, within 10 minutes; after that you stay signed in
+for 30 days, renewed while you use the viewer. A link is also printed at start while nobody is signed in
+(<code>docker compose logs mail</code>).</p></body></html>"""
+
+
 def ttyd_target():
     t = os.environ.get("INKMATE_TTYD", "")  # host:port of ttyd in the claude container
     if not t:
@@ -566,6 +579,42 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    # ----- sign-in (a session cookie; see inkmate "viewer sign-in") -----
+    def cookie_name(self):
+        # per published port: two stacks on one machine (e.g. a test stack) do not sign each other out
+        port = self.headers.get("Host", "").rpartition(":")[2]
+        return "inkmate_" + (port if port.isdigit() else "80")
+
+    def session_ok(self):
+        """True if the request carries a valid session. A renewed session gets its cookie again (with the reply)."""
+        sid = None
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == self.cookie_name():
+                sid = v
+        r = inkmate.session_check(sid)
+        if r:
+            self._cookie = sid
+        return r is not None
+
+    def set_cookie_header(self, sid, max_age=inkmate.SESSION_TTL):
+        secure = "; Secure" if os.environ.get("INKMATE_COOKIE_SECURE") == "1" else ""  # behind TLS (remote use, later)
+        return f"{self.cookie_name()}={sid}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
+
+    def login(self, q):
+        sid = inkmate.login_code_use(q.get("code"))
+        if not sid:
+            return self.reply(403, signin_page("This sign-in link was already used or has expired."), "text/html",
+                              {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"})
+        print(time.strftime("%H:%M:%S"), "viewer: signed in (new session)", flush=True)
+        self.send_response(303)
+        self.send_header("Location", "/")  # also takes the code out of the address bar and history
+        self.send_header("Set-Cookie", self.set_cookie_header(sid))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def reply(self, code, body, ctype="application/json", headers=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False)
@@ -578,6 +627,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if getattr(self, "_cookie", None):  # the session was renewed: the browser gets 30 more days
+            self.send_header("Set-Cookie", self.set_cookie_header(self._cookie))
+            self._cookie = None
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -612,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self.reply(502, f"Claude terminal is not reachable: {e}", "text/plain")
         import base64
-        skip = {"authorization", "connection"}
+        skip = {"authorization", "connection", "cookie"}  # the viewer's session never reaches the Claude container
         upgrade = "upgrade" in self.headers.get("Connection", "").lower()
         lines = [f"{self.command} {self.path} HTTP/1.1"]
         lines += [f"{k}: {v}" for k, v in self.headers.items() if k.lower() not in skip]
@@ -647,6 +699,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         if not self.local() or not self.origin_ok():
             return self.reply(403, {"error": "forbidden"})
+        if not self.session_ok():
+            return self.reply(401, {"error": "not signed in", "signin": True})
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == "/api/sync":
@@ -868,17 +922,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():
             return self.reply(403, "forbidden", "text/plain")
         u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path in STATIC:  # icons only: no data
+            return self.reply(200, (CODE / "web" / u.path[1:]).read_bytes(), STATIC[u.path],
+                              {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+        if u.path == "/healthz":  # Docker's health check: no sign-in, no data
+            return self.reply(200, "ok", "text/plain")
+        if u.path == "/login":
+            return self.login(q)
+        if not self.session_ok():
+            if u.path == "/":
+                return self.reply(200, signin_page("This browser is not signed in to the viewer."), "text/html",
+                                  {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"})
+            return self.reply(401, {"error": "not signed in", "signin": True})
         if u.path.startswith("/term"):
             return self.proxy_term()
-        q = {k: v[0] for k, v in parse_qs(u.query).items()}
         a, f, k = q.get("a", ""), q.get("f", ""), q.get("k", "")
         try:
             if u.path == "/":
                 return self.reply(200, INDEX.read_text(), "text/html",
                                   {"Content-Security-Policy": PAGE_CSP})
-            if u.path in STATIC:
-                return self.reply(200, (CODE / "web" / u.path[1:]).read_bytes(), STATIC[u.path],
-                                  {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
             if u.path == "/api/state":
                 return self.reply(200, state())
             if u.path == "/api/list":
@@ -935,6 +998,10 @@ def main(port=8025, interval=600, host="127.0.0.1", push=True):
         threading.Thread(target=PushWatch(SYNC).loop, daemon=True).start()
     print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "
           f"(full sync every {interval}s{', new mail by push' if push else ''}; Ctrl+C stops)", flush=True)
+    if not inkmate.sessions_valid():  # nobody signed in yet: a sign-in link in the log (decided 2026-12-16)
+        print(f"Nobody is signed in to the viewer. Sign-in link (works once, within {inkmate.LOGIN_CODE_TTL // 60} "
+              f"minutes; later: docker compose exec mail inkmate viewer link):\n  "
+              f"{inkmate.viewer_url()}/login?code={inkmate.login_code_new()}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

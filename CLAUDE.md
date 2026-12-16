@@ -86,6 +86,9 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. My own command; **Claude never runs it (see top).**
+- `viewer link|logout-all|status`: viewer sign-in. Every viewer request (`/api/*`, `/term/`) needs a session (cookie,
+  30 days, renewed while used) that starts from a one-time link (`inkmate viewer link`, 10 minutes; printed at start
+  while nobody is signed in). My command: Claude never runs `viewer link` (it prints a secret).
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
@@ -98,7 +101,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).
 
 ## Rules for Claude
-- Never print, read or look up tokens or passwords (files in the secrets volume, env vars).
+- Never print, read or look up tokens or passwords (files in the secrets volume, env vars), viewer sign-in links or
+  session cookies; never run `inkmate viewer link`.
 - **Write drafts with `inkmate draft`, never hand-written MIME.** It sets To, Subject, `In-Reply-To`, `References`,
   From (the replied-to mail's account, or `--account`), and the account's signature. Then run `check` and show me the summary.
 - **Drafts are plain text by default** (`--text`). Make HTML only when I ask for a styled mail: pass `--html`/`--html-file`

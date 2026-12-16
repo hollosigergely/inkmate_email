@@ -28,8 +28,8 @@ services:
       - data-ro:/data-ro                         # maildir sent state config (claude: read-only)
       - data-rw:/data-rw                         # drafts attachments files (+ .ttyd credential), both rw
       - secrets:/secrets                              # mail tokens/passwords: this container only
-    healthcheck:                                      # healthy = data folders exist and the viewer answers
-      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8025/api/state', timeout=4)"]
+    healthcheck:                                      # healthy = the viewer answers (/healthz: no sign-in, no data)
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8025/healthz', timeout=4)"]
       interval: 5s
       timeout: 5s
       retries: 12

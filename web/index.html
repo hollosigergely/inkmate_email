@@ -475,6 +475,10 @@ function el(tag, props, ...kids) {
 }
 async function api(path, opts) {
   const r = await fetch(path, opts);
+  if (r.status === 401) {  // signed out (session ended, or `inkmate viewer logout-all`): the page shows how to sign in
+    if (!api.out) { api.out = true; location.reload(); }
+    throw Object.assign(new Error("not signed in"), { status: 401 });
+  }
   if (!r.ok) {
     const data = await r.json().catch(() => ({}));
     throw Object.assign(new Error(data.error || r.status), { status: r.status, data });
