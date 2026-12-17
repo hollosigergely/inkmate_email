@@ -1,4 +1,4 @@
-# Inkmate
+# <img src="web/favicon.svg" alt="" width="40" align="top"> Inkmate
 
 Inkmate is a self-hosted mail client with an AI assistant. It downloads the mail of all your accounts, shows it in
 a local web viewer, and lets Claude read it and write drafts for you. **Nothing is sent without your approval**: you
