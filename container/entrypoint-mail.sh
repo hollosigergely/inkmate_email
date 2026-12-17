@@ -17,7 +17,7 @@ export FW_ALLOW_CMD="PYTHONDONTWRITEBYTECODE=1 python3 /app/inkmate.py firewall-
 AU="setpriv --reuid=$HOST_UID --regid=$HOST_GID --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
 # first start: top-level volume dirs -> uid 10001 (root has only CHOWN), then create the subfolders AS uid 10001
 chown "$HOST_UID:$HOST_GID" /data-ro /data-rw /secrets
-$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-ro/config/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/.ttyd
+$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-ro/config/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd
 # files/ used to live in data-ro (read-only for claude): move old uploads once into data-rw/files (never overwrites)
 if [ -d /data-ro/files ]; then
   $AU sh -c 'cd /data-ro/files && for f in * .[!.]*; do [ -e "$f" ] || continue; [ -e "/data-rw/files/$f" ] || cp -a "$f" /data-rw/files/; done' \

@@ -203,6 +203,35 @@
   .chip.agent { background:#fff1d6; color:#8a5a00; }
   .chip { font-size:10px; font-weight:650; background:var(--soft); color:var(--accent); border-radius:5px; padding:0 6px; line-height:15px; white-space:nowrap; }
 
+  /* ---------- Claude's selections and proposals ---------- */
+  #folders a.prop .n { background:#e0a100; color:#fff; }
+  .selhead { position:sticky; top:31px; z-index:1; padding:8px 12px 9px 14px; border-bottom:1px solid var(--line); background:var(--pane);
+             backdrop-filter:blur(18px); font-size:12px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 8px; }
+  .selhead .t { display:flex; align-items:center; gap:6px; min-width:0; }
+  .selhead .t b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .selhead .t svg { color:var(--accent); flex:none; }
+  .selhead .why, .selhead .st { grid-column:1 / -1; color:var(--muted); font-size:11.5px; line-height:1.4; max-height:4.2em; overflow:auto; }
+  .selhead .why .lbl { color:var(--faint); }
+  .selhead .st.ok { color:var(--ok); } .selhead .st.bad { color:var(--bad); }
+  .selhead .x { grid-row:1; grid-column:2; border:1px solid var(--line2); background:var(--solid); border-radius:6px; font:inherit; font-size:11px;
+                padding:1px 8px; cursor:pointer; color:var(--muted); }
+  .selhead .x:hover { color:var(--bad); border-color:var(--bad); }
+  .row .tick { position:absolute; left:4px; top:22px; margin:0; width:14px; height:14px; accent-color:var(--accent); cursor:pointer; }
+  .row.gone { cursor:default; opacity:.55; }
+  .row.gone .subj { font-style:italic; }
+  .row.off .subj, .row.off .who { text-decoration:line-through; color:var(--faint); }
+  .propbar { position:sticky; bottom:0; z-index:2; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 12px;
+             background:var(--solid); border-top:1px solid var(--line2); box-shadow:0 -8px 24px rgba(16,40,32,.07); font-size:12px; }
+  .propbar .what { flex:1 1 140px; font-weight:600; }
+  .propbar .what small { display:block; color:var(--faint); font-weight:500; font-size:10.5px; }
+  .propbar button { padding:7px 13px; border-radius:9px; border:1px solid var(--line2); background:var(--solid); cursor:pointer; font:inherit; font-weight:600; }
+  .propbar button.go { background:linear-gradient(135deg, var(--fill1), var(--fill2)); color:var(--on-accent); border-color:transparent; }
+  .propbar button.go.del { background:var(--bad); color:#fff; }
+  .propbar button:disabled { opacity:.5; cursor:not-allowed; }
+  .banner.claude { background:var(--soft); color:var(--text); }
+  .toast.act { display:flex; align-items:center; gap:12px; z-index:21; }
+  .toast.act button { border:1px solid var(--accent); color:var(--accent); background:none; border-radius:7px; padding:4px 11px; cursor:pointer; font:inherit; font-weight:600; }
+
   /* ---------- reader ---------- */
   #reader .empty { margin:auto; color:var(--faint); text-align:center; font-size:12.5px; padding-top:74px;
                    background:no-repeat top center/56px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230b9a70' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round' opacity='.55'%3E%3Cpath d='M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z'/%3E%3Cpath d='M22 6l-10 7L2 6'/%3E%3C/svg%3E"); }
@@ -417,7 +446,7 @@
 // S.acct: account id, "*" = all inboxes, "" = drafts / files (not tied to an account)
 const S = { acct: "*", folder: "INBOX", list: [], sel: null, selAcct: null, selFolder: null, version: null,
             state: null, q: "", images: new Set(), orig: new Set(), known: null, shown: null, stale: false,
-            starOnly: false };
+            starOnly: false, selId: null, selInfo: null, untick: new Set() };
 let D = null;  // the draft open in the editor (null for other mail)
 /* Read state lives on the mail server: opening a mail marks it read there (/api/seen). This set only bridges the few
    seconds until the server's list says so; entries leave it once the server reports the mail read. */
@@ -427,6 +456,8 @@ const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const label = f => f === "INBOX" ? "Inbox" : f.replace(/^\[Gmail\]_/, "");
 const rk = (a, f, k) => `${a}/${f}/${k}`;
+const SEL = "Selection";  // the list of one of Claude's selections or proposals (S.selId)
+const mid = m => rk(m.account, m.folder, m.key);
 
 /* ---------- line icons (stroke, currentColor) ---------- */
 const ICONS = {
@@ -456,6 +487,7 @@ const ICONS = {
   sun: ["M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z", "M12 1v2", "M12 21v2", "M4.22 4.22l1.42 1.42", "M18.36 18.36l1.42 1.42",
         "M1 12h2", "M21 12h2", "M4.22 19.78l1.42-1.42", "M18.36 5.64l1.42-1.42"],
   auto: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M12 2v20", "M12 2a10 10 0 0 1 0 20z"],
+  claude: ["M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z", "M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"],
   trash: ["M3 6h18", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6", "M10 11v6", "M14 11v6"],
 };
 function icon(name, size = 16, sw = 1.8) {
@@ -505,6 +537,11 @@ function fmtDate(ts) {
 const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 function toast(msg, ms = 2200) {
   const t = el("div", { class: "toast" }, msg);
+  document.body.append(t); setTimeout(() => t.remove(), ms);
+}
+function actionToast(msg, label, fn, ms = 15000) {  // a toast with one button (e.g. "Show" for a request of Claude's)
+  document.querySelectorAll(".toast.act").forEach(t => t.remove());
+  const t = el("div", { class: "toast act" }, el("span", {}, msg), el("button", { onclick: () => { t.remove(); fn(); } }, label));
   document.body.append(t); setTimeout(() => t.remove(), ms);
 }
 
@@ -596,6 +633,25 @@ function renderFolders() {
   const nav = $("folders"); nav.replaceChildren();
   nav.append(navItem("all", "All inboxes", totalInbox(), S.acct === "*" && S.folder === "INBOX", () => openFolder("*", "INBOX")));
   nav.append(navItem("star", "Starred", S.state.starred, S.acct === "*" && S.folder === "Starred", () => openFolder("*", "Starred"), true));
+  // Claude's lists: every proposal waiting for your decision, the newest selections, and the one open now
+  const cl = S.state.claude || [], waiting = cl.filter(x => x.status === "waiting");
+  const shown = [...waiting, ...cl.filter(x => x.kind === "selection").slice(0, 5)];
+  if (S.folder === SEL && !shown.some(x => x.id === S.selId)) {  // the open one, also before the next status poll lists it
+    const v = S.selInfo, cur = cl.find(x => x.id === S.selId) || (v && v.id === S.selId
+      ? { id: v.id, kind: v.kind, title: v.title, action: v.action, count: v.rows.length, status: v.status } : null);
+    if (cur) (cur.status === "waiting" ? shown.unshift(cur) : shown.push(cur));
+  }
+  if (shown.length) {
+    nav.append(el("div", { class: "acct" }, "Claude"));
+    const sub = el("div", { class: "sub" });
+    for (const x of shown) {
+      const it = navItem(selIcon(x), x.title, x.count, S.folder === SEL && S.selId === x.id, () => openSelection(x.id), x.status !== "waiting");
+      if (x.status === "waiting") it.classList.add("prop");
+      it.title = x.kind === "proposal" ? `Claude proposes (${x.status}): ${x.title}` : `Picked by Claude: ${x.title}`;
+      sub.append(it);
+    }
+    nav.append(sub);
+  }
   for (const a of S.state.accounts) {
     nav.append(el("div", { class: "acct", title: a.address }, el("b", {}, a.id), el("span", {}, a.address)));
     const sub = el("div", { class: "sub" });
@@ -704,6 +760,7 @@ const emptyReader = text => $("reader").replaceChildren(el("div", { class: "empt
 async function loadList() {
   const { acct, folder } = S;
   if (folder === "Files") { S.list = []; renderFiles(); return; }
+  if (folder === SEL) return loadSelection();
   const list = await api(`/api/list?a=${enc(acct)}&f=${enc(folder)}&q=${enc(S.q)}`);
   if (acct !== S.acct || folder !== S.folder) return;
   for (const m of list) {
@@ -728,6 +785,7 @@ function renderFiles() {
    #vspace has the height of all rows; rows are placed at i * ROWH. Redrawn on scroll, resize and selection. */
 let ROWH = 64;  // corrected from the first drawn row
 function renderList() {
+  if (S.folder === SEL) return renderSelection();
   const box = $("list"), top = box.scrollTop;
   const canFilter = S.folder !== "Starred" && S.folder !== "Drafts";
   const n = S.list.length, what = S.q ? `${n} found for “${S.q}”` : `${n} ${S.starOnly && canFilter ? "starred " : ""}message${n === 1 ? "" : "s"}`;
@@ -739,10 +797,17 @@ function renderList() {
   drawRows();
 }
 function rowEl(m, i) {
-  const all = S.acct === "*", starView = S.folder === "Starred";
+  const all = S.acct === "*", starView = S.folder === "Starred" || S.folder === SEL;
+  if (m.gone) return el("div", { class: "row gone", style: `top:${i * ROWH}px` },
+    el("div", { class: "top" }, el("span", { class: "chip" }, m.account), el("span", { class: "chip fchip" }, label(m.folder)),
+      el("span", { class: "who" }, "")), el("div", { class: "subj" }, "No longer here (deleted or moved)"), el("div", { class: "snip" }, ""));
   const sent = starView ? /sent/i.test(m.folder) : S.acct !== "*" && S.folder !== "INBOX";
-  const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "");
+  const ticking = S.folder === SEL && S.selInfo?.kind === "proposal" && S.selInfo.status === "waiting", on = !S.untick.has(mid(m));
+  const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "")
+    + (ticking && !on ? " off" : "");
   return el("div", { class: cls, "data-key": m.key, style: `top:${i * ROWH}px`, onclick: () => openMsg(m) },
+    ticking ? el("input", { type: "checkbox", class: "tick", title: on ? "Leave this mail out" : "Include this mail",
+      ...(on ? { checked: "" } : {}), onclick: ev => { ev.stopPropagation(); on ? S.untick.add(mid(m)) : S.untick.delete(mid(m)); drawRows(); renderPropBar(); } }) : null,
     el("div", { class: "top" },
       all ? el("span", { class: "chip" }, m.account) : null,
       starView && m.folder !== "INBOX" ? el("span", { class: "chip fchip" }, label(m.folder)) : null,
@@ -780,13 +845,177 @@ new ResizeObserver(() => {  // the conversation box moves beside / below the mai
   const mb = $("reader").querySelector(".mbody");
   if (CONV && mb && mb.classList.contains("side") !== convBeside()) drawConv();
 }).observe($("reader"));
-async function openFolder(a, f) {
-  if (a === S.acct && f === S.folder) return;
-  if (!(await leaveDraft())) return;
-  S.acct = a; S.folder = f; S.sel = null; S.shown = null; S.list = []; D = null;
+async function openFolder(a, f) {  // true once that folder is shown (false: the user kept an unsaved draft open)
+  if (a === S.acct && f === S.folder) return true;
+  if (!(await leaveDraft())) return false;
+  S.acct = a; S.folder = f; S.sel = null; S.shown = null; S.list = []; D = null; S.selId = null; S.selInfo = null;
   emptyReader(f === "Files" ? "Uploaded files are available to Claude under files/" : "Select a message");
   $("list").scrollTop = 0;
-  renderFolders(); loadList();
+  renderFolders(); reportView(); await loadList();
+  return true;
+}
+
+/* ---------- Claude's selections and proposals ----------
+   A selection: mails Claude picked (or found), shown as a list. A proposal: a selection with an action (delete = to the
+   Trash, star, unstar, read, unread) that nothing carries out until you press Approve; you can untick mails first.
+   Approve sends the SHA-256 of the version you saw: if Claude changed it meanwhile, the server refuses. */
+const ACT = { delete: "Move to the Trash", star: "Star", unstar: "Remove the star from", read: "Mark as read", unread: "Mark as unread" };
+const selIcon = x => x.kind !== "proposal" ? "claude" : x.action === "delete" ? "trash" : /star/.test(x.action) ? "star" : "mail";
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+async function openSelection(id) {
+  if (S.folder === SEL && S.selId === id) { await loadSelection(); return true; }
+  if (!(await leaveDraft())) return false;
+  S.acct = "*"; S.folder = SEL; S.selId = id; S.selInfo = null; S.untick = new Set(); S.sel = null; S.shown = null; S.list = []; D = null;
+  S.q = ""; $("search").value = "";
+  emptyReader("Select a message"); $("list").scrollTop = 0;
+  renderFolders(); reportView(); await loadSelection();
+  return true;
+}
+async function loadSelection() {
+  const id = S.selId;
+  let v;
+  try { v = await api(`/api/selection?id=${enc(id)}`); }
+  catch (e) {
+    if (S.folder !== SEL || S.selId !== id) return;
+    S.selInfo = null; S.list = []; renderSelection();
+    if (e.status === 404) emptyReader("This list is gone (closed, or withdrawn by Claude).");
+    return;
+  }
+  if (S.folder !== SEL || S.selId !== id) return;
+  if (S.selInfo?.id === id && S.selInfo.sha256 !== v.sha256) {
+    S.untick = new Set();
+    if (v.kind === "proposal" && v.status === "waiting") toast("Claude changed this proposal: check it again", 5000);
+  }
+  const fresh = S.selInfo?.id !== id || S.selInfo.status !== v.status;
+  S.selInfo = v;
+  if (fresh) renderFolders();  // the left list shows it (and its status) at once
+  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  S.list = v.rows.filter(m => words.every(w => `${m.account} ${m.from} ${m.to} ${m.subject} ${m.snippet}`.toLowerCase().includes(w)));
+  renderSelection();
+}
+function selStatus(v) {
+  if (v.kind !== "proposal") return null;
+  const d = v.decision || {}, at = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  if (v.status === "waiting") return ["", `Waiting for your decision. Nothing is changed unless you approve. Expires ${at(v.expires)}.`];
+  if (v.status === "approved") return ["ok", `Approved ${at(d.at)}: ${d.done} done` + (d.left_out ? `, ${d.left_out} left out by you` : "")
+    + (d.skipped?.length ? `, ${d.skipped.length} skipped (${[...new Set(d.skipped.map(x => x.why))].join("; ")})` : "") + "."];
+  if (v.status === "declined") return ["bad", `Declined ${at(d.at)}: nothing was changed.`];
+  return ["bad", "Expired: nothing was changed. Ask Claude again if you still want it."];
+}
+function renderSelection() {
+  const box = $("list"), v = S.selInfo, top = box.scrollTop;
+  if (!v) { box.replaceChildren(el("div", { class: "info" }, "Claude's list")); return; }
+  const prop = v.kind === "proposal", waiting = prop && v.status === "waiting", st = selStatus(v), n = S.list.length;
+  const what = S.q ? `${n} of ${v.rows.length} match “${S.q}”` : `${v.rows.length} mail${v.rows.length === 1 ? "" : "s"} · ${prop ? "proposed by Claude" : "picked by Claude"}`;
+  box.replaceChildren(el("div", { class: "info" }, el("span", { class: "grow" }, what)),
+    el("div", { class: "selhead" },
+      el("div", { class: "t" }, icon(selIcon(v), 14), el("b", { title: v.title }, v.title)),
+      el("button", { class: "x", title: waiting ? "Decline: nothing is changed" : "Close this list",
+        onclick: waiting ? declineProposal : dismissSelection }, waiting ? "Decline" : "Close"),
+      v.reason ? el("div", { class: "why" }, el("span", { class: "lbl" }, "Claude's reason: "), v.reason) : null,
+      st ? el("div", { class: "st " + st[0] }, st[1]) : null),
+    el("div", { id: "vspace", style: `height:${n * ROWH}px` }));
+  if (waiting) box.append(el("div", { class: "propbar" }));
+  box.scrollTop = top;
+  drawRows(); renderPropBar();
+}
+function renderPropBar() {
+  const bar = document.querySelector(".propbar"), v = S.selInfo;
+  if (!bar || !v) return;
+  const live = v.rows.filter(m => !m.gone), ticked = live.filter(m => !S.untick.has(mid(m)));
+  bar.replaceChildren(el("div", { class: "what" }, `${ACT[v.action]} ${ticked.length} mail${ticked.length === 1 ? "" : "s"}`,
+      el("small", {}, ticked.length < live.length ? `${live.length - ticked.length} left out (unticked)` : "Untick mails to leave them out")),
+    el("button", { onclick: declineProposal }, "Decline"),
+    el("button", { class: "go" + (v.action === "delete" ? " del" : ""), onclick: () => confirmProposal(v), ...(ticked.length ? {} : { disabled: "" }) }, "Approve…"));
+}
+function confirmProposal(v) {
+  const mails = v.rows.filter(m => !m.gone && !S.untick.has(mid(m))), sha = v.sha256;  // the dialog holds exactly what was shown
+  if (!mails.length) return;
+  const per = {};
+  for (const m of mails) per[m.account] = (per[m.account] || 0) + 1;
+  const lines = mails.slice(0, 15).map(m => `${m.account} · ${label(m.folder)} · ${fmtDate(m.ts)} · ${(m.from || "—").slice(0, 28)} · ${m.subject || "(no subject)"}`);
+  if (mails.length > 15) lines.push(`… and ${mails.length - 15} more (all in the list)`);
+  const effect = { delete: "They are moved to the Trash on the mail server (you can get them back from there).",
+    star: "They get a star, also on the mail server.", unstar: "Their star is removed, also on the mail server.",
+    read: "They are marked read, also on the mail server.", unread: "They are marked unread, also on the mail server." }[v.action];
+  const dlg = $("dlg");
+  dlg.replaceChildren(el("h3", {}, `${ACT[v.action]} ${mails.length} mail${mails.length === 1 ? "" : "s"}?`),
+    el("div", {}, "Accounts: " + Object.entries(per).map(([a, n]) => `${a} (${n})`).join(", ")), el("pre", {}, lines.join("\n")),
+    el("div", {}, effect + " Only these mails, once."),
+    el("div", { class: "btns" }, el("button", { onclick: () => dlg.close() }, "Cancel"),
+      el("button", { class: "go", onclick: async ev => {
+        ev.target.disabled = true; ev.target.textContent = "Working…";
+        try {
+          const r = await post("/api/proposal/approve", { id: v.id, sha256: sha, keys: mails.map(mid) });
+          dlg.close();
+          toast(`Done: ${r.done} mail${r.done === 1 ? "" : "s"}` + (r.skipped.length ? `, ${r.skipped.length} skipped` : ""), 5000);
+        } catch (e) { dlg.close(); toast("Not done: " + e.message, 6000); }
+        S.version = null; poll();
+      } }, "Approve")));
+  dlg.showModal();
+}
+async function declineProposal() {
+  const v = S.selInfo;
+  if (!v || !confirm(`Decline Claude's proposal “${v.title}”? Nothing is changed.`)) return;
+  try { await post("/api/proposal/decline", { id: v.id }); toast("Declined: nothing was changed"); }
+  catch (e) { toast("Could not decline: " + e.message, 4000); }
+  S.version = null; poll();
+}
+async function dismissSelection() {  // a selection's file is removed; a decided proposal stays (Claude reads its outcome)
+  const v = S.selInfo;
+  if (v && v.kind === "selection") {
+    try { await post("/api/selection/dismiss", { id: v.id }); }
+    catch (e) { if (e.status !== 404) { toast("Could not close it: " + e.message, 4000); return; } }
+  }
+  await openFolder("*", "INBOX"); S.version = null; poll();
+}
+function reportView() {  // state/view.json: what you are looking at, for Claude ("the mails I see")
+  post("/api/view", { a: S.acct, f: S.folder, q: S.q, sel: S.selId || "" }).catch(() => {});
+}
+
+/* ---------- requests from Claude: show a mail, a draft, a folder, a search or a selection ----------
+   Long poll: the server answers as soon as Claude asks (or after 25 s). Only showing: nothing is marked read, changed
+   or sent. While you type, edit a draft or have a dialog open, a toast with a "Show" button waits for you instead. */
+let uiSeen = sessionStorage.getItem("uiSeen") || "";
+const uiBusy = () => { const a = document.activeElement;
+  return !!(D?.dirty || D?.saving || $("dlg").open || POP || (a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))); };
+const uiLabel = q => ({ open: "Claude wants to show you a mail", draft: `Claude wrote a draft (${q.draft})`, folder: "Claude wants to show you a folder",
+  search: `Claude searched for “${q.q}”`, show: "Claude has a list of mails for you" }[q.action]);
+async function uiApply(q, force = false) {
+  if (!force && uiBusy()) { actionToast(uiLabel(q), "Show", () => uiApply(q, true)); return; }
+  const hadQ = !!S.q, clear = () => { S.q = ""; $("search").value = ""; };
+  if (q.action === "open" || q.action === "folder") {
+    clear();
+    const same = q.account === S.acct && q.folder === S.folder;
+    if (!(await openFolder(q.account, q.folder))) return;
+    if (same && hadQ) await loadList();
+    if (q.action === "open") {
+      await openMsg({ account: q.account, folder: q.folder, key: q.key }, { byClaude: true });
+      const i = S.list.findIndex(m => m.key === q.key && (m.account || S.acct) === q.account);
+      if (i >= 0) scrollToRow(i);
+    }
+  } else if (q.action === "draft") {
+    if (!(await openFolder("", "Drafts"))) return;
+    if (!(S.sel === q.draft && D)) await openMsg({ account: "", folder: "Drafts", key: q.draft });
+    const i = S.list.findIndex(m => m.key === q.draft); if (i >= 0) scrollToRow(i);
+  } else if (q.action === "search") {
+    if (!(await openFolder(q.account, q.folder))) return;
+    S.q = q.q; $("search").value = q.q; await loadList(); reportView();
+  } else if (q.action === "show") {
+    await openSelection(q.selection);
+  }
+}
+async function uiLoop() {
+  for (;;) {
+    try {
+      const r = await api(`/api/ui?since=${enc(uiSeen)}&wait=25`);
+      const q = r.request;
+      if (q && q.id !== uiSeen) {
+        uiSeen = q.id; sessionStorage.setItem("uiSeen", q.id);
+        if (r.now - q.ts <= r.ttl) uiApply(q).catch(e => toast("Could not show it: " + e.message, 4000));  // older: not for this tab
+      }
+    } catch (e) { await new Promise(res => setTimeout(res, 5000)); }
+  }
 }
 
 /* ---------- reader ---------- */
@@ -1026,8 +1255,9 @@ function confirmSend(c) {
       } }, "Send")));
   dlg.showModal();
 }
-async function openMsg(item) {
+async function openMsg(item, opts = {}) {  // opts.byClaude: Claude asked to show it, so it stays unread
   const a = item.account, folder = item.folder, key = item.key;
+  if (item.gone) return;
   if (!(await leaveDraft())) return;
   D = null;
   S.sel = key; S.selAcct = a; S.selFolder = folder; S.stale = false;
@@ -1037,7 +1267,8 @@ async function openMsg(item) {
   if (S.sel !== key) return;
   S.shown = m.check?.sha256 || null;
   S.openStarred = !!m.starred;
-  if (folder !== "Drafts") markRead(a, folder, key);
+  S.claudeOpened = opts.byClaude && m.unread ? rk(a, folder, key) : null;
+  if (folder !== "Drafts" && !S.claudeOpened) markRead(a, folder, key);
   drawRows(); renderFolders();  // only the visible rows: the selection mark moved
   api("/api/current", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ a, f: folder, k: key }) }).catch(() => {});
@@ -1069,6 +1300,12 @@ async function openMsg(item) {
           : "Delete: moved to the Trash on the mail server (Del)",
         onclick: ev => deleteMail(ev.currentTarget, { a, f: folder, k: key, subject: h.Subject }) }, icon("trash", 13), "Delete")),
     meta, el("div", { class: "ref" }, code)));
+  if (S.claudeOpened) {
+    const b = el("div", { class: "banner claude" }, icon("claude", 14),
+      el("span", {}, "Claude opened this mail for you. It stays unread until you open it yourself."),
+      el("button", { onclick: () => { markRead(a, folder, key); S.claudeOpened = null; b.remove(); drawRows(); renderFolders(); } }, "Mark read"));
+    rd.append(b);
+  }
   const imgKey = rk(a, folder, key), showImg = S.images.has(imgKey);
   if (m.remote_images && !showImg)
     rd.append(el("div", { class: "banner img" }, "Remote images are blocked (they can track that you opened the mail).",
@@ -1215,6 +1452,7 @@ async function deleteMail(btn, m) {
 /* Reply / Reply all / Forward: the server creates the draft (never sends); then it opens in the draft editor */
 async function startDraft(btn, req) {
   btn.disabled = true;
+  if (req.k && S.claudeOpened === rk(req.a, req.f, req.k)) { markRead(req.a, req.f, req.k); S.claudeOpened = null; }  // you acted on it
   try {
     const r = await api("/api/draft/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req) });
     await openFolder("", "Drafts");
@@ -1318,7 +1556,7 @@ addEventListener("drop", e => { e.preventDefault(); dragN = 0; $("drop").style.d
 
 /* ---------- controls ---------- */
 let qTimer;
-$("search").oninput = e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim(); loadList(); }, 250); };
+$("search").oninput = e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim(); loadList(); reportView(); }, 250); };
 $("syncnow").onclick = async () => {
   try { await api("/api/sync", { method: "POST" }); toast("Sync started"); setTimeout(poll, 800); }
   catch (e) { toast("Sync request failed"); }
@@ -1370,6 +1608,7 @@ addEventListener("beforeunload", e => { if (D?.dirty) { e.preventDefault(); e.re
 localStorage.removeItem("bg");  // the old on/off switch is gone
 buildBg(); dispatchEvent(new Event("resize")); bellState(); applyTheme();
 poll();
+uiLoop();
 setInterval(poll, 5000);
 setInterval(renderSync, 1000);
 </script>

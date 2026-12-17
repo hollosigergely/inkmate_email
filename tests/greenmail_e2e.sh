@@ -227,6 +227,11 @@ if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v googl
     CLAUDE_CMD="$DC exec -T -u 10001 claude inkmate draft --update drafts/e2e-browser.eml --text {TEXT} >/dev/null" \
     node tests/browser_draft.mjs </dev/null | sed 's/^/  /'
   [ "${PIPESTATUS[0]}" = 0 ] && ok "browser test passed" || fail "browser test failed"
+  echo "== Claude steers the viewer and proposes, you approve (headless Chrome; moves one test mail to the Trash)"
+  LOGIN="$BASE/login?code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)" \
+  BASE=$BASE SHOTS="${TMPDIR:-/tmp}/e2e-shots" CLAUDE="$DC exec -T -u 10001 claude inkmate" \
+    node tests/browser_claude.mjs </dev/null | sed 's/^/  /'
+  [ "${PIPESTATUS[0]}" = 0 ] && ok "Claude/viewer browser test passed" || fail "Claude/viewer browser test failed"
 fi
 
 echo

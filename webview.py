@@ -7,7 +7,10 @@
   IMAP IDLE connection per account to its INBOX (push): a new mail there is synced within seconds.
 - The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
   of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
-- Opening a mail marks it read, here and on the mail server (the only change Inkmate makes on a server).
+- Opening a mail marks it read, here and on the mail server. A mail Claude asks the viewer to show stays unread.
+- Claude steers what the viewer shows (inkmate ui: GET /api/ui waits for its requests) and proposes changes to mails
+  (inkmate propose); only the signed-in user's Approve (POST /api/proposal/approve with the proposal's SHA-256 and the
+  ticked mails) carries a proposal out.
 - /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
 import email, email.utils, fcntl, hashlib, hmac, json, os, re, secrets, select, socket, subprocess, sys, threading, time, unicodedata
@@ -30,6 +33,8 @@ MAX_UPLOAD = inkmate.MAX_ATTACH
 REMOTE = re.compile(r"""(?:src|background)\s*=\s*["']?\s*(?:https?:)?//|url\(\s*["']?\s*(?:https?:)?//""", re.I)
 URL = re.compile(r"https?://[^\s<>&\"']+")
 SEND_LOCK = threading.Lock()  # one send at a time: a double click cannot send twice
+PROPOSAL_LOCK = threading.Lock()  # one decision on a proposal at a time
+SELECTION = "Selection"  # the viewer's list of the mails of one selection or proposal of Claude's (not a mail folder)
 DRAFT_LOCK = threading.Lock()  # an edit and a send of drafts never run at the same time
 
 _cache, _lock = {}, threading.Lock()
@@ -548,11 +553,85 @@ def state():
     files = sorted((ROOT / "files").glob("*")) if (ROOT / "files").is_dir() else []
     for p in files:
         h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
+    sels = inkmate.ui_selections()  # Claude's selections and proposals (and the user's decisions on them)
+    for p in sorted((ROOT / "ui" / "selections").glob("*.json")) if (ROOT / "ui" / "selections").is_dir() else []:
+        h.update(f"ui/{p.name}/{p.stat().st_mtime_ns}\n".encode())
+    h.update(json.dumps([(x["id"], x["status"]) for x in sels]).encode())
     return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts, "starred": starred, "agent_drafts": agent_drafts,
             "default_account": inkmate.settings().get("default_account"),
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
-            "max_upload": MAX_UPLOAD}
+            "max_upload": MAX_UPLOAD, "claude": sels}
+
+
+def selection_view(sid):
+    """One selection or proposal of Claude's for the viewer: title, Claude's reason, status (and the decision), the
+    SHA-256 an approval must name, and its mails as list rows in Claude's order. The rows come from the folder
+    indexes, never from Claude's file (it names only account, folder and key); a mail gone meanwhile stays as a row
+    marked gone."""
+    d, sha = inkmate.selection_load(sid)
+    want = {}
+    for i in d["items"]:
+        want.setdefault((i["account"], i["folder"]), set()).add(i["key"])
+    found = {}
+    for (a, f), keys in want.items():
+        acct = accts().get(a)
+        if acct is None or f not in acct.local_folders or not (acct.dir / f).is_dir():
+            continue
+        for r in inkmate.folder_rows(acct, f):
+            if r["key"] in keys:
+                found[(a, f, r["key"])] = r
+    rows = []
+    for i in d["items"]:
+        r = found.get((i["account"], i["folder"], i["key"]))
+        base = {"account": i["account"], "folder": i["folder"], "key": i["key"]}
+        if r is None:
+            rows.append({**base, "gone": True, "ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "unread": False,
+                         "starred": False, "att": False, "num": 0})
+        else:
+            rows.append({**base, "ts": r["ts"], "from": r["from"], "to": r["to"], "subject": r["subject"],
+                         "snippet": r["snippet"], "unread": "S" not in r["flags"], "starred": "F" in r["flags"],
+                         "att": r["att"], "num": r["num"]})
+    prop = d["kind"] == "proposal"
+    return {"id": sid, "kind": d["kind"], "action": d["action"], "title": d["title"], "reason": d["reason"], "ts": d["ts"],
+            "status": inkmate.proposal_status(d), "decision": inkmate.decisions().get(sid) if prop else None,
+            "expires": d["ts"] + inkmate.PROPOSAL_TTL if prop else None, "sha256": sha, "rows": rows}
+
+
+def ui_wait(since, wait):
+    """The latest request of Claude's to the viewer (or None), as soon as it differs from `since` (the id the browser
+    already has), waiting up to `wait` seconds for one (long poll: a request reaches the viewer within ~0.3 s)."""
+    path = ROOT / "ui" / "request.json"
+    mtime = lambda: path.stat().st_mtime_ns if path.exists() else None
+    end, seen = time.monotonic() + max(0.0, min(wait, 25.0)), mtime()
+    r = inkmate.ui_request()
+    while not (r and r["id"] != since) and time.monotonic() < end:
+        time.sleep(0.3)
+        if mtime() != seen:
+            seen = mtime()
+            r = inkmate.ui_request()
+    return r
+
+
+def write_view(a, folder, q, sel):
+    """state/view.json: what the viewer shows now (folder or Claude's selection, and the search), so "the mails I am
+    looking at" means something to Claude."""
+    if folder == SELECTION:
+        s, _ = inkmate.selection_load(sel)
+        view = {"selection": s["id"], "title": s["title"], "kind": s["kind"]}
+    elif inkmate._view_ok(a, folder):
+        view = {"account": a or None, "folder": folder,
+                "place": "All inboxes" if (a, folder) == ("*", "INBOX") else folder if a in ("*", "") else f"{a} {folder}"}
+    else:
+        raise ValueError("unknown place")
+    view["search"] = str(q or "")[:500] or None
+    view["at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    d = ROOT / "state"
+    d.mkdir(exist_ok=True)
+    tmp = d / ".view.tmp"
+    tmp.write_text(json.dumps(view, ensure_ascii=False, indent=1))
+    tmp.replace(d / "view.json")
+    return view
 
 
 def write_current(a, folder, key):
@@ -814,6 +893,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.star()
             if u.path == "/api/sent-copy/retry":
                 return self.retry_sent_copy()
+            if u.path in ("/api/proposal/approve", "/api/proposal/decline"):
+                return self.decide(u.path.endswith("approve"))
+            if u.path == "/api/selection/dismiss":
+                return self.dismiss()
+            if u.path == "/api/view":
+                d = self.json_body()
+                return d is not None and self.reply(200, write_view(str(d.get("a", "")), str(d.get("f", "")), d.get("q"),
+                                                                    str(d.get("sel", ""))))
+        except inkmate.ProposalRefused as e:
+            return self.reply(409, {"error": str(e), "sha256": e.sha})
         except OverflowError:
             return self.reply(413, {"error": "too large"})
         except inkmate.DraftStale as e:
@@ -825,6 +914,46 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.reply(500, {"error": str(e)})
         self.reply(404, {"error": "not found"})
+
+    def json_body(self, limit=10_000):
+        """The JSON object of a POST from the viewer page: needs the JSON content type and the page's Origin (a foreign
+        page cannot send both without a CORS preflight). None after a 403 reply."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                or not self.origin_ok(required=True)):
+            self.reply(403, {"error": "forbidden"})
+            return None
+        d = json.loads(self.body_bytes(limit) or b"{}")
+        if not isinstance(d, dict):
+            raise ValueError("bad request")
+        return d
+
+    def decide(self, approve):
+        """Approve / Decline of one of Claude's proposals: the user's decision (only a signed-in viewer request gets
+        here). Approve names the SHA-256 of the version the user saw and the mails left ticked; the server carries out
+        exactly that (inkmate.proposal_decide), or refuses (409) if the proposal changed or was decided meanwhile."""
+        d = self.json_body(400_000)
+        if d is None:
+            return
+        sha, keys = str(d.get("sha256", "")), d.get("keys", [])
+        if approve and (not re.fullmatch(r"[0-9a-f]{64}", sha) or not isinstance(keys, list)
+                        or not all(isinstance(k, str) for k in keys)):
+            return self.reply(400, {"error": "missing sha256 or keys"})
+        with PROPOSAL_LOCK:
+            out = inkmate.proposal_decide(str(d.get("id", "")), approve, sha, keys)
+        print(time.strftime("%H:%M:%S"), f"proposal {d.get('id')}: {out['status']}" + (
+            f" ({out['action']}: {out['done']} done, {len(out['skipped'])} skipped)" if approve else ""), flush=True)
+        if approve:
+            SEEN.wake.set()  # the changes go to the mail servers in the background, like the user's own clicks
+        return self.reply(200, out)
+
+    def dismiss(self):
+        """The close button of a selection (its file is removed; a waiting proposal is declined instead)."""
+        d = self.json_body()
+        if d is None:
+            return
+        with PROPOSAL_LOCK:
+            out = inkmate.selection_dismiss(str(d.get("id", "")))
+        return self.reply(200, out)
 
     def upload(self, q):
         # needs the custom header (forces a CORS preflight for foreign pages) and an Origin
@@ -1031,6 +1160,15 @@ class Handler(BaseHTTPRequestHandler):
                                   {"Content-Security-Policy": PAGE_CSP})
             if u.path == "/api/state":
                 return self.reply(200, state())
+            if u.path == "/api/ui":
+                try:
+                    wait = float(q.get("wait", "0"))
+                except ValueError:
+                    wait = 0.0
+                return self.reply(200, {"request": ui_wait(q.get("since", ""), wait), "now": time.time(),
+                                        "ttl": inkmate.UI_REQUEST_TTL})
+            if u.path == "/api/selection":
+                return self.reply(200, selection_view(q.get("id", "")))
             if u.path == "/api/list":
                 return self.reply(200, listing(a, f, q.get("q", ""))[::-1])
             if u.path == "/api/thread":

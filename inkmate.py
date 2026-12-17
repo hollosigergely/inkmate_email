@@ -13,6 +13,8 @@
   inkmate delete "work INBOX #55"       delete it (asks first): moved to the Trash on the server (the user's command)
   inkmate draft ...                     build a reply/forward/new draft (.eml + .preview.html) in drafts/
   inkmate check drafts/x.eml            approval summary: sending account, recipients, attachments, hashes
+  inkmate ui open|draft|folder|search|show ...  show a mail, a draft, a folder, a search or picked mails in the viewer
+  inkmate propose delete|star|unstar|read|unread REFS --reason R   the user approves (or declines) it in the viewer
   inkmate send drafts/x.eml             send one draft (the user's own command; Claude never runs it)
   inkmate serve [--port 8025]           web viewer with automatic sync and the "Approve & send" button
 
@@ -848,17 +850,18 @@ def smtp_open(acct):
 def ensure_dirs():
     """Create the (empty) data folders the code needs under ROOT."""
     try:
-        for d in ("Maildir", "drafts", "sent", "files", "attachments", "state", "config/accounts", "config/signatures"):
+        for d in ("Maildir", "drafts", "sent", "files", "attachments", "state", "ui", "config/accounts", "config/signatures"):
             (ROOT / d).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # read-only mounts (claude container): the folders are prepared by the mail container
 
 
 # ---------- read state (the \Seen flag) and deleting, between Inkmate and the mail server ----------
-# Inkmate changes two things on a mail server, both only on my action: the read flag of a mail I open in the viewer
-# (queued in Maildir/<account>/.seen-pending.json), and a mail I delete (viewer or `inkmate delete`, after a question)
-# is moved to the account's Trash folder (queued in .delete-pending.json). Both queues are pushed right away or at the
-# next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
+# Inkmate changes a mail server only on my action (also my Approve of a proposal of Claude's): the read flag of a mail
+# I open in the viewer, or read/unread as approved (queued in Maildir/<account>/.seen-pending.json), stars
+# (.flag-pending.json), a mail I delete (viewer or `inkmate delete`, after a question) is moved to the account's Trash
+# folder (.delete-pending.json), and a copy of a mail I send goes to Sent (.sent-pending.json). The queues are pushed
+# right away or at the next sync. Every sync takes the server's read/unread state over (read elsewhere = read here).
 
 UIDS_FILE, PENDING_FILE, DELETE_FILE = ".inkmate-uids.json", ".seen-pending.json", ".delete-pending.json"
 SENT_FILE = ".sent-pending.json"  # copies of sent mail not yet in the server's Sent folder: {"sent": [{file, ...}]}
@@ -949,9 +952,15 @@ def _queue(acct, name):
             os.replace(tmp, p)
 
 
+@contextlib.contextmanager
 def _pending(acct):
-    """The queue of read marks not yet on the server: {local folder: [keys]}."""
-    return _queue(acct, PENDING_FILE)
+    """The queue of read marks not yet on the server: {local folder: {key: True (read) | False (unread)}}, the last
+    choice per mail wins. (Older versions kept a list of keys to mark read: taken over as {key: True}.)"""
+    with _queue(acct, PENDING_FILE) as q:
+        for f, ks in list(q.items()):
+            if isinstance(ks, list):
+                q[f] = {k: True for k in ks}
+        yield q
 
 
 def _set_flags_local(acct, local, key, want, entry=None):
@@ -1033,14 +1042,14 @@ def push_flags(acct, M=None):
     return done
 
 
-def mark_seen(acct, local, key):
-    """The user opened this mail in the viewer: read here at once, and queued to be marked read on the server."""
+def mark_seen(acct, local, key, seen=True):
+    """The user opened this mail in the viewer (or approved Claude's proposal to mark it read or unread): read (or
+    unread) here at once, and queued for the server's \\Seen flag."""
     if local not in acct.local_folders:
         raise KeyError(local)
     with _pending(acct) as q:
-        if key not in q.setdefault(local, []):
-            q[local].append(key)
-    return _set_seen_local(acct, local, key, True)
+        q.setdefault(local, {})[key] = bool(seen)
+    return _set_seen_local(acct, local, key, bool(seen))
 
 
 def _fetch_items(resp):
@@ -1093,10 +1102,11 @@ def _backfill_uids(M, acct, folder, local, umap):
 
 
 def push_seen(acct, M=None):
-    """Mark the queued mails read on the server (UID STORE +FLAGS \\Seen, the folder opened read-write only for this).
-    Returns how many were marked. Mails without a known UID are dropped from the queue (they stay read here)."""
+    """Mark the queued mails read (UID STORE +FLAGS \\Seen) or unread (-FLAGS) on the server, the folder opened
+    read-write only for this. Returns how many were changed. Mails without a known UID are dropped from the queue
+    (they stay as they are here)."""
     with _pending(acct) as q:
-        work = {f: list(ks) for f, ks in q.items() if ks}
+        work = {f: dict(ks) for f, ks in q.items() if ks}
     if not work:
         return 0
     own = M is None
@@ -1106,18 +1116,23 @@ def push_seen(acct, M=None):
         for local, keys in work.items():
             folder = next((f for f in acct.folders if acct.local(f) == local), None)
             umap = _uid_map(acct, local)["map"]
-            uids = sorted({umap[k] for k in keys if k in umap})
-            if folder and uids:
+            if folder and any(k in umap for k in keys):
                 typ, _ = M.select(f'"{folder}"')  # read-write: needed to set the flag
                 if typ != "OK":
                     continue
-                for i in range(0, len(uids), 200):
-                    typ, _ = M.uid("STORE", ",".join(map(str, uids[i:i + 200])), "+FLAGS.SILENT", "(\\Seen)")
-                    if typ != "OK":
-                        raise RuntimeError(f"the server refused to mark mails read in {folder}")
-                done += len(uids)
-            with _pending(acct) as q:
-                q[local] = [k for k in q.get(local, []) if k not in keys]
+                for on in (True, False):
+                    uids = sorted({umap[k] for k, v in keys.items() if v == on and k in umap})
+                    for i in range(0, len(uids), 200):
+                        typ, _ = M.uid("STORE", ",".join(map(str, uids[i:i + 200])),
+                                       "+FLAGS.SILENT" if on else "-FLAGS.SILENT", "(\\Seen)")
+                        if typ != "OK":
+                            raise RuntimeError(f"the server refused to mark mails {'read' if on else 'unread'} in {folder}")
+                    done += len(uids)
+            with _pending(acct) as q:  # keep a choice made meanwhile (it differs from what was pushed)
+                cur = q.get(local, {})
+                for k, v in keys.items():
+                    if cur.get(k) == v:
+                        cur.pop(k)
     finally:
         if own:
             try:
@@ -1148,8 +1163,7 @@ def delete_mail(acct, local, key):
                 q[local].append([umap["uidvalidity"], uid])
         _save_uid_map(acct, local, umap)
     with _pending(acct) as q:  # a read mark still queued for it is moot
-        if key in q.get(local, []):
-            q[local].remove(key)
+        q.get(local, {}).pop(key, None)
     with _queue(acct, FLAG_FILE) as q:  # and so is a star
         q.get(local, {}).pop(key, None)
     entry[0].unlink(missing_ok=True)
@@ -2808,6 +2822,7 @@ def draft_cmd(args):
     print(f"Draft {'updated' if args.update else 'written'}: {target}")
     print(f"Preview:       {drafts / (name + '.preview.html')}")
     print(f"Next: inkmate check drafts/{name}.eml   (then the user approves & sends it from the viewer)")
+    return target
 
 
 # ---------- editing a draft (the viewer's editor; same code path as `draft --update`) ----------
@@ -3136,6 +3151,471 @@ def scopes(args):
     claims = json.loads(base64.urlsafe_b64decode(payload))
     print("scopes in token (scp):", claims.get("scp", "<none>"))
     print("audience (aud):", claims.get("aud", "<none>"))
+
+
+# ---------- Claude and the viewer: what the viewer shows, and proposals the user approves ----------
+# Claude asks the viewer to SHOW something (`inkmate ui ...`): a mail, a draft, a folder, a search, or a list of mails
+# it picked (a "selection"). A proposal (`inkmate propose ...`) is a selection with an action on its mails: delete (to
+# the Trash), star, unstar, read, unread. Only the user's Approve in the viewer carries it out, for exactly the mails
+# they left ticked and only in the version they saw (its SHA-256); one approval = one proposal. Requests and
+# selections are files in ui/ (Claude's container may write there): the viewer server checks them like any input.
+# Decisions are written by the viewer server only, in state/proposals.json (read-only for Claude).
+
+UI_ACTIONS = ("open", "draft", "folder", "search", "show")
+PROPOSAL_ACTIONS = {"delete": "Move to the Trash", "star": "Star", "unstar": "Remove the star from",
+                    "read": "Mark as read", "unread": "Mark as unread"}
+UI_ID = re.compile(r"[0-9a-f]{12}")
+MAIL_KEY = re.compile(r"[^/\\:\s\x00-\x1f]{1,255}")  # a Maildir key (the file name without ":2,flags")
+UI_REQUEST_TTL = 60                # a viewer follows a request only this soon after it was made (seconds)
+SEL_MAX, PROPOSAL_MAX = 1000, 500  # mails in one selection / one proposal
+PROPOSAL_TTL = 24 * 3600           # a proposal not decided by then has expired
+SEL_KEEP = 20                      # selections kept; a new one removes the oldest beyond this
+UI_TEXT_MAX = 2000                 # characters of a title or a reason
+_REF_IN_TEXT = re.compile(r"\S+\s+.+?\s+#\d+")
+_REF_LINE = re.compile(r"(?P<ref>\S+\s+.+?\s+#\d+)(?P<rest>.*)")
+_WHEN = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d")
+
+
+class ProposalRefused(Exception):
+    """An approval that cannot be carried out (decided already, expired, or changed since the user saw it: sha)."""
+
+    def __init__(self, msg, sha=None):
+        super().__init__(msg)
+        self.sha = sha
+
+
+def _ui_dir():
+    return ROOT / "ui"
+
+
+def _sel_path(sid):
+    if not isinstance(sid, str) or not UI_ID.fullmatch(sid):
+        raise KeyError(sid)
+    return _ui_dir() / "selections" / f"{sid}.json"
+
+
+def ui_post(req):
+    """Ask the viewer to show something: ui/request.json (only the latest request counts). Returns the request."""
+    req = {"id": secrets.token_hex(6), "ts": time.time(), **req}
+    d = _ui_dir()
+    d.mkdir(exist_ok=True)
+    write_atomic(d / "request.json", json.dumps(req, ensure_ascii=False).encode())
+    return req
+
+
+def _view_ok(a, f):
+    """A place the viewer can show: All inboxes / Starred (account "*"), Drafts / Files (account ""), an account's folder."""
+    if a == "*":
+        return f in ("INBOX", "Starred")
+    if a == "":
+        return f in ("Drafts", "Files")
+    acct = accounts().get(a) if isinstance(a, str) else None
+    return acct is not None and f in acct.local_folders
+
+
+def ui_request():
+    """The latest request (ui/request.json), checked like any input from Claude's side: a dict with only known, valid
+    fields, or None if there is none or it is not valid."""
+    try:
+        raw = (_ui_dir() / "request.json").read_bytes()
+        r = json.loads(raw) if len(raw) < 20_000 else None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(r, dict) or not isinstance(r.get("id"), str) or not UI_ID.fullmatch(r["id"])
+            or not isinstance(r.get("ts"), (int, float)) or r.get("action") not in UI_ACTIONS):
+        return None
+    out = {"id": r["id"], "ts": float(r["ts"]), "action": r["action"]}
+    a, f = r.get("account"), r.get("folder")
+    try:
+        if r["action"] == "open":
+            acct = accounts()[a]
+            if f not in acct.local_folders or not isinstance(r.get("key"), str) or not MAIL_KEY.fullmatch(r["key"]):
+                return None
+            out.update(account=a, folder=f, key=r["key"])
+        elif r["action"] == "draft":
+            draft_file(r.get("draft"))
+            out["draft"] = r["draft"]
+        elif r["action"] in ("folder", "search"):
+            if not _view_ok(a, f):
+                return None
+            out.update(account=a, folder=f)
+            if r["action"] == "search":
+                q = r.get("q")
+                if not isinstance(q, str) or not q.strip() or len(q) > 500:
+                    return None
+                out["q"] = q
+        else:  # show a selection or proposal
+            out["selection"] = selection_load(r.get("selection"))[0]["id"]
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    return out
+
+
+def resolve_refs(refs, refs_file=None):
+    """The mails named by refs ("work INBOX #55"; several in one string are fine) and by the lines of refs_file ("-" =
+    stdin), e.g. saved `inkmate search` output -> [{account, folder, key}] in the order given, without duplicates.
+    A NUM can shift when a mail is deleted, so a line that also shows the mail's date and subject (as `search` prints
+    it) must still match that mail; otherwise this exits ("search again")."""
+    text = " ".join(refs)
+    todo = [(r, "") for r in _REF_IN_TEXT.findall(text)]
+    if _REF_IN_TEXT.sub("", text).strip():
+        sys.exit(f'Cannot read the mail references in {text!r}: give each as "ACCOUNT FOLDER #NUM", e.g. "work INBOX #55"')
+    if refs_file:
+        try:
+            lines = (sys.stdin.read() if refs_file == "-" else Path(refs_file).read_text()).splitlines()
+        except OSError as e:
+            sys.exit(f"Cannot read {refs_file}: {e}")
+        for line in lines:
+            if not line.strip() or line[:1].isspace() or line.startswith(("(", "[")):
+                continue  # a snippet line, the "(N found ...)" line or a [header] of `search` / `show` output
+            m = _REF_LINE.match(line.strip())
+            if not m:
+                sys.exit(f'No mail reference ("ACCOUNT FOLDER #NUM") at the start of this line of {refs_file}: {line[:90]!r}')
+            todo.append((m.group("ref"), m.group("rest")))
+    out, seen, views = [], set(), {}
+    for ref, rest in todo:
+        acct, folder, num = parse_ref([ref])
+        v = views.get((acct.id, folder)) or views.setdefault((acct.id, folder), Folder(acct, folder))
+        it = v.at(num)
+        if it is None:
+            sys.exit(f"No message #{num} in {acct.id} {folder} (1..{v.count()})")
+        if _WHEN.search(rest):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it["ts"])) if it["ts"] else "?"
+            subj = (it["subject"] or "")[:70].strip()
+            if when not in rest or subj not in rest:
+                sys.exit(f"{acct.id} {folder} #{num} is now another mail ({when} {subj!r}): the numbers shifted because a "
+                         "mail was deleted. Run the search again and use its new output.")
+        k = (acct.id, folder, it["key"])
+        if k not in seen:
+            seen.add(k)
+            out.append({"account": acct.id, "folder": folder, "key": it["key"]})
+    if not out:
+        sys.exit('No mails given: name them ("work INBOX #55" ...) or give --refs-file with `inkmate search` output')
+    return out
+
+
+def _sel_title(d):
+    n = len(d["items"])
+    if d.get("title"):
+        return d["title"]
+    if d["kind"] == "proposal":
+        return f"{PROPOSAL_ACTIONS[d['action']]} {n} mail{'s' * (n != 1)}"
+    return f"{n} mail{'s' * (n != 1)} picked by Claude"
+
+
+def selection_new(items, title=None, action=None, reason=None):
+    """Write a selection (action None) or a proposal (ui/selections/<id>.json). Returns its id."""
+    limit = PROPOSAL_MAX if action else SEL_MAX
+    if len(items) > limit:
+        sys.exit(f"Too many mails ({len(items)}): at most {limit} in one {'proposal' if action else 'selection'}")
+    if action == "delete":
+        bad = [f"{i['account']} {i['folder']}" for i in items if is_trash(i["folder"])]
+        if bad:
+            sys.exit(f"{len(bad)} of these mails are in a Trash folder ({bad[0]}): deleting there is for good, and only the "
+                     "user does that (Delete in the viewer). Leave them out.")
+    d = _ui_dir() / "selections"
+    d.mkdir(parents=True, exist_ok=True)
+    sid = secrets.token_hex(6)
+    data = {"id": sid, "ts": int(time.time()), "kind": "proposal" if action else "selection",
+            "title": " ".join(str(title or "").split())[:200] or None, "action": action,
+            "reason": str(reason or "").strip()[:UI_TEXT_MAX] or None, "items": items}
+    write_atomic(d / f"{sid}.json", json.dumps(data, ensure_ascii=False, indent=1).encode())
+    _selections_prune(keep=sid)
+    return sid
+
+
+def selection_load(sid):
+    """One selection or proposal -> (data, sha256 of its file), checked like any input from Claude's side. KeyError if
+    there is none, ValueError if it is not valid."""
+    p = _sel_path(sid)
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        raise KeyError(sid)
+    if len(raw) > 1_000_000:
+        raise ValueError("selection file too large")
+    d = json.loads(raw)
+    if not isinstance(d, dict) or d.get("id") != sid or d.get("kind") not in ("selection", "proposal"):
+        raise ValueError("not a selection")
+    action = d.get("action")
+    if (d["kind"] == "proposal" and action not in PROPOSAL_ACTIONS) or (d["kind"] == "selection" and action is not None):
+        raise ValueError("bad action")
+    if not isinstance(d.get("ts"), (int, float)) or d["ts"] > time.time() + 300:
+        raise ValueError("bad time")
+    for k in ("title", "reason"):
+        if d.get(k) is not None and (not isinstance(d[k], str) or len(d[k]) > UI_TEXT_MAX):
+            raise ValueError(f"bad {k}")
+    items = d.get("items")
+    if not isinstance(items, list) or not items or len(items) > (PROPOSAL_MAX if action else SEL_MAX):
+        raise ValueError("bad items")
+    seen = set()
+    for i in items:
+        if not (isinstance(i, dict) and all(isinstance(i.get(k), str) for k in ("account", "folder", "key"))
+                and MAIL_KEY.fullmatch(i["key"])):
+            raise ValueError("bad item")
+        t = (i["account"], i["folder"], i["key"])
+        if t in seen:
+            raise ValueError("a mail is listed twice")
+        seen.add(t)
+    out = {"id": sid, "ts": d["ts"], "kind": d["kind"], "action": action, "title": d.get("title"),
+           "reason": d.get("reason"), "items": [{k: i[k] for k in ("account", "folder", "key")} for i in items]}
+    out["title"] = _sel_title(out)
+    return out, hashlib.sha256(raw).hexdigest()
+
+
+def decisions():
+    """The user's decisions on proposals, {id: {status, at, ...}} (state/proposals.json, written by the viewer only)."""
+    try:
+        d = json.loads((ROOT / "state" / "proposals.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def _decisions_write():
+    st = ROOT / "state"
+    st.mkdir(exist_ok=True)
+    with open(st / ".proposals.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        d = decisions()
+        yield d  # an exception in the body: nothing is written
+        old = time.time() - 30 * 86400
+        d = {k: v for k, v in d.items() if isinstance(v, dict) and v.get("at", 0) > old}
+        write_atomic(st / "proposals.json", json.dumps(d, ensure_ascii=False, indent=1).encode())
+
+
+def proposal_status(d, dec=None):
+    """waiting / approved / declined / expired (None for a selection)."""
+    if d["kind"] != "proposal":
+        return None
+    dec = decisions() if dec is None else dec
+    if isinstance(dec.get(d["id"]), dict):
+        return dec[d["id"]].get("status")
+    return "expired" if d["ts"] + PROPOSAL_TTL < time.time() else "waiting"
+
+
+def ui_selections():
+    """Every valid selection and proposal, newest first: [{id, kind, title, action, count, ts, status}]."""
+    d, dec, out = _ui_dir() / "selections", decisions(), []
+    for p in (d.glob("*.json") if d.is_dir() else []):
+        try:
+            s, _ = selection_load(p.stem)
+        except (KeyError, ValueError, OSError):
+            continue
+        out.append({"id": s["id"], "kind": s["kind"], "title": s["title"], "action": s["action"],
+                    "count": len(s["items"]), "ts": s["ts"], "status": proposal_status(s, dec)})
+    out.sort(key=lambda x: -x["ts"])
+    return out
+
+
+def _selections_prune(keep=None):
+    """Keep the newest SEL_KEEP selections; remove proposals decided or expired more than 7 days ago."""
+    d, dec, sels = _ui_dir() / "selections", decisions(), []
+    for p in d.glob("*.json"):
+        try:
+            s, _ = selection_load(p.stem)
+        except (KeyError, ValueError, OSError):
+            continue
+        if s["kind"] == "selection":
+            sels.append((s["ts"], s["id"] == keep, p))
+        elif proposal_status(s, dec) != "waiting":
+            at = (dec.get(s["id"]) or {}).get("at") or s["ts"] + PROPOSAL_TTL
+            if at < time.time() - 7 * 86400:
+                p.unlink(missing_ok=True)
+    for _, _, p in sorted(sels, key=lambda x: (x[1], x[0]), reverse=True)[SEL_KEEP:]:
+        p.unlink(missing_ok=True)
+
+
+def _mail_id(i):
+    return f"{i['account']}/{i['folder']}/{i['key']}"
+
+
+def proposal_decide(sid, approve, sha=None, keys=()):
+    """The user's decision on a proposal in the viewer (only the viewer server calls this, for a signed-in user; never
+    Claude). approve: carry out the proposal's action for exactly `keys` (["account/folder/key", ...]: the mails the
+    user left ticked), only while it is waiting and only if it is still the version the user saw (sha256; else
+    ProposalRefused with the current sha). Mails gone meanwhile are skipped and reported. Decline: only recorded.
+    Returns the decision, also kept in state/proposals.json (Claude can read it: `inkmate propose list`)."""
+    with _decisions_write() as dec:
+        d, cur = selection_load(sid)
+        if d["kind"] != "proposal":
+            raise ValueError("this is not a proposal")
+        st = proposal_status(d, dec)
+        if st != "waiting":
+            raise ProposalRefused(f"this proposal is {st}")
+        if not approve:
+            dec[sid] = {"status": "declined", "at": time.time(), "action": d["action"], "count": len(d["items"])}
+            return dec[sid]
+        if sha != cur:
+            raise ProposalRefused("Claude changed this proposal after you opened it: check it again", cur)
+        items = {_mail_id(i): i for i in d["items"]}
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            raise ValueError("no mails ticked")
+        if any(k not in items for k in keys):
+            raise ValueError("a ticked mail is not part of this proposal")
+        accs, action, done, skipped = accounts(), d["action"], 0, []
+        for k in keys:
+            i = items[k]
+            acct, folder, key = accs.get(i["account"]), i["folder"], i["key"]
+            try:
+                if acct is None or folder not in acct.local_folders or Folder(acct, folder).find(key) is None:
+                    raise KeyError(key)
+                if action == "delete":
+                    if is_trash(folder):  # never "delete for good" on a proposal: the user does that themselves
+                        skipped.append({"mail": k, "why": "in the Trash: deleting there is for good, do it yourself"})
+                        continue
+                    delete_mail(acct, folder, key)
+                elif action in ("star", "unstar"):
+                    set_star(acct, folder, key, action == "star")
+                else:
+                    mark_seen(acct, folder, key, action == "read")
+                done += 1
+            except KeyError:
+                skipped.append({"mail": k, "why": "no longer there"})
+            except Exception as e:  # one mail's problem never stops the rest, and is reported
+                skipped.append({"mail": k, "why": str(e)[:200]})
+        dec[sid] = {"status": "approved", "at": time.time(), "sha256": cur, "action": action, "count": len(items),
+                    "done": done, "skipped": skipped, "left_out": len(items) - len(keys)}
+        return dec[sid]
+
+
+def selection_dismiss(sid):
+    """The user closed a selection in the viewer: its file is removed (a proposal is declined instead)."""
+    d, _ = selection_load(sid)
+    if d["kind"] == "proposal":
+        return proposal_decide(sid, False)
+    _sel_path(sid).unlink(missing_ok=True)
+    return {"status": "dismissed"}
+
+
+def _view_place(text):
+    """'All inboxes' / 'Starred' / 'Drafts' / 'Files' / 'work' / 'work Sent Items' -> (viewer account, folder)."""
+    t = " ".join(text.split())
+    low = t.lower()
+    if low in ("all", "all inboxes", "inbox", "inboxes", "*"):
+        return "*", "INBOX"
+    if low == "starred":
+        return "*", "Starred"
+    if low == "drafts":
+        return "", "Drafts"
+    if low in ("files", "uploaded files"):
+        return "", "Files"
+    head, _, rest = t.partition(" ")
+    acct = next((a for i, a in accounts().items() if i.lower() == head.lower()), None)
+    if acct is None:
+        sys.exit(f"No account or viewer folder {t!r}: use All inboxes, Starred, Drafts, Files, or "
+                 f"\"ACCOUNT [FOLDER]\" (accounts: {', '.join(accounts()) or 'none'})")
+    rest = rest or "INBOX"
+    for f in acct.folders:
+        if rest.lower() in (f.lower(), acct.local(f).lower()):
+            return acct.id, acct.local(f)
+    sys.exit(f"Account {acct.id} has no folder {rest!r} (have: {', '.join(acct.local_folders)})")
+
+
+def ui_cmd(args):
+    """Show something in the viewer. The user sees it at once (unless they are typing: then a "Show" button). Only
+    showing: nothing is sent, changed, marked read, starred or deleted."""
+    w, rest = args.what, args.args
+    if w == "open":
+        items = resolve_refs(rest, args.refs_file)
+        if len(items) != 1:
+            sys.exit("ui open shows one mail; for several use: inkmate ui show REFS... --title TITLE")
+        ui_post({"action": "open", **items[0]})
+        print("Showing it in the viewer. It stays unread until the user opens it themselves.")
+    elif w == "draft":
+        if len(rest) != 1:
+            sys.exit("ui draft shows one draft: inkmate ui draft drafts/NAME.eml")
+        name = Path(rest[0]).name
+        try:
+            draft_file(name)
+        except (ValueError, FileNotFoundError):
+            sys.exit(f"No draft {rest[0]} in drafts/")
+        ui_post({"action": "draft", "draft": name})
+        print(f"Showing drafts/{name} in the viewer.")
+    elif w == "folder":
+        a, f = _view_place(" ".join(rest))
+        ui_post({"action": "folder", "account": a, "folder": f})
+        print(f"Showing {'All inboxes' if (a, f) == ('*', 'INBOX') else f if a in ('*', '') else a + ' ' + f} in the viewer.")
+    elif w == "search":
+        q = " ".join(rest).strip()
+        if not q:
+            sys.exit("ui search needs words to search for")
+        try:
+            parse_query(q)
+        except ValueError as e:
+            sys.exit(str(e))
+        acct_id = getattr(args, "account", None)
+        if acct_id or args.folder:  # the viewer's own search box, in one folder
+            if acct_id:
+                a, f = _view_place(f"{get_account(acct_id).id} {args.folder or 'INBOX'}")
+            elif args.folder.lower() in ("inbox", "starred"):
+                a, f = _view_place(args.folder)
+            elif len(accounts()) == 1:
+                a, f = _view_place(f"{next(iter(accounts()))} {args.folder}")
+            else:
+                sys.exit("With several accounts give --account too (or leave both out: then all folders are searched)")
+            ui_post({"action": "search", "account": a, "folder": f, "q": q})
+            print(f"Searching {f if a in ('*', '') else a + ' ' + f} for {q!r} in the viewer (its search box).")
+            return
+        try:
+            hits = search(q, list(accounts().values()), None, min(max(args.n, 1), SEL_MAX), "date", details=False)
+        except ValueError as e:
+            sys.exit(str(e))
+        if not hits:
+            print(f"Nothing found for {q!r}; the viewer is left as it is.")
+            return
+        sid = selection_new([{"account": h["account"], "folder": h["folder"], "key": h["key"]} for h in hits],
+                            args.title or f"Search: {q}")
+        ui_post({"action": "show", "selection": sid})
+        more = f" (the newest {args.n}; maybe more: -n {min(args.n * 5, SEL_MAX)})" if len(hits) >= args.n else ""
+        print(f"Showing {len(hits)} found mails (all folders, all accounts){more} in the viewer as a selection.")
+    elif w == "show":
+        items = resolve_refs(rest, args.refs_file)
+        sid = selection_new(items, args.title)
+        ui_post({"action": "show", "selection": sid})
+        print(f"Showing {len(items)} mail{'s' * (len(items) != 1)} in the viewer as the selection "
+              f"{_sel_title(selection_load(sid)[0])!r} (id {sid}).")
+
+
+def propose_cmd(args):
+    """Propose an action on mails (delete = to the Trash, star, unstar, read, unread): shown in the viewer for the user
+    to approve or decline. Nothing happens to any mail until the user approves it there."""
+    if args.action == "list":
+        dec, props = decisions(), [s for s in ui_selections() if s["kind"] == "proposal"]
+        if not props:
+            print("No proposals.")
+        for s in props:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(s["ts"]))
+            print(f"{s['id']}  {s['status']:<8}  {s['action']:<6}  {s['count']:>4} mails  {when}  {s['title']}")
+            x = dec.get(s["id"]) or {}
+            if s["status"] == "approved":
+                print(f"              done: {x.get('done', 0)}, left out by the user: {x.get('left_out', 0)}, "
+                      f"skipped: {len(x.get('skipped') or [])}"
+                      + "".join(f"\n                {k['mail']}: {k['why']}" for k in (x.get("skipped") or [])[:10]))
+        return
+    if args.action == "withdraw":
+        if len(args.args) != 1:
+            sys.exit("propose withdraw ID")
+        try:
+            d, _ = selection_load(args.args[0])
+        except (KeyError, ValueError):
+            sys.exit(f"No proposal {args.args[0]}")
+        if d["kind"] != "proposal" or proposal_status(d) != "waiting":
+            sys.exit(f"{args.args[0]} is not a waiting proposal ({proposal_status(d) or 'a selection'})")
+        _sel_path(d["id"]).unlink(missing_ok=True)
+        print(f"Proposal {d['id']} withdrawn.")
+        return
+    items = resolve_refs(args.args, args.refs_file)
+    if not (args.reason or "").strip():
+        sys.exit("Give --reason: why these mails (the user reads it before deciding)")
+    sid = selection_new(items, args.title, args.action, args.reason)
+    ui_post({"action": "show", "selection": sid})
+    n = len(items)
+    print(f"Proposal {sid}: {PROPOSAL_ACTIONS[args.action].lower()} {n} mail{'s' * (n != 1)}. It is shown in the viewer; "
+          "NOTHING happens to any mail until the user approves it there (they may untick mails or decline). "
+          "See the outcome with: inkmate propose list")
 
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$")
@@ -3469,8 +3949,24 @@ def build_parser():
     s.add_argument("--update", metavar="DRAFT", help="change this existing draft in place (same file); only the "
                    "options given now change, the rest is kept from when it was made")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--no-show", action="store_true", help="do not open the draft in the viewer")
     s = add("check", check_cmd, help="approval summary of a draft")
     s.add_argument("file")
+    s = add("ui", ui_cmd, help="show something in the viewer: open REF | draft FILE | folder NAME | search WORDS | "
+            "show REFS --title T (only showing: nothing is changed)")
+    s.add_argument("what", choices=["open", "draft", "folder", "search", "show"])
+    s.add_argument("args", nargs="*", help='mail references ("work INBOX #55" ...), a draft, a folder, or search words')
+    s.add_argument("--refs-file", metavar="FILE", help="read mail references from FILE (- = stdin), e.g. saved `inkmate search` output")
+    s.add_argument("--title", help="show / search: the selection's title in the viewer")
+    s.add_argument("--folder", help="search: the viewer's search box in this folder (with --account) instead of a selection")
+    s.add_argument("-n", type=int, default=200, help="search: at most this many mails in the selection (default 200)")
+    s = add("propose", propose_cmd, help="propose delete|star|unstar|read|unread REFS --reason R (the user approves or "
+            "declines it in the viewer; nothing happens before), list, withdraw ID")
+    s.add_argument("action", choices=[*PROPOSAL_ACTIONS, "list", "withdraw"])
+    s.add_argument("args", nargs="*", help='mail references ("work INBOX #55" ...), or the id to withdraw')
+    s.add_argument("--refs-file", metavar="FILE", help="read mail references from FILE (- = stdin), e.g. saved `inkmate search` output")
+    s.add_argument("--reason", help="why these mails (shown to the user; required)")
+    s.add_argument("--title", help="a short title (default: e.g. 'Move to the Trash 12 mails')")
     s = add("agent", agent_cmd, help="agent API tokens: add NAME [--accounts a,b] (prints the token once), list, revoke NAME")
     s.add_argument("action", choices=["add", "list", "revoke"])
     s.add_argument("name", nargs="?")
@@ -3490,8 +3986,13 @@ if __name__ == "__main__":  # importable by webview.py without running a command
     a, extra = parser.parse_known_args()
     if extra and a.cmd == "search" and all(x.startswith("-") and not x.startswith("--") for x in extra):
         a.query += extra  # "-word" in a search means "without word", not an option
+    elif extra and a.cmd == "ui" and a.what == "search" and all(x.startswith("-") and not x.startswith("--") for x in extra):
+        a.args += extra
     elif extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if a.cmd != "firewall-hosts":
         ensure_dirs()
-    a.fn(a)
+    result = a.fn(a)
+    if a.cmd == "draft" and isinstance(result, Path) and not a.no_show:
+        with contextlib.suppress(OSError):  # the viewer opens the new or changed draft (Claude's, or yours from a terminal)
+            ui_post({"action": "draft", "draft": result.name})

@@ -234,6 +234,7 @@ signature is written into the draft.
 | `--drop-attach NAME` | with `--forward`: leave this attachment of the original out |
 | `--name NAME` | the draft's file name (default: generated from the subject) |
 | `--force` | overwrite an existing draft of that `--name` |
+| `--no-show` | do not open the draft in the viewer (by default a draft written or updated from the command line opens there) |
 | `--update drafts/X.eml` | change that draft in place; options given now change, everything else stays, also edits made by hand in the viewer. A reply/forward stays tied to the mail it was made from (its copy in `drafts/X.files/source.eml`), not to that mail's NUM |
 
 ```sh
@@ -256,6 +257,63 @@ account's Sent folder on the server (`APPEND`, marked read, exactly the mail tha
 fails the mail is still sent: the copy stays queued (`Maildir/<account>/.sent-pending.json`), the viewer shows "not
 copied to Sent" with **Retry** under the account, and every sync tries again. **This is your command, not Claude's**:
 Claude never runs it. The usual way to send is the viewer's **Approve & send**, which sends only if the draft is byte-identical to the summary you approved.
+
+## Claude and the viewer
+
+### `ui open REF | draft FILE | folder NAME | search WORDS | show REFS`
+
+Shows something in the viewer: open browser tabs follow within a second (long poll, `GET /api/ui`). **Only
+showing**: a `ui` request never sends, changes, marks read, stars or deletes anything. A tab ignores requests older
+than 60 s; while you type, edit a draft or have a dialog open, a toast with **Show** waits instead of a jump.
+
+| Form | Shows |
+|---|---|
+| `ui open "work INBOX #55"` | that mail. It **stays unread** (a banner says so, with **Mark read**) until you open it yourself, reply to it or press Mark read |
+| `ui draft drafts/X.eml` | that draft in the editor |
+| `ui folder NAME` | `All inboxes`, `Starred`, `Drafts`, `Files`, or `ACCOUNT [FOLDER]` (default INBOX) |
+| `ui search WORDS...` | every mail found (all accounts and folders, newest first, `-n N`, default 200, at most 1000) as a list ("selection") titled `Search: WORDS` (`--title` to change it) |
+| `ui search WORDS... --account ID [--folder F]` | that folder with the words in the viewer's search box |
+| `ui show REFS... [--title T]` | exactly these mails as a list, in this order ("Claude" in the left list; at most 1000) |
+
+REFS are `"ACCOUNT FOLDER #NUM"` (several per argument are fine), and/or `--refs-file FILE` (`-` = stdin): lines that
+start with a reference, e.g. saved `inkmate search` output (snippet and summary lines are skipped). A line that also
+shows the mail's date and subject, as `search` prints them, must still match that mail: a NUM shifts when an older
+mail is deleted, so instead of showing the wrong mail it refuses ("run the search again").
+
+```sh
+inkmate ui open "work INBOX #55"
+inkmate search "invoice after:2026-01" -n 100 > /tmp/hits      # then keep only the lines that really match
+inkmate ui show --refs-file /tmp/hits --title "Unpaid invoices since January"
+```
+
+Requests and selections are files in `ui/` (`request.json`, `selections/<id>.json`; the Claude container can write
+there). The viewer server takes nothing from them unchecked: known fields only, accounts and folders that exist, the
+list rows are read from the folder indexes (the file names only account, folder and Maildir key). The 20 newest
+selections are kept. What the viewer shows (folder, search, or selection) is written to `state/view.json` for Claude.
+
+### `propose delete|star|unstar|read|unread REFS --reason R [--title T]`
+
+Proposes an action on mails (REFS as for `ui show`, at most 500); the user decides in the viewer. **Nothing happens to
+any mail before the user approves.** The proposal opens in the viewer under "Claude", with Claude's reason and an
+approval bar: untick mails to leave them out, then **Approve…** (a dialog lists the mails and accounts) or **Decline**.
+`delete` moves mails to the Trash; a mail already in a Trash folder cannot be proposed (that would delete it for good,
+which stays the user's own Delete).
+
+Approve (`POST /api/proposal/approve`, signed-in viewer only) names the proposal's SHA-256 as shown and the ticked
+mails; the server carries out exactly those, only if the proposal is still waiting and unchanged (else 409, and the
+page shows the new version). It uses the same queues as the user's own clicks (`.delete-pending.json`,
+`.flag-pending.json`, `.seen-pending.json`, which also holds "unread"). Mails gone meanwhile are skipped and reported.
+One approval = one proposal; a proposal expires after 24 hours. Decisions are kept in `state/proposals.json`, written
+by the viewer server only (read-only for Claude).
+
+- `propose list`: proposals and their state: waiting, approved (done, left out, skipped and why), declined, expired.
+- `propose withdraw ID`: take back a waiting proposal.
+
+```sh
+inkmate propose delete --refs-file /tmp/old-newsletters --reason "Newsletters from X before 2025-06, none starred"
+inkmate propose star "work INBOX #55" "home INBOX #12" --reason "Contracts you asked me to keep track of"
+inkmate propose list
+```
 
 ## The viewer
 

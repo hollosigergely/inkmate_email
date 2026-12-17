@@ -9,6 +9,8 @@
       "Bash(inkmate attachments:*)",
       "Bash(inkmate draft:*)",
       "Bash(inkmate check:*)",
+      "Bash(inkmate ui:*)",
+      "Bash(inkmate propose:*)",
       "Bash(pdftotext:*)",
       "Bash(pandoc:*)",
       "Read(/app/data/**)",
@@ -17,6 +19,7 @@
     ],
     "deny": [
       "Bash(inkmate send:*)",
+      "Bash(inkmate delete:*)",
       "Bash(inkmate sync:*)",
       "Bash(inkmate login:*)",
       "Bash(inkmate account add:*)",

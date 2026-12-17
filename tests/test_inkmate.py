@@ -1854,6 +1854,211 @@ class T(unittest.TestCase):
         self.assertNotIn("<a ", inkmate.marks_to_html("[x](javascript:alert(1))"))  # only bare http(s) URLs become links
 
 
+class ClaudeUiTests(unittest.TestCase):
+    """Claude steers the viewer (inkmate ui) and proposes changes (inkmate propose) that only the user's Approve in
+    the viewer carries out. Uses its own account (gamma), removed again at the end, so other tests' NUMs stay put."""
+
+    @classmethod
+    def setUpClass(cls):
+        (R / "config/accounts/gamma.json").write_text(json.dumps({
+            "provider": "imap", "address": "gamma@example.test", "name": "Gamma", "imap_host": "i.test",
+            "smtp_host": "s.test", "folders": ["INBOX", "Trash"], "sent_copy": False}))
+
+    def setUp(self):  # a fresh mailbox for every test: five mails, an empty Trash, no queues
+        import shutil
+        shutil.rmtree(R / "Maildir" / "gamma", ignore_errors=True)
+        for n in range(1, 6):
+            add("gamma", f"Gamma {n}", f"Sender{n} <s{n}@example.org>", n=n)
+        mailbox.Maildir(R / "Maildir" / "gamma" / "Trash", create=True)
+        self.acct = inkmate.accounts()["gamma"]
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        (R / "config/accounts/gamma.json").unlink()
+        shutil.rmtree(R / "Maildir" / "gamma", ignore_errors=True)
+
+    def keys(self):
+        return {r["subject"]: r for r in inkmate.folder_rows(self.acct, "INBOX")}
+
+    def request(self):
+        return json.loads((R / "ui" / "request.json").read_text())
+
+    def test_ui_requests(self):
+        r = run("ui", "open", "gamma INBOX #2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        q = inkmate.ui_request()
+        self.assertEqual((q["action"], q["account"], q["folder"], q["key"]), ("open", "gamma", "INBOX", self.keys()["Gamma 2"]["key"]))
+        self.assertIn("stays unread", r.stdout)
+        self.assertNotEqual(run("ui", "open", "gamma INBOX #99").returncode, 0)
+        self.assertNotEqual(run("ui", "open", "gamma INBOX #1", "gamma INBOX #2").returncode, 0)  # one mail only
+        self.assertEqual(run("ui", "folder", "gamma").returncode, 0)
+        self.assertEqual({k: inkmate.ui_request()[k] for k in ("action", "account", "folder")}, {"action": "folder", "account": "gamma", "folder": "INBOX"})
+        self.assertEqual(run("ui", "folder", "Starred").returncode, 0)
+        self.assertEqual(inkmate.ui_request()["account"], "*")
+        self.assertNotEqual(run("ui", "folder", "nobody").returncode, 0)
+        self.assertEqual(run("ui", "search", "invoice", "-paid", "--account", "gamma").returncode, 0)
+        self.assertEqual(inkmate.ui_request()["q"], "invoice -paid")
+        # a search over everything becomes a selection of the hits
+        r = run("ui", "search", "Gamma")
+        self.assertIn("Showing 5 found mails", r.stdout)
+        q = inkmate.ui_request()
+        d, _ = inkmate.selection_load(q["selection"])
+        self.assertEqual((d["kind"], d["title"], len(d["items"])), ("selection", "Search: Gamma", 5))
+        # a draft written from the command line opens in the viewer (not with --no-show)
+        r = run("draft", "--to", "x@example.org", "--subject", "Hi", "--text", "Hello", "--account", "gamma", "--name", "ui-test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((inkmate.ui_request()["action"], inkmate.ui_request()["draft"]), ("draft", "ui-test.eml"))
+        before = self.request()["id"]
+        run("draft", "--update", "drafts/ui-test.eml", "--text", "Hello again", "--no-show")
+        self.assertEqual(self.request()["id"], before)
+        # the server takes nothing from the file unchecked
+        for bad in ({"id": "x", "ts": time.time(), "action": "folder", "account": "*", "folder": "INBOX"},
+                    {**self.request(), "action": "send"}, {**self.request(), "draft": "../config/settings.json"},
+                    {"id": "0123456789ab", "ts": time.time(), "action": "open", "account": "gamma", "folder": "INBOX", "key": "../../x"},
+                    {"id": "0123456789ab", "ts": time.time(), "action": "folder", "account": "gamma", "folder": "Secret"}):
+            (R / "ui" / "request.json").write_text(json.dumps(bad))
+            self.assertIsNone(inkmate.ui_request(), bad)
+
+    def test_refs_from_search_output(self):
+        out = run("search", "Gamma", "-n", "3").stdout
+        f = Path(TMP) / "hits.txt"
+        f.write_text(out)
+        self.assertEqual([i["key"] for i in inkmate.resolve_refs([], str(f))],
+                         [self.keys()[f"Gamma {n}"]["key"] for n in (5, 4, 3)])  # newest first, snippet lines skipped
+        both = inkmate.resolve_refs(["gamma INBOX #1 gamma INBOX #2", "gamma INBOX #1"])  # several per string, no duplicates
+        self.assertEqual(len(both), 2)
+        # a NUM that now means another mail (an older one was deleted meanwhile): refused, not guessed
+        f.write_text(out.replace("gamma INBOX #5 ", "gamma INBOX #4 ", 1))
+        r = run("ui", "show", "--refs-file", str(f))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("search again", r.stderr.lower().replace("run the search again", "search again"))
+        self.assertNotEqual(run("ui", "show", "nonsense").returncode, 0)
+
+    def test_proposals(self):
+        port = 8055
+        webview.Syncer.run_once = lambda self, account=None: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
+        threading.Thread(target=webview.main, args=(port, 99999), daemon=True).start(); time.sleep(0.8)
+        B = f"http://localhost:{port}"
+        H = {"Content-Type": "application/json", "Origin": B}
+
+        def call(path, body=None):
+            req = urllib.request.Request(B + path, data=json.dumps(body).encode() if body is not None else None,
+                                         headers=H if body is not None else {})
+            try:
+                with urllib.request.urlopen(req) as x: return x.status, json.loads(x.read())
+            except urllib.error.HTTPError as e:
+                with e: return e.code, json.loads(e.read() or b"{}")
+
+        k = self.keys()
+        # Trash: deleting there is for good, never proposed
+        tk = mailbox.Maildir(R / "Maildir" / "gamma" / "Trash").add(email.message_from_string("Subject: old\n\nx"))
+        inkmate.index_update(self.acct, "Trash")
+        self.assertNotEqual(run("propose", "delete", "gamma Trash #1", "--reason", "x").returncode, 0)
+        self.assertNotEqual(run("propose", "delete", "gamma INBOX #1").returncode, 0)  # a reason is required
+        r = run("propose", "delete", "gamma INBOX #1", "gamma INBOX #2", "gamma INBOX #3", "--reason", "Old newsletters")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NOTHING happens", r.stdout)
+        sid = inkmate.ui_request()["selection"]
+        self.assertEqual(len(self.keys()), 5)  # proposing changes nothing
+        c, v = call(f"/api/selection?id={sid}")
+        self.assertEqual((c, v["kind"], v["status"], v["reason"]), (200, "proposal", "waiting", "Old newsletters"))
+        self.assertEqual([x["subject"] for x in v["rows"]], ["Gamma 1", "Gamma 2", "Gamma 3"])  # from the index, in Claude's order
+        self.assertIn(sid, [x["id"] for x in call("/api/state")[1]["claude"]])
+        ids = [f"gamma/INBOX/{k[f'Gamma {n}']['key']}" for n in (1, 2, 3)]
+        # refused: wrong version, a mail not in it, nothing ticked, no Origin / JSON (a foreign page)
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": "0" * 64, "keys": ids})[0], 409)
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": v["sha256"], "keys": [f"gamma/INBOX/{k['Gamma 4']['key']}"]})[0], 400)
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": v["sha256"], "keys": []})[0], 400)
+        req = urllib.request.Request(B + "/api/proposal/approve", data=json.dumps({"id": sid, "sha256": v["sha256"], "keys": ids}).encode(),
+                                     headers={"Content-Type": "text/plain"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 403)
+        e.exception.close()
+        self.assertEqual(len(self.keys()), 5)
+        # Claude changes the proposal after the user opened it: the old approval is refused, with the new hash
+        p = R / "ui" / "selections" / f"{sid}.json"
+        d = json.loads(p.read_text()); d["reason"] = "Changed"; p.write_text(json.dumps(d))
+        c, out = call("/api/proposal/approve", {"id": sid, "sha256": v["sha256"], "keys": ids})
+        self.assertEqual(c, 409)
+        new_sha = out["sha256"]
+        # approved with mail 2 unticked: exactly 1 and 3 go; a mail gone meanwhile is skipped and reported
+        Path(k["Gamma 3"]["path"]).rename(Path(TMP) / "gamma3.eml")
+        c, out = call("/api/proposal/approve", {"id": sid, "sha256": new_sha, "keys": [ids[0], ids[2]]})
+        self.assertEqual(c, 200, out)
+        self.assertEqual((out["done"], out["left_out"], [x["why"] for x in out["skipped"]]), (1, 1, ["no longer there"]))
+        self.assertEqual(sorted(self.keys()), ["Gamma 2", "Gamma 4", "Gamma 5"])
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": new_sha, "keys": [ids[1]]})[0], 409)  # one approval = one proposal
+        self.assertIn("approved", run("propose", "list").stdout)
+        self.assertNotEqual(run("propose", "withdraw", sid).returncode, 0)
+        # star / unread: queued for the server like the user's own clicks
+        k = self.keys()
+        inkmate.mark_seen(self.acct, "INBOX", k["Gamma 4"]["key"])
+        run("propose", "unread", "gamma INBOX #2", "--reason", "follow up")  # Gamma 4 is #2 now
+        sid = inkmate.ui_request()["selection"]
+        v = call(f"/api/selection?id={sid}")[1]
+        self.assertEqual(v["rows"][0]["subject"], "Gamma 4")
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": v["sha256"], "keys": [f"gamma/INBOX/{k['Gamma 4']['key']}"]})[0], 200)
+        self.assertTrue(self.keys()["Gamma 4"]["flags"].find("S") < 0)
+        with inkmate._pending(self.acct) as q:
+            self.assertIs(q["INBOX"][k["Gamma 4"]["key"]], False)
+        # decline, withdraw: nothing changes
+        run("propose", "star", "gamma INBOX #1", "--reason", "important")
+        sid = inkmate.ui_request()["selection"]
+        self.assertEqual(call("/api/proposal/decline", {"id": sid})[1]["status"], "declined")
+        self.assertNotIn("F", self.keys()["Gamma 2"]["flags"])
+        run("propose", "star", "gamma INBOX #1", "--reason", "important")
+        sid = inkmate.ui_request()["selection"]
+        self.assertEqual(run("propose", "withdraw", sid).returncode, 0)
+        self.assertEqual(call(f"/api/selection?id={sid}")[0], 404)
+        # an expired proposal cannot be approved
+        run("propose", "star", "gamma INBOX #1", "--reason", "important")
+        sid = inkmate.ui_request()["selection"]
+        p = R / "ui" / "selections" / f"{sid}.json"
+        d = json.loads(p.read_text()); d["ts"] -= inkmate.PROPOSAL_TTL + 10; p.write_text(json.dumps(d))
+        v = call(f"/api/selection?id={sid}")[1]
+        self.assertEqual(v["status"], "expired")
+        self.assertEqual(call("/api/proposal/approve", {"id": sid, "sha256": v["sha256"], "keys": [v["rows"][0]["account"] + "/INBOX/" + v["rows"][0]["key"]]})[0], 409)
+        # a selection: shown, then closed by the user (file removed)
+        run("ui", "show", "gamma INBOX #1", "--title", "Look")
+        sid = inkmate.ui_request()["selection"]
+        self.assertEqual(call(f"/api/selection?id={sid}")[1]["title"], "Look")
+        self.assertEqual(call("/api/selection/dismiss", {"id": sid})[0], 200)
+        self.assertFalse((R / "ui" / "selections" / f"{sid}.json").exists())
+        # the long poll hands a new request over at once; the view is reported for Claude
+        old = self.request()["id"]  # (the last request named the selection just closed: no longer valid, so not served)
+        self.assertIsNone(inkmate.ui_request())
+        threading.Timer(0.5, lambda: run("ui", "folder", "Drafts")).start()
+        t = time.time()
+        c, out = call(f"/api/ui?since={old}&wait=10")
+        self.assertLess(time.time() - t, 8)
+        self.assertEqual((out["request"]["action"], out["request"]["folder"]), ("folder", "Drafts"))
+        self.assertEqual(call("/api/view", {"a": "gamma", "f": "INBOX", "q": "x"})[0], 200)
+        self.assertEqual(json.loads((R / "state" / "view.json").read_text())["place"], "gamma INBOX")
+        self.assertEqual(call("/api/view", {"a": "gamma", "f": "Secret"})[0], 400)
+
+    def test_push_unread(self):
+        """An unread mark goes to the server as -FLAGS \\Seen (read marks as before)."""
+        class M:
+            def __init__(s): s.log = []
+            def select(s, f): return "OK", [b"1"]
+            def uid(s, *a): s.log.append(a); return "OK", [None]
+        k = self.keys()["Gamma 5"]["key"]
+        umap = inkmate._uid_map(self.acct, "INBOX"); umap["map"][k] = 7; inkmate._save_uid_map(self.acct, "INBOX", umap)
+        inkmate.mark_seen(self.acct, "INBOX", k, False)
+        m = M()
+        self.assertEqual(inkmate.push_seen(self.acct, m), 1)
+        self.assertEqual(m.log, [("STORE", "7", "-FLAGS.SILENT", "(\\Seen)")])
+        with inkmate._pending(self.acct) as q:
+            self.assertFalse(q.get("INBOX"))
+        # the old queue format (a list of keys to mark read) is still understood
+        (self.acct.dir / inkmate.PENDING_FILE).write_text(json.dumps({"INBOX": [k]}))
+        m = M()
+        self.assertEqual(inkmate.push_seen(self.acct, m), 1)
+        self.assertEqual(m.log, [("STORE", "7", "+FLAGS.SILENT", "(\\Seen)")])
+
+
 class FakeIdleServer:
     """A tiny IMAP server on a real socket: LOGIN, CAPABILITY, EXAMINE/SELECT, NOOP, IDLE/DONE, LOGOUT. `send(line)`
     pushes an untagged line to the client while it idles; `noop_lines` are answered to the next NOOP."""

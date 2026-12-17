@@ -7,7 +7,7 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 | does | sync (IMAP download; on the server only my actions: read flag of mails I open, stars, mails I delete to the Trash, the copy of a sent mail in Sent), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
 | secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
-| data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
+| data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files, ui): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts and signatures, writes nothing there); `inkmate-data-rw` read-write |
 | ports | `127.0.0.1:8025` | none (the terminal is reached through the viewer's `/term/` proxy) |
 
 **Self-contained**: the code is baked into the images and nothing from this folder is mounted. Data *and account
@@ -73,7 +73,21 @@ docker compose up -d claude
   star; synced both ways). **Starred** in the left list shows the starred mails of all accounts and folders; the
   **★ Starred** button above a list shows only the starred mails of that folder. In search: `is:starred`.
 - **Delete** on a mail (or the Del key) asks, removes it here and moves it to the Trash on the mail server (in the Trash
-  itself: deleted for good); the next mail opens. Claude cannot delete mail.
+  itself: deleted for good); the next mail opens. Claude cannot delete mail itself (see proposals below).
+- **Claude steers the viewer** (`inkmate ui`): it can open a mail (it stays unread until you open it yourself: a banner
+  says so, with **Mark read**), open a draft (a draft Claude writes or changes opens by itself), switch folders, fill the
+  search box, or show a list of mails it picked or found ("Claude" in the left list). While you type, edit a draft or
+  have a dialog open, a toast with **Show** waits instead of a jump. Requests are files in `ui/` (Claude's container can
+  write there); the server checks them and hands them to the page by long poll (`GET /api/ui`). Only showing: a request
+  can never send, change, mark or delete anything. What you look at (folder, search, selection) is written to
+  `state/view.json` for Claude.
+- **Proposals** (`inkmate propose delete|star|unstar|read|unread`): Claude suggests an action on a list of mails, with
+  its reason. It shows under "Claude" with an approval bar; untick mails to leave them out, then **Approve…** (a dialog
+  lists the mails) or **Decline**. Only the signed-in viewer's Approve carries it out (`POST /api/proposal/approve` with
+  the SHA-256 of the version you saw and the ticked mails; 409 if Claude changed it meanwhile or it was decided), through
+  the same queues as your own clicks. One approval = one proposal; proposals expire after 24 hours; never "delete for
+  good" (mails in a Trash folder cannot be proposed). Decisions are in `state/proposals.json` (read-only for Claude;
+  `inkmate propose list`).
 - **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked
   again; it never sends.
 - Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude
@@ -173,6 +187,9 @@ KEEP=1 tests/greenmail_e2e.sh     # same, but leave the test stack running at ht
   `tests/browser_draft.mjs` drives the viewer in headless Chrome (node >= 22, `google-chrome`; `NO_BROWSER=1` skips it): autosave,
   focus/cursor kept, attachments, and the conflict prompt, with Claude's change simulated by `inkmate draft --update` in the
   claude container while unsaved text is in the page. Screenshots (light/dark, wide/narrow) go to `$TMPDIR/e2e-shots`.
+  Then `tests/browser_claude.mjs` has the claude container steer the viewer: `ui open` (the mail stays unread),
+  `ui show`, a `propose delete` of two mails approved with one unticked (exactly one test mail goes to the Trash),
+  the **Show** toast while the search box has focus, and a draft that opens by itself.
 
 **Manual test with a real Claude** (needs `claude setup-token`): run `KEEP=1 tests/greenmail_e2e.sh`, then
 `VIEWER_PORT=8045 docker compose -p inkmate-test -f docker-compose.yml -f docker-compose.test.yml run --rm claude set-token`

@@ -16,13 +16,17 @@ review every draft and send it yourself with **Approve & send**.
   new tab, file upload.
 - **Claude as assistant**: Claude Code in a terminal beside the viewer reads and searches your mail and writes reply
   drafts with attachments, plain text or in a styled house layout.
+- **Claude steers the viewer**: Claude opens mails and drafts for you, fills the search, and shows the mails it picked
+  ("find the unpaid invoices" lists exactly those). A mail Claude opens stays unread until you open it yourself.
+- **Claude proposes, you approve**: Claude can propose to delete mails (to the Trash), star them or mark them read or
+  unread. Nothing happens until you approve it in the viewer, where you can untick mails or decline.
 - **Drafts you control**: edit any draft in the viewer (sending account, recipients, subject, text, attachments) with
   autosave and address suggestions. If Claude changes a draft while you are editing it, you choose whose version to
   keep. **Approve & send** sends only if the draft is byte-identical to what you reviewed.
 - **Drafts from your other agents**: other agents (e.g. a Claude Code agent with the included skill) can prepare new
   mails as drafts through a small HTTP API, each with its own token. They can never send; you approve every mail.
-- **Careful with your mail server**: Inkmate changes only what you do in the viewer: the read flag of a mail you open,
-  stars, mails you delete (moved to the Trash) and, where the server does not do it itself, a copy of each sent
+- **Careful with your mail server**: Inkmate changes only what you do (or approve) in the viewer: the read flag of a mail
+  you open, stars, mails you delete (moved to the Trash) and, where the server does not do it itself, a copy of each sent
   mail in Sent.
 - **Private and isolated**: a Docker stack of two containers. `mail` syncs, serves the viewer and sends; `claude` has
   no passwords, cannot send and reaches only Anthropic. Mail and drafts stay on your machine; passwords and tokens are
@@ -91,5 +95,6 @@ Keep in mind:
 python3 tests/test_inkmate.py          # offline unit tests
 tests/greenmail_e2e.sh                 # full end-to-end test against a fake mail server (needs Docker); includes
                                        # the draft editor in headless Chrome (tests/browser_draft.mjs, node >= 22)
+                                       # and Claude steering the viewer / proposals (tests/browser_claude.mjs)
 ```
 Project rules for Claude are in [CLAUDE.md](CLAUDE.md); the design notes are in [PLAN.md](PLAN.md).
