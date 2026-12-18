@@ -102,10 +102,15 @@ the unpacked attachments and the stored sign-in (moved, never read), and updates
 sync. Drafts and sent mail are not touched: they name the address, not the id. Afterwards restart the viewer:
 `docker compose restart mail`.
 
-### `account remove ID [--yes] [--purge]`
+### `account remove ID [--yes] [--purge]` (also `account delete`)
 
 Removes the account's config, signature and stored sign-in. It asks you to type the id (or `--yes`). Downloaded mail
 stays unless `--purge`, which also deletes the mail and the unpacked attachments.
+
+An account config file that cannot be read (empty, not JSON, not UTF-8) does not stop the other commands: it is
+skipped with a warning naming the file, and `account remove ID` deletes it. Config files are written in one step, so a
+failed `account add` leaves no half-written file. Text typed at the prompts must be valid UTF-8: a line with a broken
+character (e.g. an accented letter half erased with backspace in a terminal) is asked again; such a flag value is refused.
 
 ### `login [ID]`
 

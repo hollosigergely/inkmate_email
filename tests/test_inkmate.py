@@ -177,6 +177,53 @@ class AccountTests(unittest.TestCase):
                            capture_output=True, text=True, input="", env=env)
         self.assertIn("disabled", r.stderr)  # never from Claude's container
 
+    def test_broken_account_file_is_skipped_and_removable(self):  # e.g. left empty by a crash: must not stop every command
+        add = lambda i: run_in(self.root, "account", "add", "imap", "--non-interactive", "--address", f"{i}@example.test",
+                               "--id", i, "--imap-host", "i.test", "--smtp-host", "s.test", "--no-login")
+        self.assertEqual(add("good").returncode, 0)
+        (self.root / "config/accounts/bad.json").write_text("")
+        (self.root / "config/signatures/bad.txt").write_text("")
+        r = run_in(self.root, "account", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("good", r.stdout)
+        self.assertIn("inkmate account remove bad", r.stderr)
+        self.assertEqual(sorted(run_in(self.root, "firewall-hosts").stdout.split()), ["i.test:993", "s.test:587"])
+        r = add("BAD")  # same id in another case: refused with the hint, the file is not touched
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("account remove bad", r.stderr)
+        self.assertNotEqual(run_in(self.root, "account", "rename", "good", "bad").returncode, 0)
+        self.assertNotEqual(run_in(self.root, "account", "delete", "bad").returncode, 0)  # not confirmed
+        self.assertTrue((self.root / "config/accounts/bad.json").exists())
+        r = run_in(self.root, "account", "delete", "bad", "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.root / "config/accounts/bad.json").exists() or (self.root / "config/signatures/bad.txt").exists())
+        self.assertTrue((self.root / "config/accounts/good.json").exists())
+        self.assertEqual(run_in(self.root, "account", "list").stderr, "")
+
+    def test_broken_characters_are_refused_not_saved(self):  # e.g. half of "ó" left by a backspace in a docker exec terminal
+        env = {**os.environ, "INKMATE_ROOT": str(self.root), "INKMATE_SECRETS_DIR": str(self.root / "secrets")}
+        base = [sys.executable, str(HERE / "inkmate.py"), "account", "add", "imap"]
+        flags = [b"--non-interactive", b"--address", b"f@example.test", b"--id", b"f", b"--imap-host", b"i.test",
+                 b"--smtp-host", b"s.test", b"--no-login"]
+        r = subprocess.run([*map(os.fsencode, base), *flags, b"--display-name", b"Attila Frank\xc3"], capture_output=True, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"display-name", r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertFalse((self.root / "config/accounts/f.json").exists() or (self.root / "config/signatures/f.txt").exists())
+        # interactive: the broken line is asked again, then the name is saved as typed
+        answers = [b"f@example.test", b"", b"Attila Frank\xc3\xc3\xb3", "Attila Frankó".encode(), b"i.test", b"", b"", b"s.test",
+                   b"", b"", b"", b"", b"", b"Frank\xc3\xb3 \xc3 Attila", "Frankó Attila".encode(), b"", b"n"]
+        for lang in ("C.UTF-8", "en_US.UTF-8"):
+            for p in (self.root / "config/accounts/f.json", self.root / "config/signatures/f.txt"):
+                p.unlink(missing_ok=True)
+            r = subprocess.run(base, input=b"\n".join(answers) + b"\n", capture_output=True, env={**env, "LC_ALL": lang})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(b"please type it again", r.stdout)
+            cfg = json.loads((self.root / "config/accounts/f.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["name"], "Attila Frankó")
+            self.assertEqual((self.root / "config/signatures/f.txt").read_text(encoding="utf-8"), "-- \nFrankó Attila\n")
+        self.assertIn("f (default): f@example.test", run_in(self.root, "account", "list").stdout)
+
     def test_firewall_hosts_follow_accounts(self):
         run_in(self.root, "account", "add", "outlook", "--non-interactive", "--address", "a@example.test", "--id", "w",
                "--client-id", self.GUID, "--no-login")
