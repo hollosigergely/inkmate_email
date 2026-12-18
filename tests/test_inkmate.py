@@ -2038,6 +2038,28 @@ class ClaudeUiTests(unittest.TestCase):
         self.assertEqual(json.loads((R / "state" / "view.json").read_text())["place"], "gamma INBOX")
         self.assertEqual(call("/api/view", {"a": "gamma", "f": "Secret"})[0], 400)
 
+        # the Claude terminal's theme follows the viewer: the server builds Claude Code's theme from checked colours only
+        cols = {"bg": "#151c19", "fg": "#e2ebe7", "muted": "#9db0a8", "accent": "#34D399", "shimmer": "#2a8c69",
+                "soft": "#1a3329", "sel": "#1d3a2f", "border": "#66746e", "subtle": "#4c5752"}
+        os.environ.pop("INKMATE_CLAUDE_THEMES", None)
+        self.assertEqual(call("/api/term-theme", {"mode": "dark", **cols})[0], 404)  # no terminal theme folder
+        themes = R / "claude-theme"; themes.mkdir()
+        os.environ["INKMATE_CLAUDE_THEMES"] = str(themes)
+        try:
+            c, out = call("/api/term-theme", {"mode": "light", **cols})
+            self.assertEqual((c, out["changed"]), (200, True))
+            t = json.loads((themes / "inkmate.json").read_text())
+            self.assertEqual((t["base"], t["overrides"]["claude"], t["overrides"]["userMessageBackground"]), ("light", "#34d399", "#1a3329"))
+            self.assertEqual(call("/api/term-theme", {"mode": "light", **cols})[1]["changed"], False)  # same: not rewritten
+            self.assertEqual(call("/api/term-theme")[1]["base"], "light")
+            for bad in ({"mode": "sepia", **cols}, {"mode": "dark", **cols, "accent": "red"},
+                        {"mode": "dark", **cols, "accent": "#34d39"}, {"mode": "dark", **cols, "extra": "#000000"},
+                        {"mode": "dark", **{k: v for k, v in cols.items() if k != "sel"}}, {"mode": "dark", **cols, "bg": 3}):
+                self.assertEqual(call("/api/term-theme", bad)[0], 400, bad)
+            self.assertEqual(json.loads((themes / "inkmate.json").read_text())["base"], "light")  # nothing bad written
+        finally:
+            os.environ.pop("INKMATE_CLAUDE_THEMES", None)
+
     def test_push_unread(self):
         """An unread mark goes to the server as -FLAGS \\Seen (read marks as before)."""
         class M:

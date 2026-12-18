@@ -112,7 +112,10 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
-  mail, upload, Claude terminal pane). A draft's **Attach file…** button (or dropping files on an open draft) attaches
+  mail, upload, Claude terminal pane in the viewer's palette and light/dark mode: the terminal's colours, tmux's status
+  bar, and Claude Code's custom theme "Inkmate (follows the viewer)", which the viewer writes into
+  `data-rw/.claude-theme/` (`~/.claude/themes` in the claude container; pick it again with `/theme` after choosing
+  another). A draft's **Attach file…** button (or dropping files on an open draft) attaches
   a file to that draft only: it is kept in `drafts/<draft>.files/` (not `files/`) and removed when the draft is sent or
   deleted. A reply or forward also keeps its own copy of the original there (`source.eml`), so rebuilding the draft
   always uses that same mail, even after NUMs shift or the original is deleted. `scopes`: show an Outlook token's scopes.

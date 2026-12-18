@@ -217,6 +217,15 @@ echo "$out" | grep -q "FOUND True True True" && ok "agent's mail arrived (the ch
 $DC exec -T mail inkmate agent revoke e2ebot >/dev/null
 check "revoked token: 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $AT' '$BASE/agent/v1/drafts/$AD')\" = 401 ]"
 
+echo "== the Claude terminal's theme follows the viewer (written by the mail container, read by Claude Code)"
+CL_HOME="$DC exec -T -u 10001 claude"
+check "Claude Code uses the theme custom:inkmate" sh -c "$CL_HOME python3 -c 'import json; print(json.load(open(\"/home/claude/.claude.json\"))[\"theme\"])' | grep -qx custom:inkmate"
+TT='{"mode":"light","bg":"#ffffff","fg":"#10201a","muted":"#5b6b64","accent":"#0f7a5a","shimmer":"#6fb09a","soft":"#ecf5f1","sel":"#d6efe6","border":"#9da6a2","subtle":"#bdc4c1"}'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' -d "$TT" "$BASE/api/term-theme")
+[ "$code" = 200 ] && ok "viewer stored a light theme" || fail "POST /api/term-theme: $code"
+check "Claude Code sees it in ~/.claude/themes (light, the accent)" sh -c "$CL_HOME cat /home/claude/.claude/themes/inkmate.json | grep -q '\"base\": \"light\"' && $CL_HOME cat /home/claude/.claude/themes/inkmate.json | grep -q '#0f7a5a'"
+check "tmux status bar in the terminal's colours" sh -c "$CL_HOME tmux -L e2e-conf start-server \\; show -gv status-style \\; kill-server | grep -q brightblack"
+
 if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v google-chrome >/dev/null; then
   echo "== draft editor in headless Chrome (autosave, conflicts with Claude's updates)"
   $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'

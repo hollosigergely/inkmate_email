@@ -23,6 +23,15 @@ The entrypoints start as root with only `NET_ADMIN NET_RAW SETUID SETGID SETPCAP
 The terminal credential lives in `inkmate-data-rw/.ttyd/cred` (mode 600): both containers run as the same uid, so the file
 protects against the browser and other hosts, not against Claude (which owns the terminal anyway).
 
+The terminal pane takes the viewer's palette and light/dark mode. The page sets the terminal's colours itself (ttyd's
+`theme` URL option and its `window.term`, same origin through the proxy) and posts the resolved colours to
+`POST /api/term-theme`; the server checks them (`#rrggbb` only) and writes Claude Code's custom theme
+`inkmate-data-rw/.claude-theme/inkmate.json`, which the claude container links as `~/.claude/themes` (Claude Code
+reloads it while it runs). The entrypoint selects it (`"theme": "custom:inkmate"` in `~/.claude.json`) only when no
+theme was chosen yet; `/theme` → "Inkmate (follows the viewer)" selects it again. tmux's status bar
+(`container/tmux.conf`) uses the terminal's ANSI blue and bright black, which the viewer sets to the accent and the
+muted text.
+
 ## Build and start (from zero)
 
 ```
