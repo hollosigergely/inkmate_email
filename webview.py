@@ -631,15 +631,19 @@ def ui_wait(since, wait):
     return r
 
 
-def write_view(a, folder, q, sel):
-    """state/view.json: what the viewer shows now (folder or Claude's selection, and the search), so "the mails I am
-    looking at" means something to Claude."""
+LIST_SORTS = ("newest", "oldest", "unread", "starred", "name")  # the viewer's sort menu (web/index.html SORTS)
+
+
+def write_view(a, folder, q, sel, sort="newest"):
+    """state/view.json: what the viewer shows now (folder or Claude's selection, the search, and for a folder the
+    list's sort), so "the mails I am looking at" and "the first one" mean the same to Claude."""
     if folder == SELECTION:
         s, _ = inkmate.selection_load(sel)
         view = {"selection": s["id"], "title": s["title"], "kind": s["kind"]}
     elif inkmate._view_ok(a, folder):
         view = {"account": a or None, "folder": folder,
-                "place": "All inboxes" if (a, folder) == ("*", "INBOX") else folder if a in ("*", "") else f"{a} {folder}"}
+                "place": "All inboxes" if (a, folder) == ("*", "INBOX") else folder if a in ("*", "") else f"{a} {folder}",
+                "sort": sort if sort in LIST_SORTS else "newest"}
     else:
         raise ValueError("unknown place")
     view["search"] = str(q or "")[:500] or None
@@ -918,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/view":
                 d = self.json_body()
                 return d is not None and self.reply(200, write_view(str(d.get("a", "")), str(d.get("f", "")), d.get("q"),
-                                                                    str(d.get("sel", ""))))
+                                                                    str(d.get("sel", "")), str(d.get("sort", ""))))
         except inkmate.ProposalRefused as e:
             return self.reply(409, {"error": str(e), "sha256": e.sha})
         except OverflowError:

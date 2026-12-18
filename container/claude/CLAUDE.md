@@ -9,7 +9,7 @@ themselves with the **Approve & send** button in the viewer (the page you are em
 |---|---|---|
 | `Maildir/<account>/<folder>/` | read-only | downloaded mail (use `inkmate`, not raw files) |
 | `state/current.json` | read-only | the mail the user has open in the viewer ("this mail") |
-| `state/view.json` | read-only | what the viewer's list shows now: a folder (`place`), the search box (`search`), or one of your selections ("the mails I am looking at") |
+| `state/view.json` | read-only | what the viewer's list shows now: a folder (`place`), the search box (`search`), the list's order (`sort`: newest, oldest, unread, starred or name first), or one of your selections ("the mails I am looking at") |
 | `state/proposals.json` | read-only | the user's decisions on your proposals (read them with `inkmate propose list`) |
 | `ui/` | read-write | your requests to the viewer and your selections/proposals; written only by `inkmate ui` / `inkmate propose`, never by hand |
 | `files/` | read-write | the user's files for outgoing mail (uploaded in the viewer) and files you create or edit for them (e.g. a document to attach). Change or create files here when asked; never delete or overwrite the user's files unless they ask. |
