@@ -120,6 +120,40 @@ try {
   await until(`document.getElementById("d-text")?.value === "Hello from Claude"`, "the draft editor shows it");
   ok(await ev(`S.folder === "Drafts" && S.sel === "browser-claude.eml"`), "Drafts, with the new draft selected");
   await shot("claude-draft.png");
+
+  console.log("== sorting the list (the menu left of Starred)");
+  ok(await ev(`[...document.querySelectorAll("#sort option")].map(o => o.value).join() === "newest,oldest,name"`), "Drafts: only date and name");
+  ok(await ev(`document.querySelector('#sort option[value="name"]').textContent === "To A–Z"`), "Drafts: To A–Z");
+  await ev(`(async () => { await openFolder(${JSON.stringify(acct)}, "INBOX"); })()`);
+  await until(`S.list.length > 1 && !!document.getElementById("sort")`, "the INBOX list with the sort menu");
+  ok(await ev(`document.getElementById("sort").value === "newest"`), "Newest first by default");
+  const pick = how => ev(`(() => { const s = document.getElementById("sort"); s.value = ${JSON.stringify(how)}; s.dispatchEvent(new Event("change")); })()`);
+  const inOrder = test => ev(`S.list.every((m, i) => i === 0 || (${test})(S.list[i - 1], m))
+    && document.querySelector("#vspace .row")?.dataset.key === S.list[0].key`);
+  const checks = { newest: "(a, b) => a.ts >= b.ts", oldest: "(a, b) => a.ts <= b.ts",
+    unread: "(a, b) => isUnread(a) || !isUnread(b)", starred: "(a, b) => a.starred || !b.starred",
+    name: "(a, b) => !b.from.trim() || COLL.compare(a.from.trim(), b.from.trim()) <= 0" };
+  for (const [how, test] of Object.entries(checks)) {
+    await pick(how);
+    ok(await inOrder(test), `${how}: rows in order, the first row drawn first`);
+  }
+  ok(await ev(`document.querySelector('#sort option[value="name"]').textContent === "From A–Z"`), "INBOX: From A–Z");
+  await pick("starred");
+  const target = await ev(`S.list.findLast(m => !m.starred)?.key || ""`);
+  if (target) {
+    const at = await ev(`S.list.findIndex(m => m.key === ${JSON.stringify(target)})`);
+    await ev(`toggleStar(S.list.find(m => m.key === ${JSON.stringify(target)}))`);
+    await until(`fetch("/api/list?a=${encodeURIComponent(acct)}&f=INBOX").then(r => r.json()).then(l => l.find(m => m.key === ${JSON.stringify(target)})?.starred)`, "starred on the server side");
+    await ev(`loadList()`);
+    ok(await ev(`S.list.findIndex(m => m.key === ${JSON.stringify(target)}) === ${at}`), "Starred first: a mail starred here keeps its place after a reload");
+    await ev(`toggleStar(S.list.find(m => m.key === ${JSON.stringify(target)}))`);  // leave it as it was
+    await until(`fetch("/api/list?a=${encodeURIComponent(acct)}&f=INBOX").then(r => r.json()).then(l => !l.find(m => m.key === ${JSON.stringify(target)})?.starred)`, "star removed again");
+  }
+  await send("Page.navigate", { url: BASE + "/" });
+  await until(`document.querySelectorAll("#folders a").length > 0 && !!document.getElementById("sort")`, "page reloaded");
+  ok(await ev(`document.getElementById("sort").value === "starred" && localStorage.getItem("sort") === "starred"`), "the choice survives a reload");
+  await pick("newest");
+  await shot("sort-menu.png");
 } catch (e) {
   console.log("  FAIL  exception: " + e.message); fails++;
 } finally {

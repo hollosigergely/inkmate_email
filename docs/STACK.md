@@ -79,8 +79,8 @@ docker compose up -d claude
   search box, or show a list of mails it picked or found ("Claude" in the left list). While you type, edit a draft or
   have a dialog open, a toast with **Show** waits instead of a jump. Requests are files in `ui/` (Claude's container can
   write there); the server checks them and hands them to the page by long poll (`GET /api/ui`). Only showing: a request
-  can never send, change, mark or delete anything. What you look at (folder, search, selection) is written to
-  `state/view.json` for Claude.
+  can never send, change, mark or delete anything. What you look at (folder, search, selection, the list's sort) is
+  written to `state/view.json` for Claude.
 - **Proposals** (`inkmate propose delete|star|unstar|read|unread`): Claude suggests an action on a list of mails, with
   its reason. It shows under "Claude" with an approval bar; untick mails to leave them out, then **Approve…** (a dialog
   lists the mails) or **Decline**. Only the signed-in viewer's Approve carries it out (`POST /api/proposal/approve` with

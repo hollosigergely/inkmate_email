@@ -75,7 +75,7 @@
   :root[data-palette="j"] .ibtn:not(.primary) svg { color:var(--accent); }
   :root[data-palette="e"] { --star:var(--text); }
   :root[data-palette="g"] { --font:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --radius:3px; }
-  :root[data-palette="g"] :is(.ibtn, .abtn, #search, #sync, #palette, .chip, #folders a, #folders .n, .atts a) { border-radius:2px; }
+  :root[data-palette="g"] :is(.ibtn, .abtn, #search, #sync, #palette, .sortsel, .chip, #folders a, #folders .n, .atts a) { border-radius:2px; }
   * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
   [hidden] { display:none !important; }
   html, body { height:100%; margin:0; }
@@ -226,6 +226,9 @@
   #list .info .sonly:hover { color:var(--star, #e0a100); border-color:var(--star, #e0a100); }
   #list .info .sonly.on { color:var(--star, #e0a100); border-color:var(--star, #e0a100); background:rgba(224,161,0,.10); }
   #list .info .sonly.on svg { fill:currentColor; }
+  #list .info .sortsel { height:20px; padding:0 3px; border-radius:5px; border:1px solid var(--line); background:var(--solid); color:var(--muted);
+                         font:inherit; letter-spacing:.06em; text-transform:uppercase; cursor:pointer; }
+  #list .info .sortsel:hover, #list .info .sortsel:focus-visible { border-color:var(--accent); color:var(--accent); }
   .acts .abtn.starbtn, .acts .abtn.orig { width:26px; padding:0; justify-content:center; }
   .row .subj { margin-top:1px; font-size:12px; height:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row .snip { color:var(--muted); font-size:11px; height:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -487,7 +490,7 @@
 // S.acct: account id, "*" = all inboxes, "" = drafts / files (not tied to an account)
 const S = { acct: "*", folder: "INBOX", list: [], sel: null, selAcct: null, selFolder: null, version: null,
             state: null, q: "", images: new Set(), orig: new Set(), known: null, shown: null, stale: false,
-            starOnly: false, selId: null, selInfo: null, untick: new Set() };
+            starOnly: false, selId: null, selInfo: null, untick: new Set(), pin: new Map(), pinFor: "" };
 let D = null;  // the draft open in the editor (null for other mail)
 /* Read state lives on the mail server: opening a mail marks it read there (/api/seen). This set only bridges the few
    seconds until the server's list says so; entries leave it once the server reports the mail read. */
@@ -808,11 +811,59 @@ async function loadList() {
     const id = rk(m.account || acct, m.folder || folder, m.key);
     if (STARS.has(id)) { if (STARS.get(id) === !!m.starred) STARS.delete(id); else m.starred = STARS.get(id); }
   }
+  sortList(list);
   S.list = S.starOnly && folder !== "Starred" && folder !== "Drafts" ? list.filter(m => m.starred) : list;
   renderList();
   if (S.sel && !list.some(m => m.key === S.sel)) {  // e.g. a draft that has been sent
     if (!S.q) { S.sel = null; S.shown = null; D = null; emptyReader("Select a message"); }
   }
+}
+/* Sort of the list: one choice for every folder, kept in the browser like the palette. Ties: newest first.
+   Unread / Starred first: a mail keeps the group it had when this list was first sorted (S.pin), so opening or
+   starring it does not make its row jump away, also not at the next reload; a new folder, search or sort starts over. */
+const SORTS = { newest: "Newest first", oldest: "Oldest first", unread: "Unread first", starred: "Starred first", name: "From A–Z" };
+const DRAFT_SORTS = ["newest", "oldest", "name"];
+const showsTo = m => S.folder === "Drafts" ||
+  (S.folder === "Starred" || S.folder === SEL ? /sent/i.test(m.folder) : S.acct !== "*" && S.folder !== "INBOX");
+function curSort() {
+  const v = localStorage.getItem("sort");
+  const how = Object.hasOwn(SORTS, v || "") ? v : "newest";
+  return S.folder === "Drafts" && !DRAFT_SORTS.includes(how) ? "newest" : how;
+}
+const COLL = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+const byDate = (a, b) => b.ts - a.ts || (a.key < b.key ? 1 : a.key > b.key ? -1 : 0);
+function sortList(list) {
+  const how = curSort(), place = [S.acct, S.folder, S.q, how].join("\n");
+  if (S.pinFor !== place) { S.pin.clear(); S.pinFor = place; }
+  if (how === "oldest") return list.sort((a, b) => byDate(b, a));
+  if (how === "name") {
+    const nm = m => ((showsTo(m) ? m.to : m.from) || "").trim();
+    return list.sort((a, b) => { const x = nm(a), y = nm(b); return (!x - !y) || COLL.compare(x, y) || byDate(a, b); });
+  }
+  if (how === "unread" || how === "starred") {
+    const live = how === "unread" ? isUnread : m => !!m.starred;
+    const group = m => {
+      const id = rk(m.account || S.acct, m.folder || S.folder, m.key);
+      if (!S.pin.has(id)) S.pin.set(id, live(m));
+      return S.pin.get(id);
+    };
+    return list.sort((a, b) => group(b) - group(a) || byDate(a, b));
+  }
+  return list.sort(byDate);
+}
+function sortMenu() {
+  if (S.folder === "Files" || S.folder === SEL) return null;  // Claude's selections keep Claude's order
+  const nameLabel = S.folder === "Starred" ? "Name A–Z" : S.folder === "Drafts" || showsTo({ folder: S.folder }) ? "To A–Z" : "From A–Z";
+  const keys = S.folder === "Drafts" ? DRAFT_SORTS : Object.keys(SORTS), cur = curSort();
+  return el("select", { class: "sortsel", id: "sort", title: "Sort the list (for every folder)", "aria-label": "Sort the list",
+      onchange: e => { localStorage.setItem("sort", e.target.value); resortList(); } },
+    ...keys.map(k => el("option", { value: k, ...(k === cur ? { selected: "" } : {}) }, k === "name" ? nameLabel : SORTS[k])));
+}
+function resortList() {  // the sort changed (here or in another tab): no new request, the list is already here
+  if (S.folder === "Files" || S.folder === SEL) return;
+  sortList(S.list);
+  $("list").scrollTop = 0;
+  renderList(); reportView();
 }
 function renderFiles() {
   const box = $("list"); box.replaceChildren();
@@ -830,7 +881,7 @@ function renderList() {
   const box = $("list"), top = box.scrollTop;
   const canFilter = S.folder !== "Starred" && S.folder !== "Drafts";
   const n = S.list.length, what = S.q ? `${n} found for “${S.q}”` : `${n} ${S.starOnly && canFilter ? "starred " : ""}message${n === 1 ? "" : "s"}`;
-  box.replaceChildren(el("div", { class: "info" }, el("span", { class: "grow" }, what),
+  box.replaceChildren(el("div", { class: "info" }, el("span", { class: "grow" }, what), sortMenu(),
       canFilter ? el("button", { class: "sonly" + (S.starOnly ? " on" : ""), title: S.starOnly ? "Show all mails of this folder"
           : "Show only the starred mails of this folder", onclick: () => { S.starOnly = !S.starOnly; loadList(); } }, icon("star", 11), "Starred") : null),
     el("div", { id: "vspace", style: `height:${S.list.length * ROWH}px` }));
@@ -842,7 +893,6 @@ function rowEl(m, i) {
   if (m.gone) return el("div", { class: "row gone", style: `top:${i * ROWH}px` },
     el("div", { class: "top" }, el("span", { class: "chip" }, m.account), el("span", { class: "chip fchip" }, label(m.folder)),
       el("span", { class: "who" }, "")), el("div", { class: "subj" }, "No longer here (deleted or moved)"), el("div", { class: "snip" }, ""));
-  const sent = starView ? /sent/i.test(m.folder) : S.acct !== "*" && S.folder !== "INBOX";
   const ticking = S.folder === SEL && S.selInfo?.kind === "proposal" && S.selInfo.status === "waiting", on = !S.untick.has(mid(m));
   const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : S.acct !== "" ? " read" : "")
     + (ticking && !on ? " off" : "");
@@ -853,7 +903,7 @@ function rowEl(m, i) {
       all ? el("span", { class: "chip" }, m.account) : null,
       starView && m.folder !== "INBOX" ? el("span", { class: "chip fchip" }, label(m.folder)) : null,
       m.agent ? el("span", { class: "chip agent", title: `Made by agent ${m.agent} (agent API); nothing is sent until you approve it` }, "agent " + m.agent) : null,
-      el("span", { class: "who" }, sent || S.folder === "Drafts" ? "To: " + (m.to || "—") : (m.from || "—")),
+      el("span", { class: "who" }, showsTo(m) ? "To: " + (m.to || "—") : (m.from || "—")),
       m.att ? el("span", { class: "clip", title: "attachment" }, icon("clip", 13)) : null,
       el("span", { class: "when" }, fmtDate(m.ts)),
       el("span", { class: "num" }, "#" + m.num),
@@ -1011,7 +1061,7 @@ async function dismissSelection() {  // a selection's file is removed; a decided
   await openFolder("*", "INBOX"); S.version = null; poll();
 }
 function reportView() {  // state/view.json: what you are looking at, for Claude ("the mails I see")
-  post("/api/view", { a: S.acct, f: S.folder, q: S.q, sel: S.selId || "" }).catch(() => {});
+  post("/api/view", { a: S.acct, f: S.folder, q: S.q, sel: S.selId || "", sort: curSort() }).catch(() => {});
 }
 
 /* ---------- requests from Claude: show a mail, a draft, a folder, a search or a selection ----------
@@ -1634,7 +1684,7 @@ function applyPalette() {
   drawRows();
 }
 $("palette").onchange = () => { localStorage.setItem("palette", $("palette").value); applyPalette(); };
-addEventListener("storage", e => { if (e.key === "theme") applyTheme(); if (e.key === "palette") applyPalette(); });  // other tabs
+addEventListener("storage", e => { if (e.key === "theme") applyTheme(); if (e.key === "palette") applyPalette(); if (e.key === "sort") resortList(); });  // other tabs
 function bellState() { $("bell").classList.toggle("off", !(localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted")); }
 $("bell").onclick = async () => {
   if (!("Notification" in window)) return toast("This browser has no notifications");

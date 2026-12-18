@@ -2035,7 +2035,12 @@ class ClaudeUiTests(unittest.TestCase):
         self.assertLess(time.time() - t, 8)
         self.assertEqual((out["request"]["action"], out["request"]["folder"]), ("folder", "Drafts"))
         self.assertEqual(call("/api/view", {"a": "gamma", "f": "INBOX", "q": "x"})[0], 200)
-        self.assertEqual(json.loads((R / "state" / "view.json").read_text())["place"], "gamma INBOX")
+        view = json.loads((R / "state" / "view.json").read_text())
+        self.assertEqual((view["place"], view["sort"]), ("gamma INBOX", "newest"))  # no sort sent: the default
+        self.assertEqual(call("/api/view", {"a": "gamma", "f": "INBOX", "sort": "unread"})[0], 200)
+        self.assertEqual(json.loads((R / "state" / "view.json").read_text())["sort"], "unread")
+        self.assertEqual(call("/api/view", {"a": "gamma", "f": "INBOX", "sort": "__proto__"})[0], 200)
+        self.assertEqual(json.loads((R / "state" / "view.json").read_text())["sort"], "newest")  # unknown: the default
         self.assertEqual(call("/api/view", {"a": "gamma", "f": "Secret"})[0], 400)
 
     def test_push_unread(self):
