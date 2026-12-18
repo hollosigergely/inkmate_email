@@ -705,6 +705,53 @@ def ttyd_target():
     return host, int(port), cred
 
 
+# ----- the Claude terminal's colours follow the viewer's palette and light/dark mode -----
+# The page resolves its colours (CSS variables) and posts them; the server builds Claude Code's custom theme from known
+# fields only and writes it where the claude container reads it (~/.claude/themes -> data-rw/.claude-theme), and
+# Claude Code reloads it while running. The terminal's own colours (xterm) are set by the page itself.
+TERM_COLORS = ("bg", "fg", "muted", "accent", "shimmer", "soft", "sel", "border", "subtle")
+HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
+
+
+def claude_theme(d):
+    """Claude Code's custom theme for the colours the page sent: {"mode": dark|light, <TERM_COLORS>: "#rrggbb"}."""
+    if set(d) != {"mode", *TERM_COLORS}:
+        raise ValueError("expected mode and the colours " + ", ".join(TERM_COLORS))
+    if d["mode"] not in ("dark", "light"):
+        raise ValueError("mode: dark or light")
+    c = {}
+    for k in TERM_COLORS:
+        v = d[k].lower() if isinstance(d[k], str) else ""
+        if not HEX_COLOR.fullmatch(v):
+            raise ValueError(f"{k}: a colour as #rrggbb")
+        c[k] = v
+    return {"name": "Inkmate (follows the viewer)", "base": d["mode"], "overrides": {
+        "claude": c["accent"], "claudeShimmer": c["shimmer"], "suggestion": c["accent"],
+        "text": c["fg"], "inverseText": c["bg"], "inactive": c["muted"], "subtle": c["subtle"],
+        "promptBorder": c["border"], "promptBorderShimmer": c["muted"],
+        "userMessageBackground": c["soft"], "selectionBg": c["sel"]}}
+
+
+def claude_theme_file():
+    d = os.environ.get("INKMATE_CLAUDE_THEMES", "")  # the folder the claude container links as ~/.claude/themes
+    if not d:
+        raise FileNotFoundError("no folder for the Claude terminal theme (INKMATE_CLAUDE_THEMES)")
+    return Path(d) / "inkmate.json"
+
+
+def write_claude_theme(d):
+    """Write the theme if it changed (Claude Code reloads the file on every change). True if written."""
+    text = json.dumps(claude_theme(d), indent=2) + "\n"
+    p = claude_theme_file()
+    try:
+        if p.read_text() == text:
+            return False
+    except OSError:
+        pass
+    inkmate.write_atomic(p, text.encode())
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "mailview"
 
@@ -915,6 +962,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.decide(u.path.endswith("approve"))
             if u.path == "/api/selection/dismiss":
                 return self.dismiss()
+            if u.path == "/api/term-theme":
+                d = self.json_body()
+                return d is not None and self.reply(200, {"ok": True, "changed": write_claude_theme(d)})
             if u.path == "/api/view":
                 d = self.json_body()
                 return d is not None and self.reply(200, write_view(str(d.get("a", "")), str(d.get("f", "")), d.get("q"),
@@ -1178,6 +1228,8 @@ class Handler(BaseHTTPRequestHandler):
                                   {"Content-Security-Policy": PAGE_CSP})
             if u.path == "/api/state":
                 return self.reply(200, state())
+            if u.path == "/api/term-theme":
+                return self.reply(200, json.loads(claude_theme_file().read_text()))
             if u.path == "/api/ui":
                 try:
                     wait = float(q.get("wait", "0"))

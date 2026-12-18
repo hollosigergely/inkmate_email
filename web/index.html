@@ -145,7 +145,7 @@
   #vspace { position:relative; }  /* full height of the list; only the visible rows are in it (see drawRows) */
   #vspace > .row { position:absolute; left:0; right:0; }
   #reader { flex:1; min-width:260px; display:flex; flex-direction:column; }
-  #termpane { display:none; flex:none; flex-direction:column; background:#0c1210; border-color:rgba(255,255,255,.07); }
+  #termpane { display:none; flex:none; flex-direction:column; background:var(--solid); border-color:var(--line); }
   #app.side #termpane { width:var(--term-w); }
   #app.bottom #termpane { height:var(--term-h); }
   #app.open #termpane { display:flex; }
@@ -164,14 +164,14 @@
 
   /* ---------- Claude terminal pane ---------- */
   .termbar { display:flex; align-items:center; gap:6px; height:40px; padding:0 6px 0 14px; flex:none;
-             color:#cbd5e1; font-size:11.5px; font-weight:600; border-bottom:1px solid rgba(255,255,255,.07); }
+             color:var(--text); font-size:11.5px; font-weight:600; border-bottom:1px solid var(--line); }
   .termbar .live { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 3px var(--soft); }
   .termbar .t { flex:1; display:flex; align-items:center; gap:8px; }
-  .termbar .t small { color:#64748b; font-weight:500; }
+  .termbar .t small { color:var(--faint); font-weight:500; }
   .tbtn { width:30px; height:30px; display:grid; place-items:center; border:0; border-radius:8px; background:transparent;
-          color:#8b95a8; cursor:pointer; }
-  .tbtn:hover { background:rgba(255,255,255,.08); color:#fff; }
-  #term { flex:1; min-height:0; background:#000; }
+          color:var(--muted); cursor:pointer; }
+  .tbtn:hover { background:var(--hover); color:var(--accent); }
+  #term { flex:1; min-height:0; background:var(--solid); }
   #term iframe { display:block; width:100%; height:100%; border:0; }
 
   /* ---------- navigation ---------- */
@@ -653,7 +653,50 @@ function setTerm(open) {
   L.open = open; saveLayout();
   $("app").classList.toggle("open", open); $("claude").classList.toggle("on", open);
   if (CONV) drawConv();
-  if (open && !$("term").firstChild) $("term").append(el("iframe", { src: "/term/", title: "Claude terminal" }));
+  if (open && !$("term").firstChild)
+    $("term").append(el("iframe", { src: "/term/?theme=" + enc(JSON.stringify(xtermTheme(termColors()))), title: "Claude terminal" }));
+}
+/* The terminal in the viewer's palette and light/dark mode. Three layers: the terminal itself (xterm in ttyd: set here,
+   live through the iframe's window.term, and in its URL so a reconnect keeps them), Claude Code (a custom theme the
+   server writes from these colours, reloaded by Claude Code while it runs) and tmux's status bar (ANSI blue and bright
+   black, which are the accent and the muted text here). CSS variables are resolved to opaque #rrggbb on a 1x1 canvas. */
+const probe = el("span", { "aria-hidden": "true", style: "position:absolute;width:0;height:0;overflow:hidden;visibility:hidden" });
+const px = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+function cssHex(expr, over = "#000") {  // a CSS colour (variables, color-mix, alpha) flattened over `over`
+  if (!probe.isConnected) document.body.append(probe);
+  probe.style.color = ""; probe.style.color = expr;
+  px.fillStyle = over; px.fillRect(0, 0, 1, 1);
+  px.fillStyle = getComputedStyle(probe).color; px.fillRect(0, 0, 1, 1);
+  return "#" + [...px.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+function termColors() {
+  const bg = cssHex("var(--solid)", "#808080"), mix = (a, p) => cssHex(`color-mix(in srgb, ${a} ${p}%, var(--solid))`, bg);
+  return { mode: theme() === "dark" ? "dark" : "light", bg, fg: cssHex("var(--text)", bg), muted: cssHex("var(--muted)", bg),
+    accent: cssHex("var(--accent)", bg), shimmer: mix("var(--accent)", 60), soft: mix("var(--accent)", 14),
+    sel: cssHex("var(--sel)", bg), border: mix("var(--muted)", 60), subtle: mix("var(--muted)", 40) };
+}
+const ANSI = {  // readable on the palette's background; blue and bright black come from the palette (tmux uses them)
+  dark: { black: "#3b4048", red: "#f26470", green: "#4ade80", yellow: "#e5c07b", magenta: "#c678dd", cyan: "#56b6c2",
+    white: "#d7dae0", brightRed: "#ff8a94", brightGreen: "#86efac", brightYellow: "#f5d58a", brightMagenta: "#d9a3ea",
+    brightCyan: "#84d8e2", brightWhite: "#ffffff" },
+  light: { black: "#24292f", red: "#c0261a", green: "#1a7f37", yellow: "#8a6100", magenta: "#8250df", cyan: "#0e7490",
+    white: "#6e7781", brightRed: "#a40e26", brightGreen: "#116329", brightYellow: "#6b4b00", brightMagenta: "#6639ba",
+    brightCyan: "#0b5563", brightWhite: "#3b4048" } };
+const xtermTheme = c => ({ ...ANSI[c.mode], background: c.bg, foreground: c.fg, cursor: c.accent, cursorAccent: c.bg,
+  selectionBackground: c.sel, blue: c.accent, brightBlue: c.shimmer, brightBlack: c.muted });
+let termPosted = "";
+function applyTermTheme() {
+  const c = termColors(), x = xtermTheme(c), f = $("term").querySelector("iframe");
+  if (f) try {  // same origin (the viewer proxies /term/); before ttyd has loaded, the URL is enough
+    const w = f.contentWindow;
+    w.history.replaceState(w.history.state, "", w.location.pathname + "?theme=" + enc(JSON.stringify(x)));
+    if (w.term) w.term.options.theme = x;
+  } catch { /* still loading */ }
+  const body = JSON.stringify(c);
+  if (body !== termPosted && S.state?.terminal) {
+    termPosted = body;
+    post("/api/term-theme", c).catch(() => { termPosted = ""; });
+  }
 }
 $("claude").onclick = () => setTerm(!L.open);
 $("tclose").append(icon("x", 15)); $("tclose").onclick = () => setTerm(false);
@@ -749,6 +792,7 @@ async function poll() {
     for (const id of read) if (!unread.has(id) && !marking.has(id)) read.delete(id);  // the server has it now
     if ($("claude").hidden !== !st.terminal) $("claude").hidden = !st.terminal;
     if (first && st.terminal && L.open) setTerm(true);
+    if (first && st.terminal) applyTermTheme();  // Claude Code's theme in the current colours
     if (!st.terminal && L.open && $("app").classList.contains("open")) $("app").classList.remove("open");
     if (st.version !== S.version) {
       S.version = st.version;
@@ -1615,6 +1659,7 @@ function applyTheme() {
   $("theme").replaceChildren(icon(pick === "auto" ? "auto" : pick === "dark" ? "moon" : "sun", 16));
   $("theme").title = THEMES[pick];
   if (changed) document.querySelectorAll(".mbody > iframe:not(.orig)").forEach(f => { f.src = f.src.replace(/theme=\w+/, "theme=" + t); });
+  applyTermTheme();
 }
 $("theme").onclick = () => {
   const order = ["auto", "dark", "light"], cur = localStorage.getItem("theme") in THEMES ? localStorage.getItem("theme") : "auto";
@@ -1631,7 +1676,7 @@ function applyPalette() {
   if (palette() === p) return;
   if (p === "a") delete document.documentElement.dataset.palette; else document.documentElement.dataset.palette = p;
   document.querySelectorAll(".mbody > iframe:not(.orig)").forEach(f => { f.src = f.src.replace(/pal=\w+/, "pal=" + p); });
-  drawRows();
+  drawRows(); applyTermTheme();
 }
 $("palette").onchange = () => { localStorage.setItem("palette", $("palette").value); applyPalette(); };
 addEventListener("storage", e => { if (e.key === "theme") applyTheme(); if (e.key === "palette") applyPalette(); });  // other tabs

@@ -17,7 +17,8 @@ review every draft and send it yourself with **Approve & send**.
   folders and accounts, stars, **New mail**, Reply / Reply all / Forward / **Delete**, PDF and image attachments in a
   new tab, file upload.
 - **Claude as assistant**: Claude Code in a terminal beside the viewer reads and searches your mail and writes reply
-  drafts with attachments, plain text or in a styled house layout.
+  drafts with attachments, plain text or in a styled house layout. The terminal takes the viewer's palette and
+  light/dark mode.
 - **Claude steers the viewer**: Claude opens mails and drafts for you, fills the search, and shows the mails it picked
   ("find the unpaid invoices" lists exactly those). A mail Claude opens stays unread until you open it yourself.
 - **Claude proposes, you approve**: Claude can propose to delete mails (to the Trash), star them or mark them read or

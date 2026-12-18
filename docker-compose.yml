@@ -23,6 +23,7 @@ services:
       INKMATE_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025}
       INKMATE_TTYD: claude:7681                      # Claude terminal, reached only through the viewer's /term/ proxy
       INKMATE_TTYD_CRED: /data-rw/.ttyd/cred
+      INKMATE_CLAUDE_THEMES: /data-rw/.claude-theme    # the terminal's Claude Code theme, in the viewer's colours
       FW_EXTRA: ${MAIL_FW_EXTRA:-}                    # extra "host:port" the mail container may reach
     volumes:                                          # no bind mounts: code is baked into the image, data and accounts live in volumes
       - data-ro:/data-ro                         # maildir sent state config (claude: read-only)

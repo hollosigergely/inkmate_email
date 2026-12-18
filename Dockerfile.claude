@@ -19,6 +19,8 @@ COPY container/entrypoint-claude.sh /entrypoint.sh
 # Claude Code's managed settings: read on every start, cannot be overridden from the home volume, so image updates
 # (e.g. the deny rules for send/sync/login) always apply
 COPY container/claude-settings.json /etc/claude-code/managed-settings.json
+# tmux's status bar in the terminal's own colours (the viewer's palette)
+COPY container/tmux.conf /etc/tmux.conf
 COPY container/inkmate-wrapper.sh /usr/local/bin/inkmate
 RUN chmod 755 /opt/firewall.sh /entrypoint.sh /usr/local/bin/inkmate \
     && mkdir -p /app/data /data-ro /data-rw /home/claude /claude-secrets \

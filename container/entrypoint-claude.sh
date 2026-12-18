@@ -19,6 +19,29 @@ mkdir -p /home/claude /claude-secrets
 fix_owner /home/claude /claude-secrets   # /data-ro is read-only here; /data-rw is prepared by the mail container
 as_user chmod 700 /claude-secrets
 as_user mkdir -p /home/claude/.claude   # permissions come from /etc/claude-code/managed-settings.json (image)
+# The terminal follows the viewer's palette and light/dark mode: the viewer writes Claude Code's custom theme
+# "inkmate" into data-rw/.claude-theme, and Claude Code reloads ~/.claude/themes while it runs. Your own themes in an
+# existing ~/.claude/themes folder stay: then only inkmate.json is linked into it.
+as_user mkdir -p /data-rw/.claude-theme
+if [ ! -e /home/claude/.claude/themes ] && [ ! -L /home/claude/.claude/themes ]; then
+  as_user ln -s /data-rw/.claude-theme /home/claude/.claude/themes
+elif [ -d /home/claude/.claude/themes ] && [ ! -L /home/claude/.claude/themes ]; then
+  as_user ln -sfn /data-rw/.claude-theme/inkmate.json /home/claude/.claude/themes/inkmate.json
+fi
+# Use that theme unless one was chosen already (picked with /theme: that choice stays).
+as_user env HOME=/home/claude python3 - <<'EOF'
+import json, os
+p = os.path.expanduser("~/.claude.json")
+try:
+    d = json.load(open(p))
+except (OSError, ValueError):
+    d = {}
+if "theme" not in d:
+    d["theme"] = "custom:inkmate"
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=2)
+EOF
 
 drop() {
   exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \
