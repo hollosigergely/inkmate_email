@@ -4,6 +4,8 @@ Inkmate is a self-hosted mail client with an AI assistant. It downloads the mail
 a local web viewer, and lets Claude read it and write drafts for you. **Nothing is sent without your approval**: you
 review every draft and send it yourself with **Approve & send**.
 
+![The Inkmate viewer: two accounts, an inbox, an open mail with its conversation, and a proposal from Claude waiting for approval (demo data)](docs/screenshot.png)
+
 ## Features
 
 - **All your accounts in one place**: Outlook / Microsoft 365 (OAuth2, your own app registration), Gmail (app
