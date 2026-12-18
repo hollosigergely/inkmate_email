@@ -10,7 +10,9 @@
 <script>  /* theme before the first paint: "dark" / "light" chosen in the header, or the system's ("auto") */
   (() => { const t = localStorage.getItem("theme");
     document.documentElement.dataset.theme = t === "dark" || t === "light" ? t
-      : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"; })();
+      : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    const p = localStorage.getItem("palette");  /* "a" (the default) has no attribute */
+    if (/^[b-hj]$/.test(p)) document.documentElement.dataset.palette = p; })();
 </script>
 <style>
   :root {
@@ -28,7 +30,7 @@
     --grid:rgba(16,40,32,.055); --glow1:rgba(47,224,166,.30); --glow2:rgba(34,211,238,.10);
     --backdrop:rgba(16,40,32,.32); --dropbg:rgba(236,253,245,.92); --pop-shadow:0 10px 28px rgba(16,40,32,.16);
     --red-soft:rgba(192,38,26,.08); --paper:#fff;
-    --unread:rgba(14,159,176,.055); --unread-hover:rgba(14,159,176,.09);
+    --sel:rgba(16,185,129,.17);
   }
   /* ---------- dark mode (header button: auto / dark / light) ---------- */
   :root[data-theme="dark"] {
@@ -44,13 +46,40 @@
     --grid:rgba(214,255,236,.03); --glow1:rgba(47,224,166,.13); --glow2:rgba(34,211,238,.05);
     --backdrop:rgba(0,0,0,.55); --dropbg:rgba(12,20,17,.92); --pop-shadow:0 10px 28px rgba(0,0,0,.5);
     --red-soft:rgba(242,100,112,.12);
-    --unread:rgba(34,211,238,.07); --unread-hover:rgba(34,211,238,.11);
+    --sel:rgba(52,211,153,.19);
     color-scheme:dark;
   }
+  /* ---------- palettes (header menu). A is the :root above; the others set the base colours, the rest follows ---------- */
+  :root[data-palette="b"] { --bg1:#f3f6fb; --bg2:#e9eef6; --pane:#ffffff; --solid2:#f1f3f7; --text:#111b2b; --muted:#4f5b6e; --accent:#1d4f91; --fill1:#1d4f91; --fill2:#2a68b8; --on-accent:#ffffff; --solid:#ffffff; --paper:#ffffff; }
+  :root[data-palette="b"][data-theme="dark"] { --bg1:#10161f; --bg2:#0b101a; --pane:#141b28; --solid2:#1c2536; --text:#e3e9f4; --muted:#9ca9bf; --accent:#7fb0ff; --fill1:#7fb0ff; --fill2:#8fc4ff; --on-accent:#08162e; --solid:#141b28; --paper:#141b28; }
+  :root[data-palette="c"] { --bg1:#f5f5f7; --bg2:#eeeef1; --pane:#ffffff; --solid2:#f3f3f5; --text:#17171c; --muted:#57575f; --accent:#5a3fd1; --fill1:#5a3fd1; --fill2:#7357e6; --on-accent:#ffffff; --solid:#ffffff; --paper:#ffffff; }
+  :root[data-palette="c"][data-theme="dark"] { --bg1:#141418; --bg2:#0e0e11; --pane:#18181d; --solid2:#222229; --text:#e9e9ee; --muted:#a3a3ad; --accent:#a996ff; --fill1:#a996ff; --fill2:#c0b0ff; --on-accent:#17103a; --solid:#18181d; --paper:#18181d; }
+  :root[data-palette="d"] { --bg1:#f6f1e8; --bg2:#f1ebe1; --pane:#fffdf9; --solid2:#f4efe6; --text:#2a211a; --muted:#685b4f; --accent:#a2481c; --fill1:#a2481c; --fill2:#b85a26; --on-accent:#ffffff; --solid:#fffdf9; --paper:#fffdf9; }
+  :root[data-palette="d"][data-theme="dark"] { --bg1:#19140f; --bg2:#14100d; --pane:#1e1914; --solid2:#2a231c; --text:#eee6dc; --muted:#b0a294; --accent:#f0a071; --fill1:#f0a071; --fill2:#f5b88f; --on-accent:#2a1204; --solid:#1e1914; --paper:#1e1914; }
+  :root[data-palette="e"] { --bg1:#f4f4f4; --bg2:#ececec; --pane:#ffffff; --solid2:#f1f1f1; --text:#111111; --muted:#585858; --accent:#000000; --fill1:#111111; --fill2:#2b2b2b; --on-accent:#ffffff; --solid:#ffffff; --paper:#ffffff; }
+  :root[data-palette="e"][data-theme="dark"] { --bg1:#101010; --bg2:#0a0a0a; --pane:#141414; --solid2:#202020; --text:#e8e8e8; --muted:#9c9c9c; --accent:#ffffff; --fill1:#eeeeee; --fill2:#d6d6d6; --on-accent:#0a0a0a; --solid:#141414; --paper:#141414; }
+  :root[data-palette="f"] { --bg1:#fcf6e2; --bg2:#f8efd3; --pane:#fffbed; --solid2:#f8f0d4; --text:#2b2208; --muted:#6b5d33; --accent:#855b00; --fill1:#f5c518; --fill2:#ffd84d; --on-accent:#2b2208; --solid:#fffbed; --paper:#fffbed; }
+  :root[data-palette="f"][data-theme="dark"] { --bg1:#17140b; --bg2:#12100a; --pane:#1c1910; --solid2:#282314; --text:#f1e9d2; --muted:#b3a67f; --accent:#ffc933; --fill1:#ffc933; --fill2:#ffda6e; --on-accent:#241a00; --solid:#1c1910; --paper:#1c1910; }
+  :root[data-palette="g"] { --bg1:#f0f3ee; --bg2:#e8ebe6; --pane:#fbfdf9; --solid2:#eef2ea; --text:#10200f; --muted:#4b5e49; --accent:#176b1a; --fill1:#10200f; --fill2:#1d331b; --on-accent:#7dff7a; --solid:#fbfdf9; --paper:#fbfdf9; }
+  :root[data-palette="g"][data-theme="dark"] { --bg1:#030603; --bg2:#000000; --pane:#070d07; --solid2:#0d170d; --text:#c4f5c4; --muted:#74a874; --accent:#39ff5a; --fill1:#39ff5a; --fill2:#2fe04d; --on-accent:#002b08; --solid:#070d07; --paper:#070d07; }
+  :root[data-palette="h"] { --bg1:#f8f0f5; --bg2:#f3eaf0; --pane:#fffcfe; --solid2:#f6edf3; --text:#2a1522; --muted:#6d5263; --accent:#9d2463; --fill1:#9d2463; --fill2:#b83578; --on-accent:#ffffff; --solid:#fffcfe; --paper:#fffcfe; }
+  :root[data-palette="h"][data-theme="dark"] { --bg1:#1a1017; --bg2:#130c11; --pane:#1d131a; --solid2:#291c25; --text:#f2e6ee; --muted:#b79dae; --accent:#ff8cc6; --fill1:#ff8cc6; --fill2:#ffabd6; --on-accent:#35051f; --solid:#1d131a; --paper:#1d131a; }
+  :root[data-palette] { --line:color-mix(in srgb, var(--text) 10%, transparent); --line2:color-mix(in srgb, var(--text) 18%, transparent); --faint:color-mix(in srgb, var(--muted) 78%, transparent); --soft:color-mix(in srgb, var(--accent) 11%, transparent); --hover:color-mix(in srgb, var(--text) 5%, transparent); --sel:color-mix(in srgb, var(--accent) 17%, transparent); --env:color-mix(in srgb, var(--accent) 16%, transparent); --grid:color-mix(in srgb, var(--text) 5%, transparent); --glow1:color-mix(in srgb, var(--fill1) 22%, transparent); --glow2:color-mix(in srgb, var(--fill2) 8%, transparent); --accent2:var(--accent); --dropbg:color-mix(in srgb, var(--bg1) 92%, transparent); }
+  /* J: the grey of the Claude terminal with its orange; the selected row stays neutral, orange marks the rest */
+  :root[data-palette="j"] { --bg1:#f0f0ee; --bg2:#ececea; --pane:#fbfbfa; --solid:#fbfbfa; --paper:#fbfbfa; --solid2:#f2f2ef;
+    --text:#1c1c1b; --muted:#5b5b58; --accent:#a94e2c; --fill1:#d97757; --fill2:#d97757; --on-accent:#1f0d06;
+    --soft:rgba(217,119,87,.18); --sel:#e9e7e2; --env:rgba(169,78,44,.12); }
+  :root[data-palette="j"][data-theme="dark"] { --bg1:#242424; --bg2:#222222; --pane:#2b2b2b; --solid:#2b2b2b; --paper:#2b2b2b;
+    --solid2:#333333; --text:#e6e6e3; --muted:#b1b1ad; --accent:#e58b68; --soft:rgba(217,119,87,.22); --sel:#424242;
+    --env:rgba(229,139,104,.10); }
+  :root[data-palette="j"] .ibtn:not(.primary) svg { color:var(--accent); }
+  :root[data-palette="e"] { --star:var(--text); }
+  :root[data-palette="g"] { --font:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --radius:3px; }
+  :root[data-palette="g"] :is(.ibtn, .abtn, #search, #sync, #palette, .chip, #folders a, #folders .n, .atts a) { border-radius:2px; }
   * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
   [hidden] { display:none !important; }
   html, body { height:100%; margin:0; }
-  body { font:13px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text);
+  body { font:13px/1.55 var(--font, ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif); color:var(--text);
          display:flex; flex-direction:column; padding:0 var(--gap) var(--gap); overflow:hidden;
          background:linear-gradient(180deg, var(--bg1), var(--bg2)); -webkit-font-smoothing:antialiased; }
   button { font:inherit; color:inherit; }
@@ -72,7 +101,7 @@
   /* ---------- top bar ---------- */
   header { position:relative; z-index:1; display:flex; align-items:center; gap:8px; height:56px; padding:0 4px; flex:none; }
   .brand { display:flex; align-items:center; gap:10px; font-weight:640; font-size:14px; letter-spacing:-.015em; margin-right:10px; }
-  .logo { width:28px; height:28px; border-radius:8px; display:block; box-shadow:0 6px 16px rgba(47,224,166,.16); }
+  .logo { width:28px; height:28px; border-radius:8px; display:block; box-shadow:0 6px 16px color-mix(in srgb, var(--fill1) 16%, transparent); }
   .search { position:relative; display:flex; align-items:center; color:var(--faint); }
   .search svg { position:absolute; left:12px; top:50%; transform:translateY(-50%); z-index:1; pointer-events:none; }
   #search { width:min(420px, 32vw); padding:7px 12px 7px 34px; border-radius:7px; border:1px solid var(--line);
@@ -96,10 +125,14 @@
   .ibtn:active { transform:translateY(1px); }
   .ibtn.icon { width:32px; padding:0; justify-content:center; }
   .ibtn.off { color:var(--faint); }
+  #palette { height:32px; padding:0 8px; border-radius:7px; border:1px solid var(--line); background:var(--solid); color:var(--text);
+             font:inherit; cursor:pointer; }
+  #palette:hover, #palette:focus-visible { border-color:var(--accent); }
+  @media (max-width:1300px) { #search { width:18vw; } }  /* room for the palette menu and the theme button */
   .ibtn.primary { color:var(--on-accent); font-weight:600; border-color:transparent; background:linear-gradient(135deg, var(--fill1), var(--fill2));
-                  box-shadow:0 6px 16px rgba(47,224,166,.16); }
+                  box-shadow:0 6px 16px color-mix(in srgb, var(--fill1) 16%, transparent); }
   .ibtn.primary:hover { filter:brightness(1.07); }
-  .ibtn.primary.on { box-shadow:0 0 0 3px var(--soft), 0 6px 16px rgba(47,224,166,.16); }
+  .ibtn.primary.on { box-shadow:0 0 0 3px var(--soft), 0 6px 16px color-mix(in srgb, var(--fill1) 16%, transparent); }
 
   /* ---------- layout: panes + draggable splitters ---------- */
   #app { position:relative; z-index:1; flex:1; min-height:0; display:flex; }
@@ -132,7 +165,7 @@
   /* ---------- Claude terminal pane ---------- */
   .termbar { display:flex; align-items:center; gap:6px; height:40px; padding:0 6px 0 14px; flex:none;
              color:#cbd5e1; font-size:11.5px; font-weight:600; border-bottom:1px solid rgba(255,255,255,.07); }
-  .termbar .live { width:7px; height:7px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px var(--soft); }
+  .termbar .live { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 3px var(--soft); }
   .termbar .t { flex:1; display:flex; align-items:center; gap:8px; }
   .termbar .t small { color:#64748b; font-weight:500; }
   .tbtn { width:30px; height:30px; display:grid; place-items:center; border:0; border-radius:8px; background:transparent;
@@ -146,7 +179,7 @@
                text-decoration:none; cursor:pointer; font-size:12px; line-height:1.35; transition:background .12s; }
   #folders a svg { color:var(--faint); flex:none; }
   #folders a:hover { background:var(--hover); }
-  #folders a.on { background:var(--soft); color:var(--accent); font-weight:550; box-shadow:inset 0 0 0 1px rgba(11,154,112,.18); }
+  #folders a.on { background:var(--soft); color:var(--accent); font-weight:550; box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent); }
   #folders a.on svg { color:var(--accent); }
   #folders .lbl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #folders .n { font-size:10px; font-weight:650; min-width:18px; text-align:center; padding:0 6px; line-height:16px; border-radius:999px;
@@ -168,12 +201,9 @@
                 border-bottom:1px solid var(--line); background:var(--pane); backdrop-filter:blur(18px); }
   .row { position:relative; padding:6px 12px 7px 22px; line-height:1.35; border-bottom:1px solid var(--line); cursor:pointer; transition:background .12s; }
   .row:hover { background:var(--hover); }
-  .row.unread { background:var(--unread); }  /* a faint cyan wash: unread at a glance, unlike the green of the selected row */
-  .row.unread:hover { background:var(--unread-hover); }
-  .row.on, .row.on:hover { background:var(--soft); }
-  .row.on::after { content:""; position:absolute; left:0; top:6px; bottom:6px; width:3px; border-radius:0 3px 3px 0; background:var(--accent); }
-  .row.unread::before { content:""; position:absolute; left:9px; top:12px; width:6px; height:6px; border-radius:50%;
-                        background:var(--accent); box-shadow:0 0 0 3px var(--soft); }
+  .row.on, .row.on:hover { background:var(--sel); }
+  /* unread: a short rounded bar (neighbours do not merge into one line), bold, the subject in the accent colour; read stays plain text on a plain row */
+  .row.unread::before { content:""; position:absolute; left:4px; top:9px; bottom:9px; width:3px; border-radius:2px; background:var(--accent); }
   /* every line has a fixed height: the virtual list places rows at i * ROWH, so a row must never be taller or shorter
      (an empty preview, an emoji from a taller fallback font) or the rows overlap */
   .row .top { display:flex; gap:8px; align-items:center; height:20px; overflow:hidden; }
@@ -183,8 +213,8 @@
   .row .clip { color:var(--faint); display:inline-flex; }
   .star { display:inline-grid; place-items:center; width:20px; height:20px; padding:0; border:0; border-radius:5px; background:none;
           color:var(--faint); cursor:pointer; flex:none; }
-  .star:hover { color:#e0a100; background:var(--hover); }
-  .star.on, .abtn.starbtn.on svg { color:#e0a100; }
+  .star:hover { color:var(--star, #e0a100); background:var(--hover); }
+  .star.on, .abtn.starbtn.on svg { color:var(--star, #e0a100); }
   .star.on svg, .abtn.starbtn.on svg { fill:currentColor; }
   .row .star:not(.on) { opacity:0; }
   .row:hover .star, .row.on .star { opacity:1; }
@@ -193,18 +223,21 @@
   #list .info .grow { flex:1; }
   #list .info .sonly { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:5px; cursor:pointer;
                        border:1px solid var(--line); background:none; color:var(--faint); font:inherit; letter-spacing:.06em; }
-  #list .info .sonly:hover { color:#e0a100; border-color:#e0a100; }
-  #list .info .sonly.on { color:#e0a100; border-color:#e0a100; background:rgba(224,161,0,.10); }
+  #list .info .sonly:hover { color:var(--star, #e0a100); border-color:var(--star, #e0a100); }
+  #list .info .sonly.on { color:var(--star, #e0a100); border-color:var(--star, #e0a100); background:rgba(224,161,0,.10); }
   #list .info .sonly.on svg { fill:currentColor; }
   .acts .abtn.starbtn, .acts .abtn.orig { width:26px; padding:0; justify-content:center; }
   .row .subj { margin-top:1px; font-size:12px; height:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row .snip { color:var(--muted); font-size:11px; height:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .row.unread .who, .row.unread .subj { font-weight:640; color:var(--text); }
+  .row.read .who, .row.read .subj { font-weight:400; }
+  .row.unread .who, .row.unread .subj { font-weight:700; }
+  .row.unread .subj { color:var(--accent); }
+  .row.unread .when { font-weight:700; color:var(--accent); }
   .chip.agent { background:#fff1d6; color:#8a5a00; }
   .chip { font-size:10px; font-weight:650; background:var(--soft); color:var(--accent); border-radius:5px; padding:0 6px; line-height:15px; white-space:nowrap; }
 
   /* ---------- Claude's selections and proposals ---------- */
-  #folders a.prop .n { background:#e0a100; color:#fff; }
+  #folders a.prop .n { background:var(--star, #e0a100); color:#fff; }
   .selhead { position:sticky; top:31px; z-index:1; padding:8px 12px 9px 14px; border-bottom:1px solid var(--line); background:var(--pane);
              backdrop-filter:blur(18px); font-size:12px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 8px; }
   .selhead .t { display:flex; align-items:center; gap:6px; min-width:0; }
@@ -216,7 +249,7 @@
   .selhead .x { grid-row:1; grid-column:2; border:1px solid var(--line2); background:var(--solid); border-radius:6px; font:inherit; font-size:11px;
                 padding:1px 8px; cursor:pointer; color:var(--muted); }
   .selhead .x:hover { color:var(--bad); border-color:var(--bad); }
-  .row .tick { position:absolute; left:4px; top:22px; margin:0; width:14px; height:14px; accent-color:var(--accent); cursor:pointer; }
+  .row .tick { position:absolute; left:8px; top:22px; margin:0; width:14px; height:14px; accent-color:var(--accent); cursor:pointer; }
   .row.gone { cursor:default; opacity:.55; }
   .row.gone .subj { font-style:italic; }
   .row.off .subj, .row.off .who { text-decoration:line-through; color:var(--faint); }
@@ -234,7 +267,10 @@
 
   /* ---------- reader ---------- */
   #reader .empty { margin:auto; color:var(--faint); text-align:center; font-size:12.5px; padding-top:74px;
-                   background:no-repeat top center/56px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230b9a70' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round' opacity='.55'%3E%3Cpath d='M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z'/%3E%3Cpath d='M22 6l-10 7L2 6'/%3E%3C/svg%3E"); }
+                   position:relative; }
+  #reader .empty::before { content:""; position:absolute; top:0; left:50%; width:56px; height:56px; margin-left:-28px;
+                           background:var(--accent); opacity:.55; -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z'/%3E%3Cpath d='M22 6l-10 7L2 6'/%3E%3C/svg%3E") center/contain no-repeat;
+                           mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z'/%3E%3Cpath d='M22 6l-10 7L2 6'/%3E%3C/svg%3E") center/contain no-repeat; }
   .head { padding:10px 14px 8px 18px; flex:none; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; align-items:center; }
   .head h2 { margin:0; font-size:15px; font-weight:550; letter-spacing:-.01em; line-height:1.3;
              overflow:hidden; text-overflow:ellipsis; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
@@ -277,6 +313,7 @@
   .conv .cr .f { color:var(--text); }
   .conv .cr.cur { background:var(--soft); cursor:default; }
   .conv .cr.cur .f { font-weight:600; }
+  .conv .cr.unread .f, .conv .cr.unread > span:nth-child(3) { font-weight:700; color:var(--text); }
   .conv .cr.unread::before { content:""; position:absolute; left:5px; top:8px; width:5px; height:5px; border-radius:50%; background:var(--accent); }
   .conv .cr .chip { line-height:14px; }
   /* beside the mail text (terminal at the bottom): a column, two short lines per mail, all of them, scrolling */
@@ -329,7 +366,7 @@
   #dstate.saved { color:var(--ok); } #dstate.saved::before { background:var(--ok); }
   #dstate.saving { color:var(--accent); } #dstate.saving::before { background:var(--accent); animation:pulse 1s ease-in-out infinite; }
   #dstate.err { color:var(--bad); } #dstate.err::before { background:var(--bad); }
-  #dstate.dirty { color:var(--muted); } #dstate.dirty::before { background:#e0a100; }
+  #dstate.dirty { color:var(--muted); } #dstate.dirty::before { background:var(--star, #e0a100); }
   .dmain { flex:1; min-height:0; display:flex; flex-direction:column; gap:8px; padding:0 10px 8px; }
   .dedit { flex:0 0 34%; min-height:118px; display:flex; flex-direction:column; gap:8px; }
   .dtext { flex:1; min-height:0; resize:none; line-height:1.5; padding:10px 12px; font-family:inherit; }
@@ -365,7 +402,7 @@
   .apbar .info span:nth-child(even) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .apbar .send { display:inline-flex; align-items:center; gap:7px; color:var(--on-accent); border:0; border-radius:11px; padding:11px 20px;
                  font-weight:650; font-size:13px; cursor:pointer; background:linear-gradient(135deg, var(--fill1), var(--fill2));
-                 box-shadow:0 8px 22px rgba(47,224,166,.18); white-space:nowrap; }
+                 box-shadow:0 8px 22px color-mix(in srgb, var(--fill1) 18%, transparent); white-space:nowrap; }
   .apbar .send:hover { filter:brightness(1.06); }
   .apbar .send:disabled { background:var(--line2); color:var(--faint); box-shadow:none; cursor:not-allowed; filter:none; }
   .apbar .row2 { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 18px; margin-top:8px; }
@@ -417,6 +454,10 @@
   <input id="pick" type="file" multiple hidden>
   <button id="syncnow" class="ibtn" data-icon="sync" title="Download new mail now (read-only)">Sync</button>
   <button id="bell" class="ibtn icon" data-icon="bell" title="Desktop notification on new mail"></button>
+  <select id="palette" title="Color palette" aria-label="Color palette">
+    <option value="a">Mint</option><option value="b">Ink blue</option><option value="c">Graphite</option>
+    <option value="d">Warm paper</option><option value="e">Monochrome</option><option value="f">Amber</option>
+    <option value="g">Terminal</option><option value="h">Plum</option><option value="j">Claude graphite</option></select>
   <button id="theme" class="ibtn icon" title="Theme"></button>
   <button id="claude" class="ibtn primary" data-icon="terminal" title="Claude terminal" hidden>Claude</button>
 </header>
@@ -803,7 +844,7 @@ function rowEl(m, i) {
       el("span", { class: "who" }, "")), el("div", { class: "subj" }, "No longer here (deleted or moved)"), el("div", { class: "snip" }, ""));
   const sent = starView ? /sent/i.test(m.folder) : S.acct !== "*" && S.folder !== "INBOX";
   const ticking = S.folder === SEL && S.selInfo?.kind === "proposal" && S.selInfo.status === "waiting", on = !S.untick.has(mid(m));
-  const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : "")
+  const cls = "row" + (m.key === S.sel && (m.account === S.selAcct || S.acct === "") ? " on" : "") + (isUnread(m) ? " unread" : S.acct !== "" ? " read" : "")
     + (ticking && !on ? " off" : "");
   return el("div", { class: cls, "data-key": m.key, style: `top:${i * ROWH}px`, onclick: () => openMsg(m) },
     ticking ? el("input", { type: "checkbox", class: "tick", title: on ? "Leave this mail out" : "Include this mail",
@@ -1322,7 +1363,7 @@ async function openMsg(item, opts = {}) {  // opts.byClaude: Claude asked to sho
     })));
   rd.append(el("div", { class: "mbody" }, el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox",
     class: !m.html ? "plain" : S.orig.has(imgKey) ? "orig" : "", referrerpolicy: "no-referrer",
-    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}&theme=${S.orig.has(imgKey) ? "light" : theme()}` })));
+    src: `/api/body?a=${enc(a)}&f=${enc(folder)}&k=${enc(key)}&images=${showImg ? 1 : 0}&theme=${S.orig.has(imgKey) ? "light" : theme()}&pal=${palette()}` })));
   showThread(a, folder, key);
 }
 
@@ -1582,7 +1623,18 @@ $("theme").onclick = () => {
   toast({ auto: "Theme: automatic (follows the system)", dark: "Dark mode", light: "Light mode" }[next]);
 };
 darkQuery.addEventListener("change", applyTheme);
-addEventListener("storage", e => { if (e.key === "theme") applyTheme(); });  // other tabs
+/* Color palette, on top of light/dark. An open mail is reloaded in the new colors; the list is redrawn (row height). */
+const palette = () => document.documentElement.dataset.palette || "a";
+function applyPalette() {
+  const p = /^[a-hj]$/.test(localStorage.getItem("palette")) ? localStorage.getItem("palette") : "a";
+  $("palette").value = p;
+  if (palette() === p) return;
+  if (p === "a") delete document.documentElement.dataset.palette; else document.documentElement.dataset.palette = p;
+  document.querySelectorAll(".mbody > iframe:not(.orig)").forEach(f => { f.src = f.src.replace(/pal=\w+/, "pal=" + p); });
+  drawRows();
+}
+$("palette").onchange = () => { localStorage.setItem("palette", $("palette").value); applyPalette(); };
+addEventListener("storage", e => { if (e.key === "theme") applyTheme(); if (e.key === "palette") applyPalette(); });  // other tabs
 function bellState() { $("bell").classList.toggle("off", !(localStorage.getItem("notify") === "1" && window.Notification?.permission === "granted")); }
 $("bell").onclick = async () => {
   if (!("Notification" in window)) return toast("This browser has no notifications");
@@ -1606,7 +1658,7 @@ document.addEventListener("keydown", e => {
 
 addEventListener("beforeunload", e => { if (D?.dirty) { e.preventDefault(); e.returnValue = ""; } });
 localStorage.removeItem("bg");  // the old on/off switch is gone
-buildBg(); dispatchEvent(new Event("resize")); bellState(); applyTheme();
+buildBg(); dispatchEvent(new Event("resize")); bellState(); applyTheme(); applyPalette();
 poll();
 uiLoop();
 setInterval(poll, 5000);

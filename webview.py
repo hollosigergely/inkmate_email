@@ -302,7 +302,21 @@ def cid_signed(q):
     return hmac.compare_digest(want, q.get("t", ""))
 
 
-def render(a, folder, key, dark=False):
+# plain-text mail body per palette of the viewer: light (text, link), dark (background, text, link); web/index.html
+PALETTES = {
+    "a": (("#1f2328", None), ("#151c19", "#dfe8e4", "#5eead4")),
+    "b": (("#111b2b", "#1d4f91"), ("#141b28", "#e3e9f4", "#7fb0ff")),
+    "c": (("#17171c", "#5a3fd1"), ("#18181d", "#e9e9ee", "#a996ff")),
+    "d": (("#2a211a", "#a2481c"), ("#1e1914", "#eee6dc", "#f0a071")),
+    "e": (("#111111", "#000000"), ("#141414", "#e8e8e8", "#ffffff")),
+    "f": (("#2b2208", "#855b00"), ("#1c1910", "#f1e9d2", "#ffc933")),
+    "g": (("#10200f", "#176b1a"), ("#070d07", "#c4f5c4", "#39ff5a")),
+    "j": (("#1c1c1b", "#a94e2c"), ("#2b2b2b", "#e6e6e3", "#e58b68")),
+    "h": (("#2a1522", "#9d2463"), ("#1d131a", "#f2e6ee", "#ff8cc6")),
+}
+
+
+def render(a, folder, key, dark=False, pal="a"):
     """The message body as a standalone HTML document (served sandboxed, scripts off). dark: the viewer's dark mode:
     plain text in dark colors; an HTML mail inverted with its hues kept (white -> dark, black -> light, blue stays
     blue-ish) and its pictures inverted back. The viewer offers "original colors" for a mail that looks wrong so."""
@@ -324,11 +338,15 @@ def render(a, folder, key, dark=False):
                      "{filter:invert(1) hue-rotate(180deg)}</style>")
         return head + doc
     text = URL.sub(lambda x: f'<a href="{x.group(0)}">{x.group(0)}</a>', escape(content(b), quote=False))
+    (ink, link), (back, light_ink, dark_link) = PALETTES.get(pal, PALETTES["a"])
+    font = "ui-monospace,Menlo,Consolas,monospace" if pal == "g" else "system-ui,sans-serif"
     if dark:
-        head += ('<style>:root{color-scheme:dark}body{background:#151c19;margin:8px}'
-                 'a{color:#5eead4}</style>')
+        head += (f'<style>:root{{color-scheme:dark}}body{{background:{back};margin:8px}}'
+                 f'a{{color:{dark_link}}}</style>')
+    elif link:
+        head += f'<style>a{{color:{link}}}</style>'
     return (head + '<pre style="white-space:pre-wrap;word-wrap:break-word;margin:0;'
-            f'font:14px/1.55 system-ui,sans-serif;color:{"#dfe8e4" if dark else "#1f2328"}">' + text + "</pre>")
+            f'font:14px/1.55 {font};color:{light_ink if dark else ink}">' + text + "</pre>")
 
 
 def part_bytes(a, folder, key, i=None, cid=None):
@@ -1183,7 +1201,7 @@ class Handler(BaseHTTPRequestHandler):
                 csp = ("sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
                        f"style-src 'unsafe-inline'{remote}; font-src data:{remote}; "
                        f"img-src {host} data:{remote}")
-                return self.reply(200, render(a, f, k, q.get("theme") == "dark"), "text/html",
+                return self.reply(200, render(a, f, k, q.get("theme") == "dark", q.get("pal", "a")), "text/html",
                                   {"Content-Security-Policy": csp})
             if u.path in ("/api/att", "/api/cid"):
                 part, data = part_bytes(a, f, k, q.get("i"), q.get("c"))
