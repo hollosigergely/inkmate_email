@@ -136,11 +136,63 @@ def settings():
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+_WARNED_FILES = set()  # broken account files already reported in this process
+
+
 def accounts():
+    """The configured accounts. A config file that cannot be read (empty, not JSON, not UTF-8) is skipped with a
+    warning (once), so one broken file does not stop every command. Delete the file to get rid of it."""
     out = {}
     for p in sorted((ROOT / "config" / "accounts").glob("*.json")):
-        out[p.stem] = Account(p.stem, json.loads(p.read_text()))
+        try:
+            d = json.loads(p.read_text())
+            if not isinstance(d, dict):
+                raise ValueError("not a JSON object")
+            out[p.stem] = Account(p.stem, d)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            if p.name not in _WARNED_FILES:
+                _WARNED_FILES.add(p.name)
+                print(f"Skipping broken account file config/accounts/{p.name} ({type(e).__name__}: {e}); "
+                      f"delete it to remove the warning", file=sys.stderr)
     return out
+
+
+def write_atomic(path, data):
+    """Write a file (bytes, or text as UTF-8) in one step: if anything fails (e.g. text that is not valid UTF-8),
+    the old file stays as it was and no empty or half-written file is left."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")  # fails before anything is touched
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def is_text(s):
+    """False for input that was not valid UTF-8 (Python keeps such bytes as surrogates), e.g. half of an accented
+    letter left by a backspace in a terminal that erases byte by byte."""
+    try:
+        s.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+BAD_TEXT = "contains a broken character (not valid UTF-8; e.g. an accented letter half erased with backspace)"
+
+
+def read_line(text=""):
+    """input() with proper line editing on a terminal (readline: backspace removes a whole accented letter)."""
+    if sys.stdin.isatty() and "readline" not in sys.modules:
+        with contextlib.suppress(ImportError):
+            import readline  # noqa: F401  (input() uses it once imported)
+    if getattr(sys.stdin, "errors", None) == "strict":  # bad bytes become surrogates (is_text) under any locale
+        with contextlib.suppress(AttributeError, ValueError):
+            sys.stdin.reconfigure(errors="surrogateescape")
+    return input(text)
 
 
 def get_account(id=None):
@@ -2684,12 +2736,6 @@ def draft_update_args(args):
     return args
 
 
-def write_atomic(path, data):
-    tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
-
-
 def draft_cmd(args):
     if args.update:
         args = draft_update_args(args)
@@ -3655,7 +3701,10 @@ def ask(args, flag, prompt, default=None, required=True, valid=None):
                 return ""
         else:
             while True:
-                val = input(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
+                val = read_line(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
+                if not is_text(val):
+                    print(f"  {BAD_TEXT}; please type it again")
+                    continue
                 val = val or (default if default is not None else "")
                 if val or not required:
                     break
@@ -3669,6 +3718,9 @@ def account_add(args):
     refuse_if_claude_role("account add")
     prov = args.provider
     ni = args.non_interactive
+    for k, v in vars(args).items():
+        if isinstance(v, str) and not is_text(v):
+            sys.exit(f"Invalid --{k.replace('_', '-')}: {BAD_TEXT}")
     print(f"Adding a{'n' if prov == 'outlook' else ''} {prov} account.")
     address = ask(args, "address", "E-mail address", valid=lambda v: re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v))
     id = ask(args, "id", "Short account id (letters, digits, - _; e.g. work)", default=slug(address.split("@")[0], 20),
@@ -3702,32 +3754,46 @@ def account_add(args):
     elif prov == "outlook":
         cfg["folders"] = ["INBOX", "Sent Items"]
     # signature
+    def sig_file(f):
+        try:
+            return Path(f).read_text()
+        except UnicodeDecodeError:
+            sys.exit(f"Signature file {f}: not UTF-8 text")
+        except OSError as e:
+            sys.exit(f"Signature file {f}: {e.strerror}")
+
     sig = args.signature_text
     if args.signature_file:
-        sig = Path(args.signature_file).read_text()
+        sig = sig_file(args.signature_file)
     if sig is None and not ni:
-        f = input("Signature: path to a text file, or empty to type it now (empty line ends; 'none' = no signature): ").strip()
+        while not is_text(f := read_line("Signature: path to a text file, or empty to type it now (empty line ends; "
+                                         "'none' = no signature): ").strip()):
+            print(f"  {BAD_TEXT}; please type it again")
         if f == "none":
             sig = ""
         elif f:
-            sig = Path(f).read_text()
+            sig = sig_file(f)
         else:
             print("Type the signature, finish with an empty line:")
             lines = []
-            while (l := input()) != "":
-                lines.append(l)
+            while (l := read_line()) != "":
+                if is_text(l):
+                    lines.append(l)
+                else:
+                    print(f"  (that line {BAD_TEXT}; it was left out, type it again)")
             sig = "\n".join(lines)
     sig = (sig or "").strip("\n")
     cfg["signature"] = f"signatures/{id}.txt"
     # try the config before writing anything
     Account(id, cfg)
-    acc_dir = ROOT / "config" / "accounts"
-    (ROOT / "config" / "signatures").mkdir(parents=True, exist_ok=True)
-    acc_dir.mkdir(parents=True, exist_ok=True)
-    (ROOT / "config" / "signatures" / f"{id}.txt").write_text(("-- \n" + sig + "\n") if sig else "")
-    (acc_dir / f"{id}.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    sig_text = ("-- \n" + sig + "\n") if sig else ""
+    cfg_text = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    if not (is_text(sig_text) and is_text(cfg_text)):
+        sys.exit(f"Not saved: the input {BAD_TEXT}")
+    write_atomic(ROOT / "config" / "signatures" / f"{id}.txt", sig_text)
+    write_atomic(ROOT / "config" / "accounts" / f"{id}.json", cfg_text)  # last: no account file unless all is saved
     print(f"Account {id!r} saved ({ROOT / 'config'}).")
-    do_login = args.login_now if args.login_now is not None else (False if ni else input("Sign in now? [Y/n] ").strip().lower() in ("", "y", "yes"))
+    do_login = args.login_now if args.login_now is not None else (False if ni else read_line("Sign in now? [Y/n] ").strip().lower() in ("", "y", "yes"))
     if do_login:
         login(argparse.Namespace(acct=id, account=None))
     else:
@@ -3782,7 +3848,7 @@ def account_remove(args):
     acct = get_account(args.id)
     print(f"This removes account {acct.id} ({acct.address}): its config, signature and stored sign-in secret."
           + (" It also DELETES its downloaded mail and attachments (--purge)." if args.purge else " Downloaded mail stays."))
-    if not args.yes and input("Type the account id to confirm: ").strip() != acct.id:
+    if not args.yes and read_line("Type the account id to confirm: ").strip() != acct.id:
         sys.exit("Not confirmed, nothing removed")
     secret_delete(acct)
     (ROOT / "config" / "accounts" / f"{acct.id}.json").unlink(missing_ok=True)
@@ -3790,7 +3856,7 @@ def account_remove(args):
     st = settings()
     if st.get("default_account") == acct.id:
         st.pop("default_account")
-        (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+        write_atomic(ROOT / "config" / "settings.json", json.dumps(st, indent=2) + "\n")
     if args.purge:
         shutil.rmtree(acct.dir, ignore_errors=True)
         shutil.rmtree(ROOT / "attachments" / acct.id, ignore_errors=True)
@@ -3843,7 +3909,7 @@ def account_rename(args):
         st = settings()
         if st.get("default_account") == old:
             st["default_account"] = new
-            (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+            write_atomic(ROOT / "config" / "settings.json", json.dumps(st, indent=2) + "\n")
     finally:
         lock.close()
     print(f"Renamed account {old} -> {new} (config, signature, mail, attachments"
@@ -3855,8 +3921,7 @@ def account_default(args):
     acct = get_account(args.id)
     st = settings()
     st["default_account"] = acct.id
-    (ROOT / "config").mkdir(parents=True, exist_ok=True)
-    (ROOT / "config" / "settings.json").write_text(json.dumps(st, indent=2) + "\n")
+    write_atomic(ROOT / "config" / "settings.json", json.dumps(st, indent=2) + "\n")
     print(f"Default account: {acct.id}")
 
 
@@ -3904,7 +3969,7 @@ def build_parser():
     g.add_argument("--no-login", dest="login_now", action="store_false")
     s = asub.add_parser("list", help="list accounts")
     s.set_defaults(afn=account_list)
-    s = asub.add_parser("remove", help="remove an account's config and local secret")
+    s = asub.add_parser("remove", aliases=["delete"], help="remove an account's config and local secret")
     s.set_defaults(afn=account_remove)
     s.add_argument("id")
     s.add_argument("--yes", action="store_true")
