@@ -17,13 +17,17 @@ export FW_ALLOW_CMD="PYTHONDONTWRITEBYTECODE=1 python3 /app/inkmate.py firewall-
 AU="setpriv --reuid=$HOST_UID --regid=$HOST_GID --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
 # first start: top-level volume dirs -> uid 10001 (root has only CHOWN), then create the subfolders AS uid 10001
 chown "$HOST_UID:$HOST_GID" /data-ro /data-rw /secrets
-$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-ro/config/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd
+$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-ro/config/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd /data-rw/.claude-theme
 # files/ used to live in data-ro (read-only for claude): move old uploads once into data-rw/files (never overwrites)
 if [ -d /data-ro/files ]; then
   $AU sh -c 'cd /data-ro/files && for f in * .[!.]*; do [ -e "$f" ] || continue; [ -e "/data-rw/files/$f" ] || cp -a "$f" /data-rw/files/; done' \
     && $AU rm -rf /data-ro/files && echo "moved files/ to the read-write volume"
 fi
 $AU chmod 700 /secrets /data-rw/.ttyd
+# Claude Code's theme in the terminal pane: the viewer rewrites it in its palette and light/dark mode (POST
+# /api/term-theme); until a browser has done that, a start value in the default palette
+[ -e /data-rw/.claude-theme/inkmate.json ] || $AU sh -c 'printf "%s\n" "$1" > /data-rw/.claude-theme/inkmate.json' sh \
+  '{"name": "Inkmate (follows the viewer)", "base": "dark", "overrides": {"claude": "#34d399"}}'
 fix_owner /secrets /data-ro /data-rw
 exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups --inh-caps=-all --bounding-set=-all \
   --no-new-privs env HOME=/tmp PYTHONDONTWRITEBYTECODE=1 python3 /app/inkmate.py "$@"

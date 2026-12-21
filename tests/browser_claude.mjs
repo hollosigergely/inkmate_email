@@ -1,5 +1,5 @@
 // Browser test of Claude steering the viewer (inkmate ui / propose) with headless Chrome over the DevTools protocol
-// (node >= 22, google-chrome). It never opens the Claude terminal pane.
+// (node >= 22, google-chrome). It opens the Claude terminal pane only to check its colours.
 //   BASE=http://localhost:8061 LOGIN=$BASE/login?code=... CLAUDE='inkmate' node tests/browser_claude.mjs
 // CLAUDE: the command that runs inkmate where Claude runs (e.g. `docker compose exec -T -u 10001 claude inkmate`).
 // Needs an account whose INBOX holds at least 4 mails, at least one of them unread. The test moves ONE of them to
@@ -154,6 +154,45 @@ try {
   ok(await ev(`document.getElementById("sort").value === "starred" && localStorage.getItem("sort") === "starred"`), "the choice survives a reload");
   await pick("newest");
   await shot("sort-menu.png");
+
+  console.log("== the Claude terminal follows the palette and light/dark mode");
+  const pal = (p, t) => ev(`(() => { localStorage.setItem("theme", ${JSON.stringify(t)}); applyTheme();
+    $("palette").value = ${JSON.stringify(p)}; $("palette").dispatchEvent(new Event("change")); })()`);
+  const stored = (base, accent) => `fetch("/api/term-theme").then(r => r.json()).then(t => t.base === "${base}" && t.overrides.claude === "${accent}")`;
+  await pal("h", "light");
+  await until(stored("light", "#9d2463"), "Claude Code's theme: light, the Plum accent");
+  await pal("h", "dark");
+  await until(stored("dark", "#ff8cc6"), "Claude Code's theme: dark, the Plum accent");
+  ok(true, "the theme file follows palette and light/dark");
+  // every palette, both modes: text and the fixed ANSI colours readable on the terminal background
+  const worst = await ev(`(() => {
+    const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+      .reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
+    const cr = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+    const out = [], keep = [localStorage.getItem("theme"), localStorage.getItem("palette")];
+    for (const p of [...document.querySelectorAll("#palette option")].map(o => o.value)) for (const t of ["light", "dark"]) {
+      localStorage.setItem("theme", t); applyTheme(); localStorage.setItem("palette", p); applyPalette();
+      const x = xtermTheme(termColors());
+      out.push([p + "/" + t + " text", cr(x.foreground, x.background)]);
+      for (const k of ["red", "green", "yellow", "magenta", "cyan"]) out.push([p + "/" + t + " " + k, cr(x[k], x.background)]);
+    }
+    localStorage.setItem("theme", keep[0] || "auto"); applyTheme(); localStorage.setItem("palette", keep[1] || "a"); applyPalette();
+    return out.sort((a, b) => a[1] - b[1]).slice(0, 3);
+  })()`);
+  ok(worst[0][1] >= 3, `terminal colours readable in every palette (lowest contrast ${worst.map(([k, v]) => k + " " + v.toFixed(1)).join(", ")})`);
+  // the open terminal changes colour at once (ttyd's window.term in the same-origin iframe), and keeps it on reconnect
+  await ev(`setTerm(true)`);
+  const tw = `document.querySelector("#term iframe")?.contentWindow`;
+  await until(`!!${tw}?.term?.options`, "the terminal (ttyd) is loaded", 20000);
+  const live = `${tw}.term.options.theme.background === termColors().bg && ${tw}.term.options.theme.blue === termColors().accent`;
+  await pal("g", "dark");
+  await until(live, "terminal: Terminal palette, dark");
+  ok(await ev(`new URLSearchParams(${tw}.location.search).get("theme").includes(termColors().bg)`), "its URL carries the colours (for a reconnect)");
+  await sleep(800); await shot("term-terminal-dark.png");
+  await pal("h", "light");
+  await until(live, "terminal: Plum palette, light");
+  await sleep(800); await shot("term-plum-light.png");
+  await ev(`setTerm(false)`);
 } catch (e) {
   console.log("  FAIL  exception: " + e.message); fails++;
 } finally {
