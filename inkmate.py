@@ -2585,6 +2585,24 @@ def _inline_marks(s, color):
     return "".join(out)
 
 
+def linkify_html(plain):
+    """The plain text of a mail as a minimal HTML part (no styling): same text, line breaks kept, bare http(s) URLs
+    as links. Added next to the text/plain part of a plain draft that contains a link. Everything is escaped."""
+    lines = []
+    for line in plain.replace("\r\n", "\n").rstrip("\n").split("\n"):
+        parts, pos = [], 0
+        for m in _URL_RE.finditer(line):
+            url, trail = m.group(0), ""
+            while url and url[-1] in ".,;:!?)]}":
+                url, trail = url[:-1], url[-1] + trail
+            parts += [escape(line[pos:m.start()], quote=False), f'<a href="{escape(url)}">{escape(url, quote=False)}</a>',
+                      escape(trail, quote=False)]
+            pos = m.end()
+        parts.append(escape(line[pos:], quote=False))
+        lines.append("".join(parts))
+    return '<div dir="ltr" style="white-space:pre-wrap">' + "<br>".join(lines) + "</div>\n"
+
+
 def marks_to_html(text, color="#1d4f91"):
     """The body field of the viewer -> HTML fragment for the house-style card. Plain text with: blank line = new
     paragraph, **bold**, lines starting with "- " = bullet list, bare http(s) URLs = links. Everything else
@@ -2777,6 +2795,8 @@ def draft_cmd(args):
     if html_frag is not None:  # plain text only unless HTML was asked for ("" = the card with an empty body)
         html_doc = html_card(args.title or subject, html_frag, sig, quote_html)
         msg.add_alternative(html_doc, subtype="html")
+    elif _URL_RE.search(text):  # plain draft whose body has a link (not just the signature's): a minimal HTML alternative (like Gmail) so the link is clickable
+        msg.add_alternative(linkify_html(plain), subtype="html")
     names = set()
     for name, ctype, data in attach_parts:
         mt, _, st = ctype.partition("/")

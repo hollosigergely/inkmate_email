@@ -91,7 +91,7 @@ docker compose up -d claude
 - **Delete** (next to the save state) removes a draft after asking. If Claude changed it after you opened it, you are asked
   again; it never sends.
 - Drafts are plain text by default, including those made by the Reply / Reply all / Forward buttons on a mail; ask Claude
-  for HTML when you want a styled mail. A draft keeps its format when you edit it.
+  for HTML when you want a styled mail. A plain draft with a link also carries a minimal unstyled HTML part, so the link is clickable for the recipient. A draft keeps its format when you edit it.
 - The body field is plain text. In a draft with HTML: blank line = new paragraph, `**bold**`, lines starting with `- ` =
   bullet list, bare http(s) URLs = links; anything else, including HTML you type, is escaped. inkmate rebuilds the
   house-style HTML card, the signature and the quoted original from it. **A hand edit of a draft whose HTML Claude wrote

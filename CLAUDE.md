@@ -127,7 +127,9 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   shared files, no localhost assumptions), every call is authenticated (also on localhost), large data is paged.
 - **Write drafts with `inkmate draft`, never hand-written MIME.** It sets To, Subject, `In-Reply-To`, `References`,
   From (the replied-to mail's account, or `--account`), and the account's signature. Then run `check` and show me the summary.
-- **Drafts are plain text by default** (`--text`). Make HTML only when I ask for a styled mail: pass `--html`/`--html-file`
+- **Drafts are plain text by default** (`--text`): no styling, no images. Only if the text contains a link (`http(s)://`),
+  `draft` adds a minimal unstyled HTML alternative (same text, URLs as `<a>` links, like Gmail does), so the link is
+  clickable in every mail client; the `text/plain` part stays as written. Make a styled HTML mail only when I ask for it: pass `--html`/`--html-file`
   (a body fragment); `draft` wraps it in the house style (blue `#1d4f91`
   header bar, white card, signature under a blue line with 📧 and 🌐 links) as multipart plain + HTML, both with the
   signature, inline styles, table layout, no images or external files. `<name>.preview.html` is saved next to the draft

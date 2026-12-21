@@ -217,6 +217,17 @@ class T(unittest.TestCase):
         self.draft("--reply", "beta", "INBOX", "1", "--text", "hi", "--name", "r2")
         self.assertIn("beta@example.test", str(self.parse("r2")["From"]))
 
+    def test_plain_draft_with_link_gets_minimal_html(self):
+        self.draft("--to", "x@example.org", "--subject", "L", "--text", "Look: https://gmail.com/a?x=1&y=2.\nBye", "--name", "lk1")
+        m = self.parse("lk1")
+        self.assertEqual(m.get_content_type(), "multipart/alternative")
+        self.assertIn("https://gmail.com/a?x=1&y=2.\r\nBye", m.get_body(("plain",)).get_content())
+        h = m.get_body(("html",)).get_content()
+        self.assertIn('<a href="https://gmail.com/a?x=1&amp;y=2">', h)
+        self.assertNotIn("<table", h)  # minimal: no house style
+        self.draft("--to", "x@example.org", "--subject", "N", "--text", "No link here", "--name", "lk2")
+        self.assertEqual(self.parse("lk2").get_content_type(), "text/plain")
+
     def test_update_draft_in_place(self):
         run("attachments", "alpha INBOX #2")
         att = next((R / "attachments").rglob("evil.txt")).relative_to(R)
