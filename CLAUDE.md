@@ -80,7 +80,7 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   updates opens by itself. `ui show` lists the mails Claude picked ("intelligent search"); `ui search` without
   `--account` shows all hits as such a list. While I type, edit a draft or have a dialog open, a **Show** toast waits.
   Requests are files in `ui/` (data-rw); the viewer server checks them and hands them over by long poll (`/api/ui`).
-  What I look at is written to `state/view.json`.
+  What I look at is written to `state/view.json` (with the list's sort: `newest`, `oldest`, `unread`, `starred`, `name`).
 - `propose delete|star|unstar|read|unread REFS --reason R`, `propose list`, `propose withdraw ID`: **Claude proposes,
   I approve.** A proposal shows under "Claude" in the viewer with Claude's reason; I can untick mails, then **Approve…**
   or **Decline**. Only my Approve in the viewer carries it out (`/api/proposal/approve` with the SHA-256 of the version
@@ -109,7 +109,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   (`PATCH`) or withdraw (`DELETE`) its own waiting drafts, each only from the version it last saw (`base_sha256`, so my
   hand edits are never overwritten unseen); never send, read mail or open the viewer; `--accounts` limits the sending accounts; 30 drafts per hour. My command:
   Claude never runs `agent add` (it prints a secret). Example skill for other agents: `docs/skills/inkmate-draft/`.
-- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
+- `serve [--port 8025]`: the web viewer (accounts + "All inboxes", a sort menu above the list (Newest / Oldest / Unread /
+  Starred first, From A–Z; one choice for all folders, kept in the browser), Drafts: editable From (account)/To/Cc/Bcc/Subject/body/attachments with
   autosave, address suggestions from the downloaded mail in To/Cc/Bcc, rendered preview, **Delete** (asks first) and an
   approval bar with **Approve & send**; **New mail**, Reply / Reply all / Forward / **Delete** (asks first, Del key) on a
   mail, upload, Claude terminal pane). A draft's **Attach file…** button (or dropping files on an open draft) attaches

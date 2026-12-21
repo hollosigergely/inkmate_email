@@ -289,7 +289,8 @@ inkmate ui show --refs-file /tmp/hits --title "Unpaid invoices since January"
 Requests and selections are files in `ui/` (`request.json`, `selections/<id>.json`; the Claude container can write
 there). The viewer server takes nothing from them unchecked: known fields only, accounts and folders that exist, the
 list rows are read from the folder indexes (the file names only account, folder and Maildir key). The 20 newest
-selections are kept. What the viewer shows (folder, search, or selection) is written to `state/view.json` for Claude.
+selections are kept. What the viewer shows (folder, search, or selection) is written to `state/view.json` for Claude, for a folder with the
+list's sort (`newest`, `oldest`, `unread`, `starred` or `name`, from the menu above the list).
 
 ### `propose delete|star|unstar|read|unread REFS --reason R [--title T]`
 

@@ -14,7 +14,7 @@ review every draft and send it yourself with **Approve & send**.
   ignore accents (`kovacs` finds Kovács); `"exact phrase"`, `-word`, `a OR b`, `from:` `to:` `cc:` `subject:` `body:`,
   `after:2025-01` `before:2025-03-15`, `is:unread` `is:starred`.
 - **Web viewer**: all accounts and "All inboxes", new mail within seconds (IMAP IDLE push), conversations across
-  folders and accounts, stars, **New mail**, Reply / Reply all / Forward / **Delete**, PDF and image attachments in a
+  folders and accounts, stars, sorting (newest / oldest / unread / starred first, sender A–Z), **New mail**, Reply / Reply all / Forward / **Delete**, PDF and image attachments in a
   new tab, file upload.
 - **Claude as assistant**: Claude Code in a terminal beside the viewer reads and searches your mail and writes reply
   drafts with attachments, plain text or in a styled house layout.
