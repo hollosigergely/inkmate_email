@@ -136,12 +136,12 @@ def settings():
     return json.loads(p.read_text()) if p.exists() else {}
 
 
-BROKEN_ACCOUNTS = {}  # id -> why its config file could not be read (filled by accounts())
+_WARNED_FILES = set()  # broken account files already reported in this process
 
 
 def accounts():
     """The configured accounts. A config file that cannot be read (empty, not JSON, not UTF-8) is skipped with a
-    warning, so one broken file does not stop every command; `account remove ID` deletes it."""
+    warning (once), so one broken file does not stop every command. Delete the file to get rid of it."""
     out = {}
     for p in sorted((ROOT / "config" / "accounts").glob("*.json")):
         try:
@@ -150,10 +150,10 @@ def accounts():
                 raise ValueError("not a JSON object")
             out[p.stem] = Account(p.stem, d)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            if p.stem not in BROKEN_ACCOUNTS:
+            if p.name not in _WARNED_FILES:
+                _WARNED_FILES.add(p.name)
                 print(f"Skipping broken account file config/accounts/{p.name} ({type(e).__name__}: {e}); "
-                      f"remove it with: inkmate account remove {p.stem}", file=sys.stderr)
-            BROKEN_ACCOUNTS[p.stem] = f"{type(e).__name__}: {e}"
+                      f"delete it to remove the warning", file=sys.stderr)
     return out
 
 
@@ -3708,9 +3708,6 @@ def account_add(args):
     clash = next((a for a in accounts() if a.lower() == id.lower()), None)
     if clash:
         sys.exit(f"Account {clash!r} already exists (ids differing only in case count as the same)")
-    broken = next((b for b in BROKEN_ACCOUNTS if b.lower() == id.lower()), None)
-    if broken:
-        sys.exit(f"config/accounts/{broken}.json exists but is broken; remove it first: inkmate account remove {broken}")
     cfg = {"provider": prov, "address": address, "name": ask(args, "display_name", "Display name (shown in From)", default="", required=False)}
     if prov == "outlook":
         print("Outlook / Microsoft 365 needs YOUR OWN app registration (Entra admin center > App registrations: public client,\n"
@@ -3828,13 +3825,7 @@ def account_sent_copy(args):
 
 def account_remove(args):
     refuse_if_claude_role("account remove")
-    accs = accounts()
-    broken = next((b for b in BROKEN_ACCOUNTS if b.lower() == args.id.lower()), None)
-    if broken and not any(a.lower() == args.id.lower() for a in accs):  # a config file that cannot be read
-        acct = argparse.Namespace(id=broken, address="broken config file", signature_file=f"signatures/{broken}.txt",
-                                  dir=MAILDIR / broken)
-    else:
-        acct = get_account(args.id)
+    acct = get_account(args.id)
     print(f"This removes account {acct.id} ({acct.address}): its config, signature and stored sign-in secret."
           + (" It also DELETES its downloaded mail and attachments (--purge)." if args.purge else " Downloaded mail stays."))
     if not args.yes and read_line("Type the account id to confirm: ").strip() != acct.id:
@@ -3863,10 +3854,9 @@ def account_rename(args):
         sys.exit(f"Bad account id {new!r} (letters, digits, - _; up to 31)")
     if new == acct.id:
         sys.exit(f"The account is already called {new}")
-    clash = next((a for a in [*accounts(), *BROKEN_ACCOUNTS] if a.lower() == new.lower() and a != acct.id), None)
+    clash = next((a for a in accounts() if a.lower() == new.lower() and a != acct.id), None)
     if clash:
-        sys.exit(f"Account {clash!r} already exists" + (f" (its config file is broken; remove it with: inkmate account remove "
-                                                        f"{clash})" if clash in BROKEN_ACCOUNTS else ""))
+        sys.exit(f"Account {clash!r} already exists")
     old = acct.id
     ensure_dirs()
     lock = open(MAILDIR / ".sync.lock", "w")

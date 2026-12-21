@@ -108,7 +108,7 @@ Removes the account's config, signature and stored sign-in. It asks you to type 
 stays unless `--purge`, which also deletes the mail and the unpacked attachments.
 
 An account config file that cannot be read (empty, not JSON, not UTF-8) does not stop the other commands: it is
-skipped with a warning naming the file, and `account remove ID` deletes it. Config files are written in one step, so a
+skipped with a warning naming the file (delete the file to remove the warning). Config files are written in one step, so a
 failed `account add` leaves no half-written file. Text typed at the prompts must be valid UTF-8: a line with a broken
 character (e.g. an accented letter half erased with backspace in a terminal) is asked again; such a flag value is refused.
 
