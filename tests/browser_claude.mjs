@@ -77,6 +77,14 @@ try {
   await ev(`document.querySelector(".banner.claude button").click()`);
   await until(`fetch("/api/list?a=${encodeURIComponent(acct)}&f=INBOX").then(r => r.json()).then(l => !l.find(m => m.key === ${JSON.stringify(unread.key)}).unread)`, "Mark read marks it read");
 
+  console.log("== what is open, as Claude's hook reports it");
+  const openNow = () => claude("current").trim();
+  ok(openNow().startsWith(`Open in the Inkmate viewer now: mail "${acct} INBOX #`), "the open mail is named");
+  await ev(`openFolder("", "Drafts")`);
+  await sleep(800);
+  ok(openNow().endsWith("no mail or draft"), "cleared after switching folder");
+  await ev(`openFolder(${JSON.stringify(acct)}, "INBOX")`);
+
   console.log("== Claude shows the mails it picked");
   const [a, b] = list.slice(0, 2);
   claude("ui", "show", ref(a), ref(b), "--title", "Two picked by Claude");

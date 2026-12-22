@@ -19,13 +19,14 @@
 ## Accounts (multi-account, none built in)
 - Accounts are added from the command line only: `inkmate account add outlook|gmail|imap` (prompts, or flags with
   `--non-interactive`), then `inkmate login ID`. `account list|remove|rename|default|sent-copy` manage them (ids: letters, digits, - _; matched in any case). Config is one JSON file per
-  account in `<data>/config/accounts/`, the signature in `<data>/config/signatures/<id>.txt`, an optional default in
+  account in `<data>/config/accounts/`, the signature in `<data>/signatures/<id>.txt`, an optional default in
   `settings.json` (default = the only account, otherwise `--account ID` is required). No secrets in config.
 - Outlook / Microsoft 365 needs my own app registration: tenant (`organizations` or `common`) and a client ID, both asked
   for; no client ID is shipped. Gmail uses an app password; `imap` is any IMAP/SMTP server with a password.
 - Inkmate runs only as its Docker stack (no host mode). `<data>` (`/app/data` in the containers) is the `inkmate-data-ro` volume
-  (mail rw, Claude read-only: Claude sees accounts and signatures but cannot change them) and the `inkmate-data-rw`
-  volume (drafts, attachments, `files/`: both rw). **Claude may create and edit files in `files/`** (e.g. a document
+  (mail rw, Claude read-only: Claude sees accounts but cannot change them) and the `inkmate-data-rw`
+  volume (drafts, attachments, `files/`, `signatures/`: both rw). **Claude may change a signature** (`inkmate account signature ID`) when I ask; the mail
+  container never follows a link in `signatures/`. **Claude may create and edit files in `files/`** (e.g. a document
   to attach) when I ask, but never deletes or overwrites my files unless I ask. `files/` can be a folder of my own
   (`docker-compose.files.yml`, see README). Adding an account needs no
   image rebuild; the mail container's firewall picks up the new hosts within about 20 seconds.
@@ -44,7 +45,7 @@
 
 ## Tool: [inkmate.py](inkmate.py) (`inkmate ...` in the containers; from the host: `docker compose exec mail inkmate ...`)
 Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
-- `account add|list|remove|rename|default|sent-copy`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
+- `account add|list|remove|rename|default|sent-copy|signature`, `login [ID]`: accounts and sign-in. `account rename OLD NEW` moves the config,
   signature, mail, attachments and sign-in (then `docker compose restart mail`).
 - `sync [ID] [--days N]`: downloads new mail (`BODY.PEEK`, folders opened read-only) and takes the server's read/unread
   state and stars over. The viewer runs it every 10 minutes, and for one account as soon as its push connection (IMAP
@@ -80,6 +81,8 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   updates opens by itself. `ui show` lists the mails Claude picked ("intelligent search"); `ui search` without
   `--account` shows all hits as such a list. While I type, edit a draft or have a dialog open, a **Show** toast waits.
   Requests are files in `ui/` (data-rw); the viewer server checks them and hands them over by long poll (`/api/ui`).
+  The open mail or draft is in `state/current.json` (removed when nothing is open); in the claude container
+  `inkmate current` prints it, and a `UserPromptSubmit` hook adds that line to each message.
   What I look at is written to `state/view.json` (with the list's sort: `newest`, `oldest`, `unread`, `starred`, `name`).
 - `propose delete|star|unstar|read|unread REFS --reason R`, `propose list`, `propose withdraw ID`: **Claude proposes,
   I approve.** A proposal shows under "Claude" in the viewer with Claude's reason; I can untick mails, then **Approve…**

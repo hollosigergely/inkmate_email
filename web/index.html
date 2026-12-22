@@ -844,7 +844,10 @@ async function checkStale() {  // an open draft that changed on disk (Claude ran
 }
 
 /* ---------- list ---------- */
-const emptyReader = text => $("reader").replaceChildren(el("div", { class: "empty" }, text));
+function emptyReader(text) {
+  $("reader").replaceChildren(el("div", { class: "empty" }, text));
+  post("/api/current", {}).catch(() => {});  // nothing is open: Claude must not take the last one for "this"
+}
 async function loadList() {
   const { acct, folder } = S;
   if (folder === "Files") { S.list = []; renderFiles(); return; }

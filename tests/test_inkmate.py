@@ -29,7 +29,7 @@ class _SignedIn(urllib.request.BaseHandler):
 urllib.request.install_opener(urllib.request.build_opener(_SignedIn()))
 
 R = Path(TMP)
-for d in ("config/accounts", "config/signatures", "drafts", "sent", "files", "attachments", "state"):
+for d in ("config/accounts", "signatures", "drafts", "sent", "files", "attachments", "state"):
     (R / d).mkdir(parents=True)
 (R / "config/settings.json").write_text('{"default_account":"alpha"}')
 for i, (prov, extra) in enumerate((("imap", {"imap_host": "i.test", "smtp_host": "s.test"}), ("gmail", {}))):
@@ -38,7 +38,7 @@ for i, (prov, extra) in enumerate((("imap", {"imap_host": "i.test", "smtp_host":
         "provider": prov, "address": f"{n}@example.test", "name": n.title(),
         "folders": ["INBOX", "Sent Items"] if i == 0 else ["INBOX", "[Gmail]/Sent Mail"],
         "sent_copy": False, **extra}))  # off here (default on for imap) so the tests' sends never reach for a server (test_sent_copy)
-    (R / f"config/signatures/{n}.txt").write_text(f"-- \n{n.title()} Tester\n{n}@example.test\nhttps://{n}.example.test\n")
+    (R / f"signatures/{n}.txt").write_text(f"-- \n{n.title()} Tester\n{n}@example.test\nhttps://{n}.example.test\n")
 
 
 def add(acct, subj, frm, atts=(), n=1):
@@ -117,7 +117,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = json.loads((self.root / "config/accounts/work.json").read_text())
         self.assertEqual((cfg["provider"], cfg["tenant"], cfg["client_id"]), ("outlook", "common", self.GUID))
-        self.assertEqual((self.root / "config/signatures/work.txt").read_text(), "-- \nAnn\nOrg\n")
+        self.assertEqual((self.root / "signatures/work.txt").read_text(), "-- \nAnn\nOrg\n")
         self.assertIn("work (default)", run_in(self.root, "account", "list").stdout)
 
     def test_imap_default_rules_login_and_remove(self):
@@ -160,12 +160,12 @@ class AccountTests(unittest.TestCase):
         self.assertNotEqual(run_in(self.root, "account", "rename", "tmit", "bad id").returncode, 0)
         r = run_in(self.root, "account", "rename", "tmit", "TMIT")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for gone in ("config/accounts/tmit.json", "config/signatures/tmit.txt", "Maildir/tmit", "attachments/tmit",
+        for gone in ("config/accounts/tmit.json", "signatures/tmit.txt", "Maildir/tmit", "attachments/tmit",
                      "secrets/tmit.secret"):
             self.assertFalse((self.root / gone).exists(), gone)
         for there in ("config/accounts/TMIT.json", "Maildir/TMIT/.state.json", "attachments/TMIT/INBOX"):
             self.assertTrue((self.root / there).exists(), there)
-        self.assertEqual((self.root / "config/signatures/TMIT.txt").read_text(), "-- \nSig tmit\n")
+        self.assertEqual((self.root / "signatures/TMIT.txt").read_text(), "-- \nSig tmit\n")
         self.assertEqual((self.root / "secrets/TMIT.secret").stat().st_mode, sec_mode)
         self.assertEqual(json.loads((self.root / "config/settings.json").read_text())["default_account"], "TMIT")
         self.assertIn("1 in TMIT INBOX", run_in(self.root, "list").stdout)
@@ -182,7 +182,7 @@ class AccountTests(unittest.TestCase):
                                "--id", i, "--imap-host", "i.test", "--smtp-host", "s.test", "--no-login")
         self.assertEqual(add("good").returncode, 0)
         (self.root / "config/accounts/bad.json").write_text("")
-        (self.root / "config/signatures/bad.txt").write_text("")
+        (self.root / "signatures/bad.txt").write_text("")
         r = run_in(self.root, "account", "list")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("good", r.stdout)
@@ -200,19 +200,19 @@ class AccountTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(b"display-name", r.stderr)
         self.assertNotIn(b"Traceback", r.stderr)
-        self.assertFalse((self.root / "config/accounts/f.json").exists() or (self.root / "config/signatures/f.txt").exists())
+        self.assertFalse((self.root / "config/accounts/f.json").exists() or (self.root / "signatures/f.txt").exists())
         # interactive: the broken line is asked again, then the name is saved as typed
         answers = [b"f@example.test", b"", b"Attila Frank\xc3\xc3\xb3", "Attila Frankó".encode(), b"i.test", b"", b"", b"s.test",
                    b"", b"", b"", b"", b"", b"Frank\xc3\xb3 \xc3 Attila", "Frankó Attila".encode(), b"", b"n"]
         for lang in ("C.UTF-8", "en_US.UTF-8"):
-            for p in (self.root / "config/accounts/f.json", self.root / "config/signatures/f.txt"):
+            for p in (self.root / "config/accounts/f.json", self.root / "signatures/f.txt"):
                 p.unlink(missing_ok=True)
             r = subprocess.run(base, input=b"\n".join(answers) + b"\n", capture_output=True, env={**env, "LC_ALL": lang})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(b"please type it again", r.stdout)
             cfg = json.loads((self.root / "config/accounts/f.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["name"], "Attila Frankó")
-            self.assertEqual((self.root / "config/signatures/f.txt").read_text(encoding="utf-8"), "-- \nFrankó Attila\n")
+            self.assertEqual((self.root / "signatures/f.txt").read_text(encoding="utf-8"), "-- \nFrankó Attila\n")
         self.assertIn("f (default): f@example.test", run_in(self.root, "account", "list").stdout)
 
     def test_firewall_hosts_follow_accounts(self):
@@ -254,6 +254,68 @@ class T(unittest.TestCase):
         self.assertEqual(len(list(self.parse("f1").iter_attachments())), 3)
         self.draft("--reply", "beta", "INBOX", "1", "--text", "hi", "--name", "r2")
         self.assertIn("beta@example.test", str(self.parse("r2")["From"]))
+
+    def test_signature_edit_and_links(self):  # signatures/ is Claude-writable: edits count, links are never followed
+        sig, secret = R / "signatures/alpha.txt", R / "secret.txt"
+        orig = sig.read_text()
+        secret.write_text("hunter2\n")
+        try:
+            self.draft("--to", "x@example.org", "--subject", "S", "--text", "hi", "--name", "sg1")
+            sig.write_text("-- \nNew Me")
+            self.draft("--update", "drafts/sg1.eml")
+            self.assertIn("New Me", self.parse("sg1").get_content())
+            sig.unlink()
+            sig.symlink_to(secret)
+            r = run("draft", "--to", "x@example.org", "--subject", "S", "--text", "hi", "--name", "sg2")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("hunter2", r.stdout + r.stderr)
+            (R / "signatures").rename(R / "sig.bak")  # the whole folder swapped for a link
+            (R / "other").mkdir()
+            (R / "other/alpha.txt").write_text("hunter2\n")
+            (R / "sig.bak2").symlink_to(R / "other")
+            (R / "signatures").symlink_to(R / "sig.bak2")  # like the image's link, pointing at a link
+            r = run("draft", "--to", "x@example.org", "--subject", "S", "--text", "hi", "--name", "sg3")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse((R / "drafts/sg3.eml").exists())
+        finally:
+            if (R / "sig.bak").exists():
+                (R / "signatures").unlink()
+                (R / "sig.bak2").unlink()
+                (R / "sig.bak").rename(R / "signatures")
+            sig.unlink(missing_ok=True)
+            sig.write_text(orig)
+
+    def test_signature_command(self):
+        sig = R / "signatures/alpha.txt"
+        orig, config = sig.read_text(), (R / "config/accounts/alpha.json").read_bytes()
+        try:
+            self.assertEqual(run("account", "signature", "alpha").stdout, orig)
+            r = run("account", "signature", "ALPHA", "--text", "Ann\nOrg")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(sig.read_text(), "-- \nAnn\nOrg\n")
+            run("account", "signature", "alpha", "--text", "-- \nBo")
+            self.assertEqual(sig.read_text(), "-- \nBo\n")
+            run("account", "signature", "alpha", "--text", "")
+            self.assertEqual(sig.read_text(), "")
+            self.assertNotEqual(run("account", "signature", "nobody", "--text", "x").returncode, 0)
+            self.assertEqual((R / "config/accounts/alpha.json").read_bytes(), config)
+        finally:
+            sig.write_text(orig)
+
+    def test_current(self):
+        cur = R / "state/current.json"
+        cur.unlink(missing_ok=True)
+        self.assertEqual(run("current").stdout.strip(), "Open in the Inkmate viewer now: no mail or draft")
+        webview.write_current("alpha", "INBOX", "")  # nothing open: no error without a file
+        self.draft("--to", "x@example.org", "--subject", "Secret subject", "--text", "hi", "--name", "cur1")
+        webview.write_current("", "Drafts", "cur1.eml")
+        self.assertEqual(run("current").stdout.strip(), "Open in the Inkmate viewer now: draft drafts/cur1.eml")
+        key = inkmate.Folder(inkmate.get_account("alpha"), "INBOX").at(2)["key"]
+        webview.write_current("alpha", "INBOX", key)
+        out = run("current").stdout
+        self.assertEqual(out.strip(), 'Open in the Inkmate viewer now: mail "alpha INBOX #2"')
+        webview.write_current("alpha", "INBOX", "")
+        self.assertFalse(cur.exists())
 
     def test_plain_draft_with_link_gets_minimal_html(self):
         self.draft("--to", "x@example.org", "--subject", "L", "--text", "Look: https://gmail.com/a?x=1&y=2.\nBye", "--name", "lk1")

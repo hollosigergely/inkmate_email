@@ -57,7 +57,7 @@ is an error, not a prompt).
 | `--smtp-host`, `--smtp-port` (587), `--smtp-security` (`starttls`, or `ssl`) | `imap` only |
 | `--login-name` | `imap` only: the server login if it differs from the address |
 | `--folders` | folders to download, comma separated |
-| `--signature-text`, `--signature-file` | the account's signature (saved as `config/signatures/<id>.txt`) |
+| `--signature-text`, `--signature-file` | the account's signature (saved as `signatures/<id>.txt`; change it later with `inkmate account signature`) |
 | `--login` / `--no-login` | sign in right away, or later with `inkmate login` |
 
 Defaults per provider:
@@ -94,6 +94,16 @@ twice), turn it `off` for that account. Refused in the Claude container.
 ### `account default ID`
 
 Makes ID the default account (stored in `config/settings.json`).
+
+### `account signature ID [--text T | --file F]`
+
+Shows the account's signature, or sets it (`--file -` reads standard input, `--text ''` removes it). The `-- ` line is
+added. It writes `signatures/<id>.txt` only, so Claude can run it too. A waiting draft gets the new signature when it
+is next rebuilt (`draft --update`).
+
+```sh
+docker compose exec -T mail inkmate account signature work --file - < sig.txt
+```
 
 ### `account rename OLD NEW`
 

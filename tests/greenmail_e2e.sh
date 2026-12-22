@@ -44,6 +44,8 @@ printf 'secret\n' | $DC exec -T mail inkmate account add imap --non-interactive 
   --signature-text "$(printf 'Teszt Elek\nTest Org\ntest@example.test\nhttps://example.test')" --login 2>&1 | grep -v -i warning | tail -2
 check "test is the ONLY account in the stack" sh -c "[ \"\$($DC exec -T mail inkmate account list | wc -l)\" = 1 ]"
 check "claude sees the account and signature (read-only config)" sh -c "$DC exec -T -u 10001 claude inkmate account list | grep -q '^test '"
+check "claude can edit a signature, mail reads it" sh -c "$DC exec -T -u 10001 claude sh -c 'cd /app/data/signatures && cp test.txt /tmp/s && echo Extra-line >> test.txt' && $DC exec -T mail grep -q Extra-line /app/data/signatures/test.txt && $DC exec -T -u 10001 claude sh -c 'cp /tmp/s /app/data/signatures/test.txt'"
+check "claude's hook command names what is open" sh -c "$DC exec -T -u 10001 claude inkmate current | grep -q 'Open in the Inkmate viewer now:'"
 check "claude cannot change accounts" sh -c "! $DC exec -T -u 10001 claude sh -c 'touch /app/data/config/accounts/x'"
 echo "  waiting for the mail firewall to pick up the new account's host (automatic refresh, no restart)"
 for i in $(seq 1 30); do

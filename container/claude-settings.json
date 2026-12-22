@@ -2,6 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(inkmate account list:*)",
+      "Bash(inkmate account signature:*)",
+      "Bash(inkmate current:*)",
       "Bash(inkmate list:*)",
       "Bash(inkmate show:*)",
       "Bash(inkmate search:*)",
@@ -25,6 +27,11 @@
       "Bash(inkmate account add:*)",
       "Bash(inkmate account remove:*)",
       "Bash(inkmate account rename:*)"
+    ]
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "inkmate current", "timeout": 10 } ] }
     ]
   }
 }

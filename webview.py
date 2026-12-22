@@ -657,7 +657,10 @@ def write_view(a, folder, q, sel, sort="newest"):
 
 
 def write_current(a, folder, key):
-    """state/current.json: the mail open in the viewer, so "reply to this one" works."""
+    """state/current.json: the mail open in the viewer, so "reply to this one" works. No key: nothing is open."""
+    if not key:
+        (ROOT / "state" / "current.json").unlink(missing_ok=True)
+        return {}
     if folder == DRAFTS:
         cur = {"kind": "draft", "draft": f"drafts/{key}"}
         path, _ = find(a, folder, key)

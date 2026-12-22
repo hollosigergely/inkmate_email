@@ -25,7 +25,7 @@ Data (mail, drafts, config) lives in $INKMATE_ROOT (/app/data in the containers)
 mode 600, in $INKMATE_SECRETS_DIR (/secrets, only in the mail container); they are never printed.
 """
 import argparse, base64, contextlib, io, email, email.utils, fcntl, getpass, hashlib, imaplib, json, mailbox, mimetypes
-import os, re, secrets, select, shutil, smtplib, socket, sqlite3, ssl, sys, threading, time, unicodedata
+import os, re, secrets, select, shutil, smtplib, socket, sqlite3, ssl, stat, sys, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -101,7 +101,7 @@ class Account:
         # for imap only: Outlook (Microsoft 365) and Gmail file sent mail in Sent themselves, a copy would be a duplicate
         self.sent_copy = bool(cfg.get("sent_copy", prov == "imap"))
         self.sent_folder_setting = cfg.get("sent_folder")  # the copy's folder if the server marks the wrong one (rare)
-        self.signature_file = cfg.get("signature", f"signatures/{id}.txt")
+        self.signature_file = Path(cfg.get("signature") or f"{id}.txt").name  # a file name in signatures/
         if not self.imap_host or not self.smtp_host:
             sys.exit(f"Account {id}: imap_host and smtp_host are required")
         if self.kind == "oauth" and not (self.tenant and self.client_id):
@@ -124,8 +124,11 @@ class Account:
         return next((self.local(f) for f in self.folders if re.search(r"sent", f, re.I)), None)
 
     def signature(self):
-        p = ROOT / "config" / self.signature_file
-        return p.read_text().rstrip("\n") + "\n" if p.exists() else ""
+        try:
+            return signature_read(self.signature_file)
+        except (OSError, ValueError):
+            sys.exit(f"Account {self.id}: signatures/{self.signature_file} is not a plain UTF-8 text file (up to "
+                     f"{MAX_SIGNATURE // 1024} KB; links are refused)")
 
     def from_header(self):
         return email.utils.formataddr((self.name, self.address))
@@ -169,6 +172,54 @@ def write_atomic(path, data):
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# signatures/ is writable by Claude (data-rw), and the mail container, which holds the secrets, reads and writes it:
+# a link there must never be followed, or a signature could pull a secret into a draft.
+MAX_SIGNATURE = 64 * 1024
+
+
+def _signature_dir():
+    """A descriptor of signatures/ itself. In the containers ROOT/signatures is the image's own link into data-rw
+    (trusted, resolved); what it points to lies in the shared volume and must be a real folder."""
+    p = ROOT / "signatures"
+    if p.is_symlink():
+        p = ROOT / os.readlink(p)
+    return os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def signature_read(name):
+    """The text of signatures/NAME ("" if there is none), always ending in one newline."""
+    try:
+        d = _signature_dir()
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+        finally:
+            os.close(d)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        data = f.read(MAX_SIGNATURE + 1)
+    if len(data) > MAX_SIGNATURE:
+        raise ValueError("too large")
+    text = data.decode("utf-8").replace("\r\n", "\n").rstrip("\n")
+    return text + "\n" if text else ""
+
+
+def signature_write(name, text):
+    (ROOT / "signatures").mkdir(parents=True, exist_ok=True)
+    d = _signature_dir()
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=d), "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.replace(tmp, name, src_dir_fd=d, dst_dir_fd=d)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=d)
+        os.close(d)
 
 
 def is_text(s):
@@ -902,7 +953,7 @@ def smtp_open(acct):
 def ensure_dirs():
     """Create the (empty) data folders the code needs under ROOT."""
     try:
-        for d in ("Maildir", "drafts", "sent", "files", "attachments", "state", "ui", "config/accounts", "config/signatures"):
+        for d in ("Maildir", "drafts", "sent", "files", "attachments", "state", "ui", "config/accounts", "signatures"):
             (ROOT / d).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # read-only mounts (claude container): the folders are prepared by the mail container
@@ -3783,14 +3834,13 @@ def account_add(args):
                     print(f"  (that line {BAD_TEXT}; it was left out, type it again)")
             sig = "\n".join(lines)
     sig = (sig or "").strip("\n")
-    cfg["signature"] = f"signatures/{id}.txt"
     # try the config before writing anything
     Account(id, cfg)
     sig_text = ("-- \n" + sig + "\n") if sig else ""
     cfg_text = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
     if not (is_text(sig_text) and is_text(cfg_text)):
         sys.exit(f"Not saved: the input {BAD_TEXT}")
-    write_atomic(ROOT / "config" / "signatures" / f"{id}.txt", sig_text)
+    signature_write(f"{id}.txt", sig_text)
     write_atomic(ROOT / "config" / "accounts" / f"{id}.json", cfg_text)  # last: no account file unless all is saved
     print(f"Account {id!r} saved ({ROOT / 'config'}).")
     do_login = args.login_now if args.login_now is not None else (False if ni else read_line("Sign in now? [Y/n] ").strip().lower() in ("", "y", "yes"))
@@ -3852,7 +3902,7 @@ def account_remove(args):
         sys.exit("Not confirmed, nothing removed")
     secret_delete(acct)
     (ROOT / "config" / "accounts" / f"{acct.id}.json").unlink(missing_ok=True)
-    (ROOT / "config" / acct.signature_file).unlink(missing_ok=True)
+    (ROOT / "signatures" / acct.signature_file).unlink(missing_ok=True)
     st = settings()
     if st.get("default_account") == acct.id:
         st.pop("default_account")
@@ -3885,10 +3935,9 @@ def account_rename(args):
         moves = []
         cfg_path = ROOT / "config" / "accounts" / f"{old}.json"
         cfg = json.loads(cfg_path.read_text())
-        sig_old = ROOT / "config" / acct.signature_file
-        if cfg.get("signature", f"signatures/{old}.txt") == f"signatures/{old}.txt":
-            cfg.pop("signature", None)  # the default place, under the new id
-            moves.append((sig_old, ROOT / "config" / "signatures" / f"{new}.txt"))
+        if acct.signature_file == f"{old}.txt":
+            cfg.pop("signature", None)  # the default name, under the new id
+            moves.append((ROOT / "signatures" / f"{old}.txt", ROOT / "signatures" / f"{new}.txt"))
         moves += [(MAILDIR / old, MAILDIR / new), (ROOT / "attachments" / old, ROOT / "attachments" / new)]
         if os.environ.get("INKMATE_SECRETS_DIR"):
             moves.append((_secret_path(acct), Path(os.environ["INKMATE_SECRETS_DIR"]) / f"{new}.secret"))
@@ -3917,6 +3966,30 @@ def account_rename(args):
     print("Restart the viewer so it picks the new name up: docker compose restart mail")
 
 
+def account_signature(args):
+    """Show an account's signature, or set it. Claude may run this too: it writes signatures/ only, never config/."""
+    acct = get_account(args.id)
+    text = args.text
+    if args.file:
+        try:
+            text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+        except (OSError, UnicodeError) as e:
+            sys.exit(f"Signature file {args.file}: {getattr(e, 'strerror', None) or 'not UTF-8 text'}")
+    if text is None:
+        print(acct.signature() or f"(account {acct.id} has no signature)", end="" if acct.signature() else "\n")
+        return
+    if not is_text(text):
+        sys.exit(f"Not saved: the input {BAD_TEXT}")
+    text = text.replace("\r\n", "\n").strip("\n")
+    if text and text.split("\n")[0] not in ("--", "-- "):
+        text = "-- \n" + text
+    text = text + "\n" if text else ""
+    if len(text.encode()) > MAX_SIGNATURE:
+        sys.exit(f"Not saved: a signature can be at most {MAX_SIGNATURE // 1024} KB")
+    signature_write(acct.signature_file, text)
+    print(f"{acct.id}: signature " + (f"saved:\n{text}" if text else "removed\n"), end="")
+
+
 def account_default(args):
     acct = get_account(args.id)
     st = settings()
@@ -3939,6 +4012,26 @@ def firewall_hosts(_args):
 def serve(args):
     import webview
     webview.main(args.port, args.interval, args.host)
+
+
+def current_cmd(args):
+    """One line: the mail or draft open in the viewer (state/current.json). Claude Code runs it on every message of the
+    user's, so it prints only a reference or a file name, never anything a mail says (subject, sender)."""
+    what = "no mail or draft"
+    try:
+        cur = json.loads((ROOT / "state" / "current.json").read_text())
+        if cur["kind"] == "draft":
+            if (ROOT / cur["draft"]).is_file():
+                what = f"draft {cur['draft']}"
+        else:  # the NUM is looked up anew: it shifts when an older mail is deleted
+            num = Folder(get_account(cur["account"]), cur["folder"]).num_of(cur["key"])
+            if num:
+                what = f'mail "{cur["account"]} {cur["folder"]} #{num}"'
+    except FileNotFoundError:
+        pass
+    except (Exception, SystemExit):  # never in the way of the user's message
+        what = "unknown (read state/current.json)"
+    print(f"Open in the Inkmate viewer now: {what}")
 
 
 def build_parser():
@@ -3967,6 +4060,12 @@ def build_parser():
     g = s.add_mutually_exclusive_group()
     g.add_argument("--login", dest="login_now", action="store_true", default=None, help="sign in right after adding")
     g.add_argument("--no-login", dest="login_now", action="store_false")
+    s = asub.add_parser("signature", help="show an account's signature, or set it with --text / --file")
+    s.set_defaults(afn=account_signature)
+    s.add_argument("id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--text", help="the new signature ('' = none); the '-- ' line is added")
+    g.add_argument("--file", help="read the new signature from FILE (- = stdin)")
     s = asub.add_parser("list", help="list accounts")
     s.set_defaults(afn=account_list)
     s = asub.add_parser("remove", aliases=["delete"], help="remove an account's config and local secret")
@@ -4037,6 +4136,7 @@ def build_parser():
     s.add_argument("--no-show", action="store_true", help="do not open the draft in the viewer")
     s = add("check", check_cmd, help="approval summary of a draft")
     s.add_argument("file")
+    add("current", current_cmd, help="what is open in the viewer now (a mail or a draft)")
     s = add("ui", ui_cmd, help="show something in the viewer: open REF | draft FILE | folder NAME | search WORDS | "
             "show REFS --title T (only showing: nothing is changed)")
     s.add_argument("what", choices=["open", "draft", "folder", "search", "show"])

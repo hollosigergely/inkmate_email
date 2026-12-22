@@ -17,11 +17,16 @@ export FW_ALLOW_CMD="PYTHONDONTWRITEBYTECODE=1 python3 /app/inkmate.py firewall-
 AU="setpriv --reuid=$HOST_UID --regid=$HOST_GID --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
 # first start: top-level volume dirs -> uid 10001 (root has only CHOWN), then create the subfolders AS uid 10001
 chown "$HOST_UID:$HOST_GID" /data-ro /data-rw /secrets
-$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-ro/config/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd /data-rw/.claude-theme
+$AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-rw/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd /data-rw/.claude-theme
 # files/ used to live in data-ro (read-only for claude): move old uploads once into data-rw/files (never overwrites)
 if [ -d /data-ro/files ]; then
   $AU sh -c 'cd /data-ro/files && for f in * .[!.]*; do [ -e "$f" ] || continue; [ -e "/data-rw/files/$f" ] || cp -a "$f" /data-rw/files/; done' \
     && $AU rm -rf /data-ro/files && echo "moved files/ to the read-write volume"
+fi
+# signatures used to live in data-ro/config (read-only for claude): move them once into data-rw (never overwrites)
+if [ -d /data-ro/config/signatures ]; then
+  $AU sh -c 'cd /data-ro/config/signatures && for f in *.txt; do [ -f "$f" ] || continue; [ -e "/data-rw/signatures/$f" ] || [ -L "/data-rw/signatures/$f" ] || cp "$f" /data-rw/signatures/ || exit 1; done' \
+    && $AU rm -rf /data-ro/config/signatures && echo "moved signatures to the read-write volume"
 fi
 $AU chmod 700 /secrets /data-rw/.ttyd
 # Claude Code's theme in the terminal pane: the viewer rewrites it in its palette and light/dark mode (POST
