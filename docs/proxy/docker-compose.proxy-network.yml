@@ -1,0 +1,10 @@
+# Join the viewer to the Docker network of your own proxy. In the Inkmate folder:
+#   docker compose -f docker-compose.yml -f docs/proxy/docker-compose.proxy-network.yml up -d
+# (or COMPOSE_FILE=docker-compose.yml:docs/proxy/docker-compose.proxy-network.yml in .env). Only `mail` joins.
+services:
+  mail:
+    networks: [default, proxy]
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy}

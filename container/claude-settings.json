@@ -24,6 +24,7 @@
       "Bash(inkmate delete:*)",
       "Bash(inkmate sync:*)",
       "Bash(inkmate login:*)",
+      "Bash(inkmate viewer:*)",
       "Bash(inkmate account add:*)",
       "Bash(inkmate account remove:*)",
       "Bash(inkmate account rename:*)"

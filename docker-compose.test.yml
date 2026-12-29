@@ -34,3 +34,5 @@ volumes:
   secrets:        { name: "${TEST_PREFIX:-inkmate-test}-secrets" }
   claude-home:    { name: "${TEST_PREFIX:-inkmate-test}-claude-home" }
   claude-secrets: { name: "${TEST_PREFIX:-inkmate-test}-claude-secrets" }
+  caddy-data:     { name: "${TEST_PREFIX:-inkmate-test}-caddy-data" }
+  caddy-config:   { name: "${TEST_PREFIX:-inkmate-test}-caddy-config" }

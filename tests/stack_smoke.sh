@@ -10,6 +10,8 @@ except Exception: print("blocked",h,p)'
 echo "--- claude container (expect: only api.anthropic.com open)"
 for t in api.anthropic.com:443 example.com:443 smtp.office365.com:587 outlook.office365.com:993 login.microsoftonline.com:443; do
   $D exec -T -u "10001" claude python3 -c "$reach" "${t%:*}" "${t#*:}"; done
+echo "--- claude container: the viewer and its setup wizard (expect: blocked)"
+for t in mail:8025 mail:8026; do $D exec -T -u "10001" claude python3 -c "$reach" "${t%:*}" "${t#*:}"; done
 echo "--- claude container: secrets and privileges"
 $D exec -T -u "10001" claude sh -c 'ls /secrets 2>&1 | head -1; for d in /proc/[0-9]*; do case "$(tr "\\0" " " < $d/cmdline 2>/dev/null)" in ttyd*) grep -E "^(Uid|CapEff|NoNewPrivs)" $d/status | tr "\\n" " "; echo;; esac; done; touch /app/data/Maildir/x 2>&1 | head -1'
 $D exec -T -u "10001" claude sh -c 'inkmate send drafts/none.eml 2>&1 | tail -1'

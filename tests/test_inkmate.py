@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests (stdlib unittest). Everything runs in a temp INKMATE_ROOT with fake accounts and a MOCK
-SMTP; nothing touches real mail or the network.   Run: python3 tests/test_inkmate.py"""
-import email, email.utils, hashlib, imaplib, json, mailbox, os, re, subprocess, sys, tempfile, threading, time, unittest
+SMTP; nothing touches real mail or the network.   Run: python3 tests/test_inkmate.py
+The sign-in tests need the libraries of requirements.txt (e.g. in a venv: pip install -r requirements.txt)."""
+import contextlib, email, email.utils, hashlib, html, imaplib, json, mailbox, os, re, subprocess, sys, tempfile
+import threading, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from email import policy
 from email.message import EmailMessage
@@ -11,12 +13,16 @@ HERE = Path(__file__).resolve().parent.parent
 TMP = tempfile.mkdtemp(prefix="inkmate-test-")
 os.environ["INKMATE_ROOT"] = TMP
 os.environ["INKMATE_SECRETS_DIR"] = str(Path(TMP) / "secrets")  # viewer sessions (and secrets) like in the mail container
+os.environ["INKMATE_SETUP_PORT"] = "8059"  # never 8026: a real stack may be running on this machine
 sys.path.insert(0, str(HERE))
-import inkmate, webview  # noqa: E402
+import inkmate, viewerauth, webview  # noqa: E402
+# the test viewers share this process and its environment: their setup-port supervisors must not react to the
+# temporary fresh installs of the tests below (test_wizard drives a SetupGate itself)
+webview.SetupGate.loop = lambda self: None
 
 # Every viewer request needs a session (viewer sign-in). The test viewers get one, sent with every urllib request;
 # test_viewer_signin checks the refusals with an opener that has no cookie.
-SID = inkmate.login_code_use(inkmate.login_code_new())
+SID = viewerauth.session_new("tests")
 
 
 class _SignedIn(urllib.request.BaseHandler):
@@ -220,6 +226,48 @@ class AccountTests(unittest.TestCase):
                "--client-id", self.GUID, "--no-login")
         out = run_in(self.root, "firewall-hosts").stdout.split()
         self.assertEqual(sorted(out), ["login.microsoftonline.com:443", "outlook.office365.com:993", "smtp.office365.com:587"])
+
+
+@contextlib.contextmanager
+def env(**values):
+    old = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+@contextlib.contextmanager
+def fresh_install():
+    """An empty data and secrets folder, as on a first start (also for subprocesses)."""
+    with tempfile.TemporaryDirectory() as d:
+        root, sec, old = Path(d) / "data", Path(d) / "secrets", inkmate.ROOT
+        for sub in ("config/accounts", "Maildir"):
+            (root / sub).mkdir(parents=True)
+        with env(INKMATE_ROOT=str(root), INKMATE_SECRETS_DIR=str(sec)):
+            inkmate.ROOT = root
+            try:
+                yield root, sec
+            finally:
+                inkmate.ROOT = old
+
+
+def cli_here(*args):
+    """inkmate with the environment of this moment (fresh_install), unlike run()."""
+    return subprocess.run([sys.executable, str(HERE / "inkmate.py"), *args], capture_output=True, text=True, input="")
+
+
+def webview_server(port):
+    """The running test viewer on this port."""
+    import gc
+    return next(o for o in gc.get_objects()
+                if isinstance(o, webview.ThreadingHTTPServer) and o.server_address[1] == port)
+
+
+def inkmate_ttl():
+    return viewerauth.SESSION_TTL
 
 
 class T(unittest.TestCase):
@@ -500,9 +548,217 @@ class T(unittest.TestCase):
         inkmate.draft_delete("src1.eml", sha())
         self.assertFalse((R / "drafts" / "src1.files").exists())  # the copy goes with the draft
 
+    def test_client_ip_and_limiter(self):
+        import ipaddress
+        net = ipaddress.ip_network("172.20.0.0/16")
+        ip = viewerauth.client_ip
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", None), "10.0.0.9")            # no proxy configured
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", net), "10.0.0.9")             # not from the proxy
+        self.assertEqual(ip("172.20.0.5", "6.6.6.6, 1.2.3.4", net), "1.2.3.4")   # the entry the proxy added
+        self.assertEqual(ip("172.20.0.5", "junk", net), "172.20.0.5")
+        now = [1000.0]
+        lim = viewerauth.Limiter(clock=lambda: now[0])
+        waits = []
+        with contextlib.redirect_stdout(None):
+            for _ in range(10):
+                now[0] += lim.wait("a")
+                lim.record("a", False)
+                waits.append(lim.wait("a"))
+        self.assertEqual(waits[:3], [0, 0, 0])
+        self.assertEqual([w - 1 for w in waits[3:]], [30, 60, 120, 240, 480, 900, 900])
+        self.assertEqual(lim.wait("b"), 0)
+        now[0] += lim.WINDOW + lim.MAX_LOCK + 1
+        self.assertEqual(lim.wait("a"), 0)
+        with contextlib.redirect_stdout(None):
+            for n in range(21):
+                lim.record(f"ip{n}", False)
+        self.assertEqual(lim.wait("fresh"), 61)  # many failures from anywhere: one attempt a minute
+        now[0] += 61
+        self.assertEqual(lim.wait("fresh"), 0)
+
+    def test_setup_peers(self):
+        """Only this machine may use the setup wizard: loopback and the Docker gateways, not a neighbour container."""
+        routes = ("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+                  "eth0 00000000 010012AC 0003 0 0 0 00000000 0 0 0\n"
+                  "eth0 000012AC 00000000 0001 0 0 0 0000FFFF 0 0 0\n"
+                  "eth1 000013AC 00000000 0001 0 0 0 0000FFFF 0 0 0\n")
+        self.assertEqual(sorted(map(str, viewerauth.gateways(routes))), ["172.18.0.1", "172.19.0.1"])
+        self.assertTrue(viewerauth.setup_peer_ok("127.0.0.1"))
+        self.assertFalse(viewerauth.setup_peer_ok("198.51.100.7"))
+        with env(INKMATE_SETUP_PEERS="198.51.100.0/24"):
+            self.assertTrue(viewerauth.setup_peer_ok("198.51.100.7"))
+
+    def test_trusted_proxy_name(self):
+        with env(INKMATE_TRUSTED_PROXY="localhost"):
+            p = viewerauth.trusted_proxy()
+            self.assertEqual(viewerauth.client_ip("127.0.0.1", "203.0.113.5", p), "203.0.113.5")
+        with env(INKMATE_TRUSTED_PROXY="no-such-host.invalid"):
+            self.assertFalse(viewerauth.from_proxy("127.0.0.1", viewerauth.trusted_proxy()))
+        with env(INKMATE_TRUSTED_PROXY="1.2.3/99"), self.assertRaises(ValueError):
+            viewerauth.trusted_proxy()
+
+    def test_claude_token(self):
+        """Saved for the claude container, write-only."""
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(viewerauth.claude_token_status())
+            with env(INKMATE_CLAUDE_SECRETS_DIR=d):
+                self.assertEqual(viewerauth.claude_token_status(), {"set": False, "connected": False})
+                for bad in ("", "short", "has spaces but; no token at all here", None, 5):
+                    with self.assertRaises(ValueError):
+                        viewerauth.save_claude_token(bad)
+                viewerauth.save_claude_token("sk-ant-oat01-" + "a" * 30 + "\n  " + "b" * 30)  # pasted wrapped
+                f = Path(d) / "oauth-token"
+                self.assertEqual(f.read_text(), "sk-ant-oat01-" + "a" * 30 + "b" * 30)
+                self.assertEqual(oct(f.stat().st_mode & 0o777), "0o600")
+                self.assertEqual(viewerauth.claude_token_status(), {"set": True, "connected": True})
+
+    def test_totp_window(self):
+        import pyotp
+        secret, now = pyotp.random_base32(), 1_800_000_010
+        t, step = pyotp.TOTP(secret), now // 30
+        for off in (-1, 0, 1):
+            self.assertEqual(viewerauth.totp_step(secret, t.at((step + off) * 30), 0, now), step + off)
+        self.assertIsNone(viewerauth.totp_step(secret, t.at((step - 2) * 30), 0, now))
+        self.assertIsNone(viewerauth.totp_step(secret, t.at(step * 30), step, now))  # replay
+        self.assertIsNone(viewerauth.totp_step(secret, "12345", 0, now))
+
+    def test_install_states(self):
+        """The wizard is offered only when nothing says the install was ever used."""
+        with fresh_install() as (root, sec):
+            st = viewerauth.state
+            self.assertEqual(st(), "fresh")
+            (root / "config/accounts/a.json").write_text("{}")
+            self.assertEqual(st(), "locked")
+            self.assertNotEqual(cli_here("viewer", "setup").returncode, 0)
+            (root / "config/accounts/a.json").unlink()
+            (root / "Maildir/a").mkdir()
+            self.assertEqual(st(), "locked")
+            (root / "Maildir/a").rmdir()
+            sid = viewerauth.session_new("old")
+            self.assertEqual(st(), "legacy")
+            viewerauth.sessions_clear()
+            self.assertEqual(st(), "fresh")
+            r = cli_here("viewer", "setup")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            viewerauth.write_auth(viewerauth.hash_password("x" * 12), viewerauth.new_totp_secret(), 0, [])
+            self.assertEqual(st(), "normal")
+            with viewerauth.lock():
+                pass
+            (sec / "viewer/auth.json").write_text("{broken")
+            self.assertEqual(st(), "locked")  # fails closed, never the wizard
+            viewerauth.reset_auth()
+            self.assertEqual(st(), "locked")  # setup-done stays
+            self.assertNotEqual(cli_here("viewer", "setup").returncode, 0)
+
+    def test_viewer_password_command(self):
+        """`viewer password` sets password and TOTP together; nothing is saved without a confirmed code."""
+        import pyotp
+        with fresh_install() as (root, sec):
+            def cli(*args, answers):
+                p = subprocess.Popen([sys.executable, str(HERE / "inkmate.py"), "viewer", *args], text=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     env={**os.environ, "PYTHONUNBUFFERED": "1"}, start_new_session=True)
+                out = ""
+                for answer in answers:
+                    if answer is None:  # read until the key is printed, then answer with a code
+                        while "enter the key by hand: " not in out:
+                            out += p.stdout.readline()
+                        secret = out.split("enter the key by hand: ")[1].split()[0]
+                        answer = pyotp.TOTP(secret).now()
+                    p.stdin.write(answer + "\n"); p.stdin.flush()
+                out += p.communicate(timeout=30)[0]
+                return p.returncode, out
+            rc, out = cli("password", "--generate", answers=["no", "no", "no"])
+            self.assertNotEqual(rc, 0, out)
+            self.assertEqual(viewerauth.state(), "fresh")  # nothing stored
+            rc, out = cli("password", "--generate", answers=[None])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Recovery codes", out)
+            self.assertEqual(viewerauth.state(), "normal")
+            auth = viewerauth.load_auth()
+            self.assertEqual(len(auth["recovery"]), 10)
+            rc, out = cli("password", "--generate", answers=[])  # TOTP exists: only the password changes
+            self.assertEqual(rc, 0, out)
+            self.assertNotEqual(viewerauth.load_auth()["password"], auth["password"])
+            self.assertEqual(viewerauth.load_auth()["totp"], auth["totp"])
+            rc, out = cli("totp", "reset", answers=[None])
+            self.assertEqual(rc, 0, out)
+            self.assertNotEqual(viewerauth.load_auth()["totp"]["secret"], auth["totp"]["secret"])
+            rc, out = cli("auth", "reset", answers=["no"])
+            self.assertEqual(viewerauth.state(), "normal")
+            rc, out = cli("auth", "reset", answers=["yes"])
+            self.assertEqual(viewerauth.state(), "locked")
+            self.assertIn("viewer password", out)
+
+    def test_wizard(self):
+        """The setup port of a fresh install: password, authenticator, recovery codes; saved only at the end."""
+        import pyotp
+        with fresh_install() as (root, sec), env(INKMATE_SETUP_PORT="8060"):
+            gate = webview.SetupGate("127.0.0.1", viewerauth.Limiter())
+            with contextlib.redirect_stdout(None):
+                gate.tick()
+            self.assertTrue(gate.open)
+            B = "http://localhost:8060"
+            plain = urllib.request.build_opener()
+
+            def req(path="/", data=None, h=None):
+                r = urllib.request.Request(B + path, data=urllib.parse.urlencode(data).encode() if data else None,
+                                           headers={"Origin": B, **(h or {})})
+                try:
+                    with plain.open(r) as x: return x.status, x.read().decode()
+                except urllib.error.HTTPError as e: return e.code, e.read().decode()
+            flow = lambda page: re.search(r'name="flow" value="([^"]+)"', page).group(1)
+            self.assertIn('value="generate"', req()[1])
+            self.assertEqual(req(h={"Host": "evil.example"})[0], 403)
+            self.assertEqual(req("/api/state")[0], 404)
+            self.assertEqual(req(data={"step": "generate"}, h={"Origin": "http://evil.example"})[0], 403)
+            self.assertEqual(req(data={"step": "password", "password": "short", "password2": "short"})[0], 400)
+            self.assertEqual(req(data={"step": "password", "password": "x" * 12, "password2": "y" * 12})[0], 400)
+            c, page = req(data={"step": "generate"})
+            self.assertIn("<svg", page)
+            password = re.search(r"Your password.*?<code>([^<]+)</code>", page, re.S).group(1)
+            self.assertEqual(len(password), 24)
+            secret = re.search(r"by hand: <code>([A-Z2-7]+)</code>", page).group(1)
+            fid = flow(page)
+            self.assertEqual(req(data={"step": "finish", "flow": fid, "saved": "1"})[0], 400)  # not before the code
+            with contextlib.redirect_stdout(None):
+                self.assertEqual(req(data={"step": "code", "flow": fid, "code": "abc"})[0], 403)
+            c, page = req(data={"step": "code", "flow": fid, "code": pyotp.TOTP(secret).now()})
+            self.assertEqual(c, 200)
+            codes = re.search(r"<pre>(.*?)</pre>", page, re.S).group(1).split()
+            self.assertEqual(len(codes), 10)
+            self.assertEqual(req(data={"step": "finish", "flow": fid})[0], 400)  # the box is not ticked
+            self.assertFalse((sec / "viewer/auth.json").exists())  # abandoned here: still fresh
+            self.assertEqual(viewerauth.state(), "fresh")
+            with contextlib.redirect_stdout(None):
+                c, page = req(data={"step": "finish", "flow": fid, "saved": "1"})
+            self.assertEqual(c, 200)
+            self.assertIn("Sign in at", page)
+            self.assertEqual(viewerauth.state(), "normal")
+            self.assertIsNotNone(viewerauth.secured_on())
+            self.assertEqual(req()[0], 404)
+            with contextlib.redirect_stdout(None):
+                self.assertTrue(viewerauth.verify_login(password, codes[0]))
+                gate.tick()
+            self.assertFalse(gate.open)
+        with fresh_install(), env(INKMATE_SETUP_PORT="8060", INKMATE_SETUP_WINDOW="600"):
+            gate = webview.SetupGate("127.0.0.1", viewerauth.Limiter())
+            gate.started -= 601  # the window is over
+            gate.tick()
+            self.assertFalse(gate.open)
+            self.assertIn("viewer setup", webview.closed_page(viewerauth.state(), gate.open))
+            cli_here("viewer", "setup")
+            with contextlib.redirect_stdout(None):
+                gate.tick()
+                self.assertTrue(gate.open)
+                gate.started -= 601
+                os.utime(viewerauth.auth_dir() / "setup-open", (0, 0))
+                gate.tick()
+            self.assertFalse(gate.open)
+
     def test_viewer_signin(self):
         """Nothing but the sign-in page and icons without a session (also not for a local program that forges Host
-        and Origin); a one-time code gives a 30-day session; logout-all ends every session."""
+        and Origin); password + TOTP give a 30-day session; limiter, recovery codes, sign-out."""
         port = 8052
         webview.Syncer.run_once = lambda self: self.st.update(ok=True, last=time.time(), next=time.time() + 99, msg="")
         os.environ["INKMATE_TTYD"] = "127.0.0.1:9"  # a terminal target: /term/ must be refused before connecting
@@ -534,53 +790,142 @@ class T(unittest.TestCase):
         self.assertTrue((R / "drafts" / "auth1.eml").exists())
         c, h, body = req("/")
         self.assertEqual(c, 200)
-        self.assertIn(b"inkmate viewer link", body)
-        self.assertNotIn(b"/api/state", body)  # the sign-in page, not the app
+        self.assertIn(b"No password set", body) if not viewerauth.sessions_valid() else None
+        self.assertNotIn(b"/api/state", body)  # not the app
         self.assertEqual(req("/favicon.svg")[0], 200)
         self.assertEqual(req("/healthz")[:3:2], (200, b"ok"))  # Docker's health check, nothing else
         self.assertEqual(req(f"/api/state", h={"Cookie": f"inkmate_{port}=wrong-session-id-123"})[0], 401)
         self.assertEqual(req(f"/api/state", h={"Cookie": f"inkmate_8025={SID}"})[0], 401)  # another port's cookie name
-        # sign in with a one-time code
-        code = inkmate.login_code_new()
+        self.assertEqual(req("/login?code=" + "x" * 32)[0], 200)  # the old links sign nobody in
+        self.assertEqual(req("/api/state")[0], 401)
+
+        # sign in with password + TOTP
+        import pyotp
+        password, secret = "correct horse battery", pyotp.random_base32()
+        codes = viewerauth.new_recovery_codes()
+        viewerauth.write_auth(viewerauth.hash_password(password), secret, 0, codes)
+        self.addCleanup(lambda: (viewerauth.auth_dir() / "auth.json").unlink(missing_ok=True))
+        self.addCleanup(lambda: (viewerauth.auth_dir() / "setup-done").unlink(missing_ok=True))
+        limiter = webview_server(port).limiter
         nr = urllib.request.build_opener(NoRedirect())
-        c, h, _ = req(f"/login?code={code}", op=nr)
+        FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        def login(pw, code="", recovery="", h=None):
+            data = urllib.parse.urlencode({"password": pw, "code": code, "recovery": recovery}).encode()
+            return req("/login", "POST", data, {**FORM, **(h or {})}, op=nr)
+
+        def forget():
+            limiter.clients.clear(); limiter.failures.clear(); limiter.last_attempt = None
+        c, h, body = req("/")
+        self.assertIn(b'action="/login"', body)
+        self.assertEqual(h["Referrer-Policy"], "same-origin")  # else the browser sends Origin: null with the form
+        self.assertEqual(len(h.get_all("Referrer-Policy")), 1)
+        totp = pyotp.TOTP(secret)
+        self.assertEqual(login(password)[0], 403)                      # no password-only login
+        self.assertEqual(login("wrong horse battery", totp.now())[0], 403)
+        self.assertEqual(login(password, "000000" if totp.now() != "000000" else "111111")[0], 403)
+        forget()
+        self.assertEqual(login(password, totp.now(), h={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(login(password, totp.now(), h={"Origin": "null"})[0], 403)
+        code = totp.now()
+        c, h, _ = login(password, code, h={"User-Agent": "Mozilla/5.0 (Android 14) Gecko Firefox/130.0"})
         self.assertEqual((c, h["Location"]), (303, "/"))
         ck = h["Set-Cookie"]
-        for part in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={inkmate.SESSION_TTL}"):
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={inkmate_ttl()}"):
             self.assertIn(part, ck)
+        self.assertNotIn("Secure", ck)
         sid = ck.split(";")[0].split("=", 1)[1]
-        self.assertNotIn(sid, (Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json").read_text())  # hashes only
-        self.assertEqual(oct((Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json").stat().st_mode & 0o777), "0o600")
+        sessions = Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json"
+        self.assertNotIn(sid, sessions.read_text())  # hashes only
+        for f in ("sessions.json", "auth.json"):
+            self.assertEqual(oct((sessions.parent / f).stat().st_mode & 0o777), "0o600")
+        self.assertNotIn(password, (sessions.parent / "auth.json").read_text())
         cookie = {"Cookie": f"inkmate_{port}={sid}"}
         c, _, body = req("/", h=cookie)
         self.assertEqual(c, 200); self.assertIn(b"/api/state", body)
-        self.assertEqual(req("/api/state", h=cookie)[0], 200)
-        self.assertEqual(req(f"/login?code={code}", op=nr)[0], 403)  # a code works once
-        old = inkmate.LOGIN_CODE_TTL
-        inkmate.LOGIN_CODE_TTL = -1
+        self.assertEqual(json.loads(req("/api/state", h=cookie)[2])["auth"], "normal")
+        self.assertEqual(login(password, code)[0], 403)  # a TOTP code works once
+        forget()
+        self.assertEqual(login(password, recovery=codes[0].upper())[0], 303)  # a recovery code instead, once
+        self.assertEqual(login(password, recovery=codes[0])[0], 403)
+        self.assertEqual(login("wrong horse battery", recovery=codes[1])[0], 403)
+        self.assertEqual(login(password, recovery=codes[1])[0], 303)  # a wrong password did not spend it
+        forget()
+        with env(INKMATE_COOKIE_SECURE="1", INKMATE_COOKIE_NAME="ink"):
+            c, h, _ = login(password, recovery=codes[2])
+            self.assertTrue(h["Set-Cookie"].startswith("ink="))
+            self.assertIn("; Secure", h["Set-Cookie"])
+
+        # the limiter: after 3 free failures a lock, also for the right password
+        forget()
+        for _ in range(4):
+            self.assertEqual(login("nope nope nope", "1")[0], 403)
+        c, h, _ = login(password, recovery=codes[3])
+        self.assertEqual(c, 429)
+        self.assertGreater(int(h["Retry-After"]), 20)
+        self.assertEqual(req("/api/state", h=cookie)[0], 200)  # valid sessions are not affected
+        forget()
+
+        # the agent API is not for a reverse proxy, but still for a local agent with the same address
+        server = webview_server(port)
+        server.proxy = viewerauth.ipaddress.ip_network("127.0.0.1")
         try:
-            late = inkmate.login_code_new()
+            self.assertEqual(req("/agent/v1/drafts", "POST", b"{}", {**JSON, "X-Forwarded-For": "203.0.113.5"})[0], 404)
+            self.assertEqual(req("/agent/v1/drafts", "POST", b"{}", JSON)[0], 401)
         finally:
-            inkmate.LOGIN_CODE_TTL = old
-        self.assertEqual(req(f"/login?code={late}", op=nr)[0], 403)  # expired
+            server.proxy = None
+
+        # the Claude token: session + Origin, write-only
+        token = "sk-ant-oat01-" + "t" * 60
+        body = json.dumps({"token": token}).encode()
+        with tempfile.TemporaryDirectory() as d, env(INKMATE_CLAUDE_SECRETS_DIR=d):
+            self.assertEqual(req("/api/claude-token", "POST", body, JSON)[0], 401)
+            self.assertEqual(req("/api/claude-token")[0], 401)
+            self.assertEqual(req("/api/claude-token", "POST", body,
+                                 {**JSON, **cookie, "Origin": "http://evil.example"})[0], 403)
+            self.assertFalse((Path(d) / "oauth-token").exists())
+            self.assertEqual(req("/api/claude-token", "POST", body, {**JSON, **cookie})[0], 200)
+            self.assertEqual((Path(d) / "oauth-token").read_text(), token)
+            for path in ("/api/claude-token", "/api/state"):
+                c, _, out = req(path, h=cookie)
+                self.assertEqual(c, 200)
+                self.assertNotIn(token.encode(), out)
+
+        # sessions: list and sign out one, the others stay
+        rows = json.loads(req("/api/sessions", h=cookie)[2])["sessions"]
+        mine = next(r for r in rows if r["current"])
+        self.assertEqual((mine["label"], mine["method"], len(mine["id"])), ("Firefox on Android", "password", 12))
+        other = next(r for r in rows if r["label"] == "tests")
+        revoke = lambda body: req("/api/sessions/revoke", "POST", json.dumps(body).encode(), {**JSON, **cookie})[0]
+        self.assertEqual(revoke({"id": other["id"]}), 200)
+        self.assertEqual(req("/api/state", h={"Cookie": f"inkmate_{port}={SID}"})[0], 401)
+        self.assertEqual(req("/api/state", h=cookie)[0], 200)
+        self.assertEqual(revoke({"id": "nothing"}), 404)
+
         # renewal: a session older than a day gets its 30 days back, and the cookie again
-        d = Path(os.environ["INKMATE_SECRETS_DIR"]) / "viewer" / "sessions.json"
-        ss = json.loads(d.read_text()); ss[hashlib.sha256(sid.encode()).hexdigest()]["expires"] = time.time() + 3600
-        d.write_text(json.dumps(ss))
+        h_sid = hashlib.sha256(sid.encode()).hexdigest()
+        ss = json.loads(sessions.read_text()); ss[h_sid]["expires"] = time.time() + 3600
+        sessions.write_text(json.dumps(ss))
         c, h, _ = req("/api/state", h=cookie)
         self.assertEqual(c, 200)
         self.assertIn(f"inkmate_{port}={sid}", h["Set-Cookie"] or "")
-        self.assertGreater(json.loads(d.read_text())[hashlib.sha256(sid.encode()).hexdigest()]["expires"], time.time() + 29 * 86400)
+        self.assertGreater(json.loads(sessions.read_text())[h_sid]["expires"], time.time() + 29 * 86400)
         self.assertIsNone(req("/api/state", h=cookie)[1]["Set-Cookie"])  # not again on the next request
-        # logout-all ends every session (also the test module's own: sign that one in again)
+        # POST /logout ends this session only, logout-all every one
+        second = viewerauth.session_new("second")
+        self.assertEqual(req("/logout", "POST", b"", {**FORM, "Cookie": f"inkmate_{port}={second}",
+                                                     "Origin": "http://evil.example"})[0], 403)
+        c, h, _ = req("/logout", "POST", b"", {**FORM, "Cookie": f"inkmate_{port}={second}"}, op=nr)
+        self.assertEqual(c, 303)
+        self.assertIn("Max-Age=0", h["Set-Cookie"])
+        self.assertEqual(req("/api/state", h={"Cookie": f"inkmate_{port}={second}"})[0], 401)
+        self.assertEqual(req("/api/state", h=cookie)[0], 200)
         r = run("viewer", "logout-all")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(req("/api/state", h=cookie)[0], 401)
-        globals()["SID"] = inkmate.login_code_use(inkmate.login_code_new())
-        r = run("viewer", "link")
-        self.assertIn(f"/login?code=", r.stdout)
-        self.assertEqual(req("/login?code=" + r.stdout.split("code=")[1].strip(), op=nr)[0], 303)
-        self.assertEqual(inkmate.session_check("x" * 40), None)
+        globals()["SID"] = viewerauth.session_new("tests")
+        self.assertNotEqual(run("viewer", "link").returncode, 0)  # gone
+        self.assertEqual(viewerauth.session_check("x" * 40), None)
         # inline images: the body is a sandboxed iframe (its requests carry no cookie), so the signed-in body links
         # each cid: image with a signature for exactly that image; nothing else opens without a session
         box = mailbox.Maildir(R / "Maildir" / "alpha" / "INBOX", create=False)

@@ -34,19 +34,24 @@ review every draft and send it yourself with **Approve & send**.
 - **Private and isolated**: a Docker stack of two containers. `mail` syncs, serves the viewer and sends; `claude` has
   no passwords, cannot send and reaches only Anthropic. Mail and drafts stay on your machine; passwords and tokens are
   files in a volume only `mail` can read. The viewer needs a sign-in, also on localhost.
-- **Nothing to install on the host**: Python standard library only, everything runs in the containers.
+- **Nothing to install on the host**: everything runs in the containers (Python standard library, plus three pinned
+  libraries for the sign-in).
 
 ## Quick start
 
 ```
 docker compose build && docker compose up -d
 docker compose exec mail inkmate account add outlook      # no rebuild needed for new accounts
-docker compose run --rm claude set-token                  # after `claude setup-token`, for the Claude pane
 ```
-Open http://localhost:8025 and sign in: the viewer needs a session, also on localhost (else any program on this
-machine could read mail or send). The first start prints a one-time sign-in link in `docker compose logs mail`; get a
-new one any time with `docker compose exec mail inkmate viewer link`. A link works once, within 10 minutes; you then
-stay signed in for 30 days, renewed while you use the viewer. `inkmate viewer logout-all` ends every session.
+This starts **two containers**, `mail` and `claude`, reachable from this machine only. The third one, `caddy` (HTTPS for
+remote use), starts only when you turn it on: see [Remote use](docs/STACK.md#remote-use-three-modes).
+
+On the first start open http://localhost:8026 (within 10 minutes) and set a password and the code of an authenticator
+app; then sign in at http://localhost:8025 and click **Connect Claude** to paste the token from `claude setup-token`.
+From other computers and phones: behind your own proxy or our Caddy (HTTPS), see
+[docs/STACK.md](docs/STACK.md#remote-use-three-modes). The viewer needs a sign-in, also on localhost (else any program on this
+machine could read mail or send); you stay signed in for 30 days, renewed while you use it. Upgrading an existing
+install: signed-in browsers keep working, click **Set password**. Details and recovery: [docs/STACK.md](docs/STACK.md).
 Other agents (e.g. a Claude Code agent with a skill) can prepare new mails as drafts for you to approve: give each a
 token (`docker compose exec mail inkmate agent add NAME`); see [docs/agent-api.md](docs/agent-api.md) and the example
 skill in [docs/skills/inkmate-draft/](docs/skills/inkmate-draft/SKILL.md).

@@ -352,12 +352,21 @@ once (only its SHA-256 is kept); `--accounts` limits the accounts it may send fr
 number of drafts and last draft; `revoke` disables the token at once. A token can only create drafts and read, change
 or withdraw its own drafts while they wait for approval.
 
-### `viewer link | logout-all | status`
+### `viewer password | totp | auth | setup | status | logout-all`
 
-Viewer sign-in (mail container only; the sessions live in the secrets folder). `link` prints a one-time sign-in link
-(`http://localhost:PORT/login?code=...`, works once, within 10 minutes); opening it signs that browser in for 30 days,
-renewed while used. `logout-all` ends every session and cancels unused links. `status` counts the sessions. Without a
-session the viewer shows only how to sign in; its API answers 401.
+Viewer sign-in (mail container only; everything lives in the secrets folder). Sign-in is password + TOTP; a session
+lasts 30 days, renewed while used. These commands are yours: Claude never runs them.
+
+- `viewer password [--generate] [--logout-all]`: set or change the password (asked twice, hidden; at least 12
+  characters). Without TOTP yet it goes on with the TOTP setup (QR code in the terminal, one code to confirm, 10
+  recovery codes); nothing is saved before the code is confirmed. `--logout-all` also ends every session.
+- `viewer totp status|reset`: `reset` makes a new secret and new recovery codes (lost phone).
+- `viewer auth reset`: deletes password, TOTP and recovery codes and ends all sessions (asks first). The wizard does not
+  come back; run `viewer password`.
+- `viewer setup`: reopens the first-run wizard for 10 minutes (fresh install only).
+- `viewer status`: state (`fresh`, `normal`, `legacy`: no password but signed-in browsers, `locked`), when it was
+  secured, the setup window, the number of sessions.
+- `viewer logout-all`: ends every session.
 
 ## Environment variables
 
@@ -365,6 +374,14 @@ session the viewer shows only how to sign in; its API answers 401.
 |---|---|
 | `INKMATE_ROOT` | the data folder (`/app/data` in the containers) |
 | `INKMATE_SECRETS_DIR` | the secrets folder (`/secrets`, mail container only); without it there is no sign-in |
+| `INKMATE_SETUP_PORT`, `INKMATE_SETUP_WINDOW` | first-run wizard: its port (8026) and how long it is open (600 s) |
+| `INKMATE_SETUP_HOSTS` | the wizard's `Host` values besides localhost (the published port, set by compose) |
+| `INKMATE_PUBLIC_URL` | the viewer's address as browsers see it (default: the first allowed host) |
+| `INKMATE_TRUSTED_PROXY` | address or CIDR of the reverse proxy whose `X-Forwarded-For` is believed |
+| `INKMATE_COOKIE_NAME` | session cookie name (default `inkmate_<port>`) |
+| `INKMATE_SETUP_PEERS` | more addresses the wizard answers, besides this machine |
+| `INKMATE_CLAUDE_SECRETS_DIR` | where the viewer saves the Claude token (`/claude-secrets`, mail container) |
+| `INKMATE_DOMAIN`, `INKMATE_ACME_EMAIL`, `INKMATE_ACME_CA`, `INKMATE_TLS`, `PROXY_BIND` | our Caddy (mode 3), see [STACK.md](STACK.md#remote-use-three-modes) |
 | `INKMATE_NO_SEND` | set in the Claude container: `send`, `sync`, `login`, `delete`, `account add/remove/rename/sent-copy` refuse |
 | `INKMATE_ALLOW_INSECURE` | test stack only: allows plain-text IMAP/SMTP (`security: none`) |
 | `INKMATE_ALLOWED_HOSTS` | viewer: extra `Host` header values it accepts |

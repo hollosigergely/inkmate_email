@@ -392,143 +392,101 @@ def login(args):
     print(f"Logged in {acct.id} ({acct.address}); secret stored in {os.environ['INKMATE_SECRETS_DIR']}.")
 
 
-# ---------- viewer sign-in (one-time links, sessions) ----------
+# ---------- viewer sign-in (password + TOTP; viewerauth.py) ----------
 # Everything the viewer serves (mail, drafts, the send button, the Claude terminal) needs a session, also on
 # localhost: without it any program on the machine could read mail or send (curl can forge Host and Origin).
-# Sessions start from a one-time link (`inkmate viewer link`, or printed at start while nobody is signed in) and last
-# 30 days, renewed while used. Only SHA-256 hashes are stored, in $INKMATE_SECRETS_DIR/viewer/ (mail container only).
+# These commands are the user's own (they print or change secrets); Claude never runs them.
 
-SESSION_TTL = 30 * 86400
-SESSION_RENEW = 86400        # a used session gets its 30 days back at most once a day (one write a day, not per request)
-LOGIN_CODE_TTL = 600         # a sign-in link works once, within 10 minutes
-_SESS_CACHE = {}             # (mtime_ns, size) -> sessions, so a check does not read the file on every request
-
-
-def _auth_dir():
-    base = os.environ.get("INKMATE_SECRETS_DIR")
-    if not base:
-        sys.exit("Viewer sign-in lives in the secrets folder (INKMATE_SECRETS_DIR): run this in the mail container, "
-                 "e.g. docker compose exec mail inkmate viewer link")
-    d = Path(base) / "viewer"
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return d
+def _new_password(args, va):
+    if args.generate:
+        pw = va.generate_password()
+        print(f"Password (shown only now, save it):\n  {pw}")
+        return pw
+    pw = getpass.getpass(f"New viewer password (at least {va.MIN_PASSWORD} characters, hidden): ")
+    problem = va.password_problem(pw)
+    if problem:
+        sys.exit(problem)
+    if getpass.getpass("The same again: ") != pw:
+        sys.exit("The two passwords differ, nothing changed")
+    return pw
 
 
-@contextlib.contextmanager
-def _auth_lock():
-    with open(_auth_dir() / ".lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
-
-
-def _auth_load(name):
-    try:
-        return json.loads((_auth_dir() / name).read_text())
-    except (FileNotFoundError, ValueError):
-        return {}
-
-
-def _auth_save(name, data):
-    p = _auth_dir() / name
-    tmp = p.with_name("." + name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, p)
-
-
-def _h(secret):
-    return hashlib.sha256(secret.encode()).hexdigest()
-
-
-def viewer_url():
-    """The viewer's address as the browser sees it (the published port, from INKMATE_ALLOWED_HOSTS)."""
-    hosts = [h for h in os.environ.get("INKMATE_ALLOWED_HOSTS", "").split(",") if h]
-    return f"http://{hosts[0] if hosts else 'localhost:8025'}"
-
-
-def login_code_new():
-    """A one-time sign-in code (only its hash is kept), valid for LOGIN_CODE_TTL seconds."""
-    code, now = secrets.token_urlsafe(24), time.time()
-    with _auth_lock():
-        codes = {k: v for k, v in _auth_load("codes.json").items() if v > now}
-        codes[_h(code)] = now + LOGIN_CODE_TTL
-        _auth_save("codes.json", codes)
-    return code
-
-
-def login_code_use(code):
-    """Spend a sign-in code: a new session id, or None if the code is unknown, used or expired."""
-    if not isinstance(code, str) or not 10 < len(code) < 200:
-        return None
-    now = time.time()
-    with _auth_lock():
-        codes = _auth_load("codes.json")
-        exp = codes.pop(_h(code), None)
-        _auth_save("codes.json", {k: v for k, v in codes.items() if v > now})
-        if not exp or exp <= now:
-            return None
-        sid = secrets.token_urlsafe(32)
-        sess = {k: v for k, v in _auth_load("sessions.json").items() if v.get("expires", 0) > now}
-        sess[_h(sid)] = {"created": now, "expires": now + SESSION_TTL}
-        _auth_save("sessions.json", sess)
-    return sid
-
-
-def session_check(sid):
-    """None if sid is no valid session; else True when it was renewed now (the caller re-sends the cookie), or False."""
-    if not isinstance(sid, str) or not 10 < len(sid) < 200:
-        return None
-    p, now = _auth_dir() / "sessions.json", time.time()
-    try:
-        st = p.stat()
-    except FileNotFoundError:
-        return None
-    ck = (st.st_mtime_ns, st.st_size)
-    sess = _SESS_CACHE.get(ck)
-    if sess is None:
-        sess = _auth_load("sessions.json")
-        _SESS_CACHE.clear()
-        _SESS_CACHE[ck] = sess
-    e = sess.get(_h(sid))
-    if not e or e.get("expires", 0) <= now:
-        return None
-    if e["expires"] - now > SESSION_TTL - SESSION_RENEW:
-        return False
-    with _auth_lock():
-        cur = _auth_load("sessions.json")
-        if _h(sid) not in cur:  # signed out meanwhile (logout-all)
-            return None
-        cur[_h(sid)]["expires"] = now + SESSION_TTL
-        _auth_save("sessions.json", {k: v for k, v in cur.items() if v.get("expires", 0) > now})
-    return True
-
-
-def sessions_valid():
-    now = time.time()
-    return sum(1 for v in _auth_load("sessions.json").values() if v.get("expires", 0) > now)
-
-
-def sessions_clear():
-    with _auth_lock():
-        n = sessions_valid()
-        _auth_save("sessions.json", {})
-        _auth_save("codes.json", {})
-    return n
+def _new_totp(va, password_hash):
+    """Show a new TOTP secret, confirm it with one code, then save it with the password and new recovery codes."""
+    secret = va.new_totp_secret()
+    uri = va.totp_uri(secret)
+    print("\nScan this with your authenticator app:\n")
+    va.qr_terminal(uri)
+    print(f"\nor enter the key by hand: {secret}\n{uri}\n")
+    for _ in range(3):
+        step = va.totp_step(secret, input("Code from the app: "))
+        if step is not None:
+            break
+        print("Wrong code (check the phone's clock).")
+    else:
+        sys.exit("Not confirmed, nothing changed")
+    codes = va.new_recovery_codes()
+    va.write_auth(password_hash, secret, step, codes)
+    print("\nRecovery codes (each works once instead of an app code; shown only now, save them):\n  " + "\n  ".join(codes))
 
 
 def viewer_cmd(args):
-    """`inkmate viewer link`: a one-time sign-in link for the browser. `inkmate viewer logout-all`: end every session."""
-    if args.action == "link":
-        code = login_code_new()
-        print(f"Open this link in your browser to sign in to the viewer (works once, within "
-              f"{LOGIN_CODE_TTL // 60} minutes):\n  {viewer_url()}/login?code={code}")
+    refuse_if_claude_role("viewer")
+    import viewerauth as va
+    va.auth_dir()  # fails early outside the mail container, before any prompt
+    auth = va.load_auth()
+    if args.sub and args.action not in ("totp", "auth"):
+        sys.exit(f"viewer {args.action} takes no {args.sub!r}")
+    if args.action == "password":
+        pw_hash = va.hash_password(_new_password(args, va))
+        if auth:
+            va.set_password(pw_hash)
+            print("Password changed.")
+        else:
+            _new_totp(va, pw_hash)
+            print("\nPassword and authenticator are set. Sign in at " + va.public_url())
+        if args.logout_all:
+            print(f"Signed out everywhere ({va.sessions_clear()} ended).")
+    elif args.action == "totp":
+        if args.sub == "status":
+            print(f"TOTP set, {len(auth['recovery'])} unused recovery codes." if auth else "TOTP not set.")
+        elif args.sub in ("setup", "reset"):
+            if not auth:
+                sys.exit("No password yet: `inkmate viewer password` sets the password and then TOTP")
+            if args.sub == "setup":
+                sys.exit("TOTP is set up already; a new secret and new recovery codes: inkmate viewer totp reset")
+            _new_totp(va, auth["password"])
+            print("\nNew authenticator secret saved; the old one and the old recovery codes no longer work.")
+        else:
+            sys.exit("viewer totp setup | reset | status")
+    elif args.action == "auth":
+        if args.sub != "reset":
+            sys.exit("viewer auth reset")
+        if input("Delete the password, TOTP and recovery codes and end all sessions? Type yes: ").strip() != "yes":
+            sys.exit("Nothing changed")
+        va.reset_auth()
+        print("Deleted. Nobody can sign in now: run `inkmate viewer password`.")
+    elif args.action == "setup":
+        if not va.is_fresh():
+            sys.exit("The setup wizard is only for a fresh install (no password, account or mail yet). "
+                     "Here: inkmate viewer password")
+        (va.auth_dir() / "setup-open").touch()
+        print(f"Setup window open for {va.setup_window() // 60} minutes: {va.setup_url()}")
     elif args.action == "logout-all":
-        n = sessions_clear()
-        print(f"Signed out everywhere ({n} session{'s' if n != 1 else ''} ended; unused sign-in links cancelled).")
+        n = va.sessions_clear()
+        print(f"Signed out everywhere ({n} session{'s' if n != 1 else ''} ended).")
     else:
-        n = sessions_valid()
-        print(f"{n} signed-in session{'s' if n != 1 else ''} (each lasts {SESSION_TTL // 86400} days, renewed while used).")
+        try:
+            until = float((va.auth_dir() / "setup-until").read_text())
+        except (OSError, ValueError):
+            until = 0
+        n = va.sessions_valid()
+        print(f"State: {va.state()}\n"
+              f"Password and TOTP: {'set' if auth else 'not set'}\n"
+              f"Secured on: {va.secured_on() or '-'}\n"
+              f"Setup window: {'open at ' + va.setup_url() if va.state() == 'fresh' and until > time.time() else 'closed'}\n"
+              f"Claude token: {'set' if (va.claude_token_status() or {}).get('set') else 'not set'}\n"
+              f"{n} signed-in session{'s' if n != 1 else ''} (each lasts {va.SESSION_TTL // 86400} days, renewed while used).")
 
 
 # ---------- agent API: drafts from other agents (POST /agent/v1/drafts) ----------
@@ -548,6 +506,10 @@ class AgentError(Exception):
     def __init__(self, code, msg):
         super().__init__(msg)
         self.code = code
+
+
+def _h(secret):
+    return hashlib.sha256(secret.encode()).hexdigest()
 
 
 def _agents_dir():
@@ -887,6 +849,7 @@ def agent_status(agent, draft):
 
 def agent_cmd(args):
     """`inkmate agent add NAME [--accounts a,b] | list | revoke NAME`: tokens for the agent API (drafts only)."""
+    import viewerauth
     if args.action in ("add", "revoke") and not args.name:
         sys.exit(f"inkmate agent {args.action} NAME")
     if args.action == "add":
@@ -896,7 +859,7 @@ def agent_cmd(args):
             sys.exit(str(e))
         print(f"Agent {args.name.lower()} added. Its token (shown only now; give it to that agent, e.g. as "
               f"INKMATE_AGENT_TOKEN):\n  {token}\nIt can only create drafts (new mails) and read their status; "
-              f"you still approve every mail. API: {viewer_url()}/agent/v1/drafts (docs/agent-api.md)")
+              f"you still approve every mail. API: {viewerauth.public_url()}/agent/v1/drafts (docs/agent-api.md)")
     elif args.action == "revoke":
         print(f"Agent {args.name} revoked." if agent_revoke(args.name) else f"No agent {args.name}.")
     else:
@@ -3843,6 +3806,10 @@ def account_add(args):
     signature_write(f"{id}.txt", sig_text)
     write_atomic(ROOT / "config" / "accounts" / f"{id}.json", cfg_text)  # last: no account file unless all is saved
     print(f"Account {id!r} saved ({ROOT / 'config'}).")
+    if os.environ.get("INKMATE_SECRETS_DIR"):
+        import viewerauth  # so a viewer set up by someone else does not go unnoticed
+        if viewerauth.secured_on():
+            print(f"Viewer secured on {viewerauth.secured_on()}.")
     do_login = args.login_now if args.login_now is not None else (False if ni else read_line("Sign in now? [Y/n] ").strip().lower() in ("", "y", "yes"))
     if do_login:
         login(argparse.Namespace(acct=id, account=None))
@@ -4156,8 +4123,12 @@ def build_parser():
     s.add_argument("action", choices=["add", "list", "revoke"])
     s.add_argument("name", nargs="?")
     s.add_argument("--accounts", help="add: the only accounts this agent may send from (comma-separated; default any)")
-    s = add("viewer", viewer_cmd, help="viewer sign-in: link (one-time sign-in link), logout-all, status")
-    s.add_argument("action", choices=["link", "logout-all", "status"])
+    s = add("viewer", viewer_cmd, help="viewer sign-in: password [--generate] [--logout-all], totp setup|reset|status, "
+            "auth reset, setup (reopen the first-run wizard), status, logout-all")
+    s.add_argument("action", choices=["password", "totp", "auth", "setup", "status", "logout-all"])
+    s.add_argument("sub", nargs="?", choices=["setup", "reset", "status"])
+    s.add_argument("--generate", action="store_true", help="password: make a random one and print it")
+    s.add_argument("--logout-all", action="store_true", help="password: also end all sessions")
     s = add("serve", serve, help="web viewer with automatic sync")
     s.add_argument("--port", type=int, default=8025)
     s.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 only inside the container)")

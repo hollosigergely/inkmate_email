@@ -1,0 +1,9 @@
+# Your own Caddy: paste into your Caddyfile. `mail:8025` = wherever your proxy reaches the viewer (docs/STACK.md).
+# Never forward the setup port (8026).
+inkmate.example.org {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	@agent path /agent/*
+	respond @agent 404
+	reverse_proxy mail:8025
+}

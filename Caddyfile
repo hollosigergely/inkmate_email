@@ -1,0 +1,32 @@
+# Mode 3 (compose profile "proxy"): HTTPS in front of the viewer, certificates from Let's Encrypt. See docs/STACK.md.
+# Everything that differs per machine comes from .env; nothing here names a domain or an address.
+{
+	admin off
+	email {$INKMATE_ACME_EMAIL:""}
+	acme_ca {$INKMATE_ACME_CA}
+	servers {
+		protocols h1 h2
+	}
+}
+
+# INKMATE_TLS picks one: "acme" (Let's Encrypt, default) or "internal" (Caddy's own CA, for tests in the LAN)
+(tls-acme) {
+}
+(tls-internal) {
+	tls internal
+}
+
+{$INKMATE_DOMAIN} {
+	import tls-{$INKMATE_TLS}
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	# the agent API is for this machine only
+	@agent path /agent/*
+	respond @agent 404
+	# Optional extra layers, off by default:
+	#   @outside not remote_ip 192.0.2.0/24
+	#   respond @outside 403
+	# Only ever the viewer's port: never the setup wizard (8026).
+	# No response timeout (the long poll /api/ui); WebSockets (/term/) pass by themselves.
+	reverse_proxy mail:8025
+}

@@ -18,9 +18,22 @@ services:
     <<: *common
     build: { context: ., dockerfile: Dockerfile.mail }
     image: inkmate-mail
-    ports: ["127.0.0.1:${VIEWER_PORT:-8025}:8025"]   # the viewer: this machine only
+    ports:
+      - "127.0.0.1:${VIEWER_PORT:-8025}:8025"         # the viewer: this machine only
+      - "127.0.0.1:${SETUP_PORT:-8026}:8026"          # first-run wizard: only ever on loopback, never behind a proxy
     environment:
-      INKMATE_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025}
+      # this machine, plus the public name(s) of remote use (empty entries are ignored)
+      INKMATE_ALLOWED_HOSTS: localhost:${VIEWER_PORT:-8025},127.0.0.1:${VIEWER_PORT:-8025},${INKMATE_DOMAIN:-},${INKMATE_ALLOWED_HOSTS:-}
+      INKMATE_SETUP_HOSTS: localhost:${SETUP_PORT:-8026},127.0.0.1:${SETUP_PORT:-8026}
+      INKMATE_SETUP_WINDOW: ${INKMATE_SETUP_WINDOW:-600}   # seconds the wizard is open after a start (fresh install only)
+      # remote use behind TLS. INKMATE_DOMAIN (our Caddy) sets them all; behind your own proxy set them in .env
+      INKMATE_PUBLIC_URL: ${INKMATE_PUBLIC_URL:-${INKMATE_DOMAIN:+https://${INKMATE_DOMAIN:-}}}
+      INKMATE_TRUSTED_PROXY: ${INKMATE_TRUSTED_PROXY:-${INKMATE_DOMAIN:+caddy}}
+      INKMATE_COOKIE_SECURE: ${INKMATE_COOKIE_SECURE:-${INKMATE_DOMAIN:+1}}
+      INKMATE_COOKIE_NAME: ${INKMATE_COOKIE_NAME:-${INKMATE_DOMAIN:+inkmate}}
+      INKMATE_CLAUDE_SECRETS_DIR: /claude-secrets
+      INKMATE_CLAUDE_OWN_LOGIN: /data-rw/.ttyd/own-login   # there when Claude was signed in inside its terminal
+      INKMATE_SETUP_PEERS: ${INKMATE_SETUP_PEERS:-}
       INKMATE_TTYD: claude:7681                      # Claude terminal, reached only through the viewer's /term/ proxy
       INKMATE_TTYD_CRED: /data-rw/.ttyd/cred
       INKMATE_CLAUDE_THEMES: /data-rw/.claude-theme    # the terminal's Claude Code theme, in the viewer's colours
@@ -29,6 +42,7 @@ services:
       - data-ro:/data-ro                         # maildir sent state config (claude: read-only)
       - data-rw:/data-rw                         # drafts attachments files (+ .ttyd credential), both rw
       - secrets:/secrets                              # mail tokens/passwords: this container only
+      - claude-secrets:/claude-secrets                # the Claude token, saved from the viewer (write-only there)
     healthcheck:                                      # healthy = the viewer answers (/healthz: no sign-in, no data)
       test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8025/healthz', timeout=4)"]
       interval: 5s
@@ -46,9 +60,38 @@ services:
       - data-ro:/data-ro:ro                      # read-only: maildir sent state config
       - data-rw:/data-rw                         # drafts attachments files (+ .ttyd credential): read-write
       - claude-home:/home/claude                      # Claude Code settings and history
-      - claude-secrets:/claude-secrets                # `claude setup-token` token: this container only
+      - claude-secrets:/claude-secrets                # `claude setup-token` token (mail writes it too)
     # no ports: the terminal is reachable only through the viewer (mail container, /term/)
     # never mounted here: `secrets`; no web/ code
+
+  # Mode 3, only with COMPOSE_PROFILES=proxy (and INKMATE_DOMAIN) in .env: HTTPS with Let's Encrypt. docs/STACK.md
+  caddy:
+    profiles: [proxy]
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7   # 2.11
+    read_only: true
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    tmpfs: ["/tmp"]
+    ports:
+      - "${PROXY_BIND:-0.0.0.0}:${PROXY_HTTP_PORT:-80}:80"
+      - "${PROXY_BIND:-0.0.0.0}:${PROXY_HTTPS_PORT:-443}:443"
+    environment:
+      INKMATE_DOMAIN: ${INKMATE_DOMAIN:-}
+      INKMATE_ACME_EMAIL: ${INKMATE_ACME_EMAIL:-}      # optional: Let's Encrypt expiry notices
+      INKMATE_ACME_CA: ${INKMATE_ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+      INKMATE_TLS: ${INKMATE_TLS:-acme}                # internal = Caddy's own CA (test in the LAN)
+    command:                                           # no domain: say so instead of serving something else
+      - sh
+      - -c
+      - '[ -n "$$INKMATE_DOMAIN" ] || { echo "Set INKMATE_DOMAIN in .env (or remove COMPOSE_PROFILES=proxy)"; exit 1; }; [ -n "$$INKMATE_ACME_EMAIL" ] || unset INKMATE_ACME_EMAIL; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data                               # account and certificates
+      - caddy-config:/config
+    depends_on:
+      mail: { condition: service_healthy }
 
 volumes:                    # explicit names (docker-compose.test.yml renames them, so tests never touch these)
   data-ro:        { name: inkmate-data-ro }
@@ -56,3 +99,5 @@ volumes:                    # explicit names (docker-compose.test.yml renames th
   secrets:        { name: inkmate-secrets }
   claude-home:    { name: inkmate-claude-home }
   claude-secrets: { name: inkmate-claude-secrets }
+  caddy-data:     { name: inkmate-caddy-data }
+  caddy-config:   { name: inkmate-caddy-config }

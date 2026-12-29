@@ -1,0 +1,20 @@
+# Your own Traefik: a dynamic configuration file (file provider). `mail:8025` = wherever Traefik reaches the viewer
+# (docs/STACK.md). Traefik keeps Host, sets X-Forwarded-For and passes WebSockets by itself.
+# Never forward the setup port (8026). /agent/ is left out of the rule: Traefik answers it with 404.
+http:
+  routers:
+    inkmate:
+      rule: "Host(`inkmate.example.org`) && !PathPrefix(`/agent`)"
+      service: inkmate
+      middlewares: [inkmate-hsts]
+      tls:
+        certResolver: letsencrypt   # your resolver's name
+  services:
+    inkmate:
+      loadBalancer:
+        servers:
+          - url: "http://mail:8025"
+  middlewares:
+    inkmate-hsts:
+      headers:
+        stsSeconds: 31536000

@@ -1,6 +1,6 @@
 # Plan: password + TOTP login, first-run wizard, and three deployment modes (local, own proxy, own Caddy)
 
-Status: **plan, revised 2026-12-21, nothing built yet.** Goal: sign in to the viewer from other computers and phones
+Status: **steps 0-7 built (2026-12-29); step 8 (staged exposure) open.** Goal: sign in to the viewer from other computers and phones
 (Android, iOS) without a shell on the host, reachable over HTTPS, and set up the first password without a shell
 secret. Keeps the design principles of TODO.md ("remote-ready", every call authenticated).
 
@@ -22,6 +22,12 @@ Decided 2026-12-21:
   limited time. It sets password + TOTP. The **Claude token** is entered afterwards, from a signed-in session.
 - **The wizard is never offered once an account or mail exists.** Deleting `auth.json` does not reopen it.
   Recovery on an existing install is a host-shell command (`viewer password`).
+
+Decided 2026-12-29 (while building):
+- The setup wizard answers only loopback and the Docker gateway, not other containers (3.2).
+- A new Claude token: the waiting terminal starts Claude by itself; a replaced one applies at the next terminal session.
+- Changed from the text below: the client IP is the **last** `X-Forwarded-For` entry, not the first (3.4): the first is
+  whatever the client sent.
 
 ## 1. What exists (read from the code, 2026-12-20)
 

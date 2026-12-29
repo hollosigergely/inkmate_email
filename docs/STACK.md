@@ -5,14 +5,14 @@ Two containers, one screen at http://localhost:8025 (this machine only):
 | | `mail` | `claude` |
 |---|---|---|
 | does | sync (IMAP download; on the server only my actions: read flag of mails I open, stars, mails I delete to the Trash, the copy of a sent mail in Sent), viewer, **send** ("Approve & send"), account commands | Claude Code in a browser terminal; reads mail, writes drafts |
-| secrets | volume `inkmate-secrets` (mail tokens / app passwords, mode 600) | volume `inkmate-claude-secrets` (Claude token) only |
+| secrets | volume `inkmate-secrets` (mail tokens / app passwords, viewer sign-in, mode 600) and `inkmate-claude-secrets` (to save the Claude token) | volume `inkmate-claude-secrets` (Claude token) only |
 | network | only the mail servers of your accounts, their login endpoint, and `claude:7681` | only Anthropic (api, console, claude.ai, statsig) |
 | data volumes | `inkmate-data-ro` (maildir, sent, state, **config**) and `inkmate-data-rw` (drafts, attachments, files, signatures, ui): both read-write | `inkmate-data-ro` **read-only** (reads mail, sent/, accounts, writes nothing there); `inkmate-data-rw` read-write |
-| ports | `127.0.0.1:8025` | none (the terminal is reached through the viewer's `/term/` proxy) |
+| ports | `127.0.0.1:8025` (viewer) and `127.0.0.1:8026` (first-run wizard) | none (the terminal is reached through the viewer's `/term/` proxy) |
 
 **Self-contained**: the code is baked into the images and nothing from this folder is mounted. Data *and account
 configuration* live in Docker named volumes: `inkmate-data-ro`, `inkmate-data-rw`, `inkmate-secrets` (mail only),
-`inkmate-claude-secrets` and `inkmate-claude-home` (claude only). `/app/data/Maildir`, `config`, `drafts`, ... are symlinks
+`inkmate-claude-secrets` (Claude token) and `inkmate-claude-home` (claude only). `/app/data/Maildir`, `config`, `drafts`, ... are symlinks
 into `/data-ro` and `/data-rw`. Both containers run as the fixed user uid/gid 10001, which owns the volumes. The mail
 entrypoint creates the subfolders on first start, and `claude` starts only after `mail` is healthy.
 The images ship only example account files (`config/accounts/*.disabled`), no account. Adding an account needs **no rebuild**.
@@ -36,15 +36,38 @@ muted text.
 
 ```
 docker compose build
-docker compose up -d                                   # open http://localhost:8025  (VIEWER_PORT=8026 to change the port)
-docker compose exec mail inkmate viewer link           # one-time sign-in link for the viewer (also in `docker compose logs mail`)
+docker compose up -d                                   # open http://localhost:8025  (VIEWER_PORT=8030 to change the port; 8026 is the setup wizard)
+                                                       # fresh install: set the password + TOTP at http://localhost:8026
 docker compose exec mail inkmate account add outlook   # or gmail / imap; prompts for everything, offers to sign in
 ```
-**Viewer sign-in.** Everything the viewer serves (mail, drafts, Approve & send, the Claude terminal) needs a session.
-`inkmate viewer link` prints a link that works once, within 10 minutes; opening it sets a cookie (HttpOnly,
-SameSite=Strict, per port) and you stay signed in for 30 days, renewed while you use the viewer, across browser and
-stack restarts. While nobody is signed in, the mail container prints a link at start. `inkmate viewer status` counts
-sessions; `inkmate viewer logout-all` ends them all (and cancels unused links). A new browser or device needs a new link.
+**Which containers start.** `docker compose up -d` starts **two**: `mail` and `claude`, on `127.0.0.1` only. The third,
+`caddy` (HTTPS with Let's Encrypt), belongs to the compose profile `proxy` and is skipped unless that profile is on.
+Turn it on with two lines in a file named `.env` in this folder (git-ignored), then run `docker compose up -d` again:
+```
+COMPOSE_PROFILES=proxy
+INKMATE_DOMAIN=inkmate.example.org     # without it caddy stops with a message
+```
+`docker compose config --services` shows what would start. Put the profile in `.env` rather than using `--profile proxy`:
+the domain also configures `mail`, and `down`, `stop` and `logs` then include `caddy` too. To turn it off again, run
+`docker compose down`, remove both lines, `docker compose up -d`. Behind a proxy of your own you keep the two containers.
+The details and what Caddy needs from your network: [Remote use](#remote-use-three-modes).
+
+**Viewer sign-in.** Everything the viewer serves (mail, drafts, Approve & send, the Claude terminal) needs a session,
+which starts from **password + a 6-digit TOTP code** (any authenticator app) on the sign-in page; a session lasts
+30 days, renewed while you use the viewer (HttpOnly, SameSite=Strict cookie).
+
+- **Fresh install** (no password, account or mail yet): open `http://localhost:8026` within 10 minutes of the start and
+  follow the wizard (password, QR code, one code, 10 recovery codes). Nothing is saved before its last step. Window
+  over: `docker compose restart mail` or `docker compose exec mail inkmate viewer setup`. From another machine:
+  `ssh -L 8026:127.0.0.1:8026 host`. The port is published on the host's loopback only (`SETUP_PORT` changes it).
+- **Install from before passwords**: signed-in browsers keep working; click **Set password** in the viewer, or run
+  `docker compose exec mail inkmate viewer password`. With no signed-in browser left, only the command works.
+- **Recovery**: a recovery code on the sign-in page; lost phone: `inkmate viewer totp reset`; forgotten password:
+  `inkmate viewer password`. The wizard is never offered again once an account or mail exists.
+- The person icon in the viewer lists the signed-in browsers and signs them out; `inkmate viewer logout-all` ends all.
+- Failed attempts are limited: after 3 per client in 15 minutes a lock that doubles (30 s up to 15 min); after 20 from
+  anywhere, one attempt per minute.
+
 `account add` asks for id, address, display name, signature, and for Outlook the **tenant** (`organizations` or `common`)
 and the **application (client) ID of your own Entra app registration** (no client ID is shipped). Use `docker compose
 run --rm mail inkmate account add ...` if the stack is not running. The new account is picked up by the viewer's next sync;
@@ -54,11 +77,54 @@ Manage with `inkmate account list|remove ID [--purge]|rename OLD NEW|default ID|
 
 ## Claude sign-in (once)
 
-Run `claude setup-token` somewhere (uses your subscription), then
+Run `claude setup-token` on any computer with Claude Code (uses your subscription), then in the viewer click
+**Connect Claude** and paste the token. Claude starts by itself in the terminal pane. The viewer can save and replace
+the token (person icon → **Claude token…**) but never shows it. A replaced token applies when you next restart the
+terminal session (`/exit` in it). On the host it also works as before:
 ```
 docker compose run --rm claude set-token     # paste the token (hidden); this also starts `mail` (dependency)
-docker compose up -d claude
 ```
+Instead of a token you can sign Claude Code in inside its terminal ("Sign in in the terminal instead").
+
+## Remote use: three modes
+
+Password + TOTP and everything above apply in all three; only settings (in `.env`) and what runs in front differ.
+**Use the password over a network only with TLS.**
+
+**1. Local only** (default, `docker compose up -d`): `127.0.0.1:8025`, no certificate, nothing to set.
+
+**2. Behind your own proxy** (Caddy, nginx, Traefik): snippets in [proxy/](proxy/). The proxy must keep `Host`,
+forward WebSockets (`/term/`), set no response timeout (long poll `/api/ui`), set `X-Forwarded-For`, answer 404 for
+`/agent/*` and never forward port 8026. To reach the viewer, join `mail` to the proxy's Docker network
+([proxy/docker-compose.proxy-network.yml](proxy/docker-compose.proxy-network.yml)); a proxy on the host itself uses
+`127.0.0.1:8025`. In `.env`:
+```
+INKMATE_ALLOWED_HOSTS=inkmate.example.org
+INKMATE_PUBLIC_URL=https://inkmate.example.org
+INKMATE_COOKIE_SECURE=1
+INKMATE_TRUSTED_PROXY=caddy       # the proxy's container name, address or network: whose X-Forwarded-For is believed
+```
+A proxy on the host arrives from the compose network's gateway address: put that as `INKMATE_TRUSTED_PROXY`
+(`docker network inspect inkmate_default`).
+
+**3. With our Caddy container**, Let's Encrypt certificates. In `.env`:
+```
+COMPOSE_PROFILES=proxy
+INKMATE_DOMAIN=inkmate.example.org
+# INKMATE_ACME_EMAIL=you@example.org                                        # expiry notices
+# INKMATE_ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory    # first try: Let's Encrypt staging
+# INKMATE_TLS=internal                                                      # test in the LAN, Caddy's own CA
+# PROXY_BIND=192.168.1.10                                                   # publish 80/443 on one address only
+```
+The domain sets the allowed host, the public address, the `Secure` cookie and the trusted proxy by itself. Needs: a DNS
+record for the domain pointing here, and ports 80 and 443 reaching this machine. `127.0.0.1:8025` and `:8026` stay.
+Safari may refuse the `Secure` cookie on `http://localhost` (not checked); other browsers accept it.
+
+**Expose it in stages**, each only after the one before worked: (A) `tests/proxy_smoke.sh` on a test stack; (B) one LAN
+address (`PROXY_BIND`) with `INKMATE_TLS=internal`: sign in from a phone and a second computer, try wrong passwords;
+(C) internet with the staging CA: certificate issued, logs show real client addresses, 8026 closed from outside;
+(D) production CA, and watch `docker compose logs mail caddy` for a week. Stop: `docker compose stop caddy`, then
+`inkmate viewer logout-all`.
 
 ## Daily use
 
@@ -154,10 +220,28 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
   call `/api/send`. Now every `/api/*` and `/term/` request needs a session; without one there is only the sign-in
   page, the icons and `/healthz` (Docker's health check). Inline images of a mail (`cid:`) are the one exception: the
   mail body runs in a sandboxed iframe, whose requests carry no cookie, so the signed-in body links each image with an
-  HMAC signature valid for exactly that image of that mail for 12 hours (key new at every start). Sessions and one-time codes are stored only as SHA-256 hashes in
+  HMAC signature valid for exactly that image of that mail for 12 hours (key new at every start). Sessions are stored only as SHA-256 hashes, the password as an argon2id hash, the TOTP secret as is, all in
   the `secrets` volume (`/secrets/viewer/`, mail container only). Not covered: a program running as you can still read
   your browser's cookies; this stops programs and agents that only make HTTP requests. The design is remote-ready: for
-  use from other machines, put TLS in front and set `INKMATE_COOKIE_SECURE=1` (the API stays the same).
+  use from other machines, put TLS in front and set `INKMATE_COOKIE_SECURE=1` (the API stays the same); do not use the
+  password over a network without TLS. The setup wizard has no sign-in: during its 10 minutes on a fresh install,
+  anything that can reach the port could claim the viewer (a local user on a shared machine). You would notice (the
+  wizard is gone, `account add` prints "Viewer secured on …"): `inkmate viewer auth reset`, then `viewer password`.
+  The wizard answers only this machine (loopback and the Docker gateway), never another container, such as one on your
+  proxy's network. If your Docker shows the host with another address, the log says which one was refused:
+  `INKMATE_SETUP_PEERS`.
+- A signed-in session can do what you can: read and delete mail, Approve & send, use the Claude terminal and replace
+  the Claude token. Hence TOTP and the staged exposure.
+- The `mail` container holds the Claude token too (to save it from the viewer): a compromise of `mail` exposes it. The
+  `claude` container still never sees mail secrets or the sign-in.
+- The agent API is for this machine only: the proxies answer 404 for `/agent/*`, and the viewer refuses it from the
+  trusted proxy. Caddy's certificates live in `inkmate-caddy-data` (not backed up: they are issued again, mind Let's
+  Encrypt's rate limits).
+- Libraries (`requirements.txt`: argon2-cffi, pyotp, segno and their dependencies): installed into the mail image at
+  build time, every file checked by hash; to update, change version and hashes and rebuild. Nothing is fetched at
+  runtime.
+- Backup: the sign-in lives in the secrets volume, so only `stack-backup.sh --with-secrets` keeps it. A restore
+  without it never reopens the wizard (accounts and mail are there): run `viewer password`.
 - Agent API (`/agent/v1/drafts`, [agent-api.md](agent-api.md)): other agents use a bearer token per agent (`inkmate agent
   add`; only its SHA-256 is kept, in `/secrets/agents/`). A token can only create new-mail drafts and read, change or
   withdraw its own waiting drafts (only from the version it last saw: your edits are never overwritten unseen); it is not accepted on `/api/*` or `/term/`, and the browser session is not accepted on `/agent/`.
@@ -166,7 +250,10 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
 
 ## Testing
 
+- `tests/proxy_smoke.sh`: our Caddy (test name, `tls internal`) in front of a test stack: HTTPS sign-in, Secure cookie,
+  WebSocket, long poll, `/agent/` 404, the wizard out of reach, real client address.
 - `python3 tests/test_inkmate.py`: offline tests (fake accounts, mock SMTP, account add/list/remove, client-ID requirement).
+  Needs the libraries: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`, then run it with `.venv/bin/python`.
 - `tests/stack_smoke.sh [project]`: with a stack running, checks firewalls, secrets isolation and capabilities.
 - `tests/greenmail_e2e.sh`: full end-to-end test against a fake mail server (below).
 

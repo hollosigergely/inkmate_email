@@ -433,6 +433,14 @@
                font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
   dialog .btns { display:flex; gap:10px; justify-content:flex-end; margin-top:16px; }
   dialog button { padding:8px 16px; border-radius:10px; border:1px solid var(--line2); background:var(--solid); cursor:pointer; }
+  dialog .sess { display:flex; gap:18px; align-items:center; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); min-width:340px; }
+  dialog .sess small { display:block; color:var(--muted); }
+  dialog .sess .chip { margin-left:8px; }
+  #noclaude { position:relative; z-index:1; display:flex; gap:12px; align-items:center; justify-content:center; flex:none; padding:4px 0 8px; color:var(--muted); }
+  #noclaude[hidden] { display:none; }
+  dialog input.token { width:100%; box-sizing:border-box; padding:8px 10px; border:1px solid var(--line2); border-radius:8px; background:var(--solid); color:var(--text); font:inherit; }
+  a.ibtn { text-decoration:none; }
+  a.ibtn[hidden] { display:none; }
   dialog button.go { background:linear-gradient(135deg, var(--fill1), var(--fill2)); color:var(--on-accent); border-color:transparent; font-weight:650; }
   .toast { position:fixed; z-index:20; bottom:18px; right:18px; background:var(--solid2); color:var(--text); border:1px solid var(--line2); padding:10px 16px;
            border-radius:12px; font-size:12px; box-shadow:var(--pop-shadow); animation:pop .18s ease-out; }
@@ -463,7 +471,10 @@
     <option value="g">Terminal</option><option value="h">Plum</option><option value="j">Claude graphite</option></select>
   <button id="theme" class="ibtn icon" title="Theme"></button>
   <button id="claude" class="ibtn primary" data-icon="terminal" title="Claude terminal" hidden>Claude</button>
+  <a id="setpw" class="ibtn" href="/setup-password" title="This viewer has no password yet" hidden>Set password</a>
+  <button id="sessions" class="ibtn icon" data-icon="user" title="Signed-in browsers, sign out"></button>
 </header>
+<div id="noclaude" hidden><span>Claude is not connected.</span> <button class="ibtn">Connect Claude</button></div>
 <div id="app" class="side">
   <div id="work">
     <nav id="folders" class="pane"></nav>
@@ -518,6 +529,7 @@ const ICONS = {
   download: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"],
   bell: ["M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9", "M13.73 21a2 2 0 0 1-3.46 0"],
   terminal: ["M4 17l6-6-6-6", "M12 19h8"],
+  user: ["M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2", "M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"],
   side: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M15 3v18"],
   bottom: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 15h18"],
   x: ["M18 6 6 18", "M6 6l12 12"],
@@ -589,6 +601,60 @@ function actionToast(msg, label, fn, ms = 15000) {  // a toast with one button (
   document.body.append(t); setTimeout(() => t.remove(), ms);
 }
 
+/* ---------- the Claude token: saved here, read by the Claude container; never shown again ---------- */
+const claudeMissing = () => !!S.state?.claude_token && !S.state.claude_token.connected;
+function claudeDialog() {
+  const dlg = $("dlg"), have = S.state?.claude_token?.set;
+  const input = el("input", { type: "password", class: "token", autocomplete: "off", placeholder: "paste the token here" });
+  const save = async () => {
+    try {
+      const status = await api("/api/claude-token", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                     body: JSON.stringify({ token: input.value }) });
+      S.state.claude_token = status; $("noclaude").hidden = true; dlg.close();
+      toast(have ? "Token saved. It applies when you restart the terminal session (/exit)." : "Claude is connected", 6000);
+      if (!have && S.state.terminal) setTerm(true);
+    } catch (e) { toast(e.message, 6000); }
+  };
+  input.onkeydown = e => { if (e.key === "Enter") save(); };
+  dlg.replaceChildren(el("h3", {}, have ? "Replace the Claude token" : "Connect Claude"),
+    el("p", {}, "On any computer with Claude Code run ", el("code", {}, "claude setup-token"),
+      " (it uses your subscription) and paste the token it prints."), input,
+    el("div", { class: "btns" },
+      have ? null : el("button", { onclick: () => { dlg.close(); setTerm(true, true); } }, "Sign in in the terminal instead"),
+      el("button", { onclick: () => dlg.close() }, "Cancel"),
+      el("button", { class: "go", onclick: save }, "Save")));
+  if (!dlg.open) dlg.showModal();
+}
+$("noclaude").querySelector("button").onclick = claudeDialog;
+
+/* ---------- signed-in browsers (sessions) ---------- */
+async function showSessions() {
+  const dlg = $("dlg");
+  const { sessions } = await api("/api/sessions");
+  const revoke = async body => {
+    try {
+      await api("/api/sessions/revoke", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    } catch (e) { if (e.status !== 401) toast("Not signed out: " + e.message, 5000); }
+    if (body.all) location.reload(); else await showSessions().catch(() => {});
+  };
+  const signOut = async () => {  // fetch, not a form: this page sends no referrer, so a form would send "Origin: null"
+    await fetch("/logout", { method: "POST", redirect: "manual" });
+    location.reload();
+  };
+  const day = ts => ts ? new Date(ts * 1000).toLocaleDateString() : "?";
+  const rows = sessions.map(s => el("div", { class: "sess" },
+    el("div", {}, el("b", {}, s.label), s.current ? el("span", { class: "chip" }, "this browser") : null,
+      el("small", {}, [s.ip, "last used " + day(s.last_used), s.method === "link" ? "signed in by link" : null].filter(Boolean).join(" · "))),
+    el("button", { class: s.current ? "me" : "", onclick: s.current ? signOut : () => revoke({ id: s.id }) }, "Sign out")));
+  dlg.replaceChildren(el("h3", {}, "Signed-in browsers"), ...rows,
+    el("div", { class: "btns" },
+      S.state?.claude_token && S.state.terminal ? el("button", { onclick: claudeDialog }, "Claude token…") : null,
+      el("button", { onclick: () => revoke({ all: true }) }, "Sign out everywhere"),
+      el("button", { onclick: () => dlg.close() }, "Close")));
+  if (!dlg.open) dlg.showModal();
+}
+$("sessions").onclick = () => showSessions().catch(e => toast("Sessions: " + e.message, 4000));
+
 /* ---------- ambient background ---------- */
 function buildBg() {
   const bg = $("bg"), r = (a, b) => a + Math.random() * (b - a);
@@ -652,7 +718,8 @@ addEventListener("resize", () => {
 });
 
 /* ---------- Claude terminal pane ---------- */
-function setTerm(open) {
+function setTerm(open, anyway) {
+  if (open && !anyway && claudeMissing()) return claudeDialog();
   L.open = open; saveLayout();
   $("app").classList.toggle("open", open); $("claude").classList.toggle("on", open);
   if (CONV) drawConv();
@@ -794,7 +861,9 @@ async function poll() {
     const unread = new Set(st.accounts.flatMap(a => Object.entries(a.unread).flatMap(([f, ks]) => ks.map(k => rk(a.id, f, k)))));
     for (const id of read) if (!unread.has(id) && !marking.has(id)) read.delete(id);  // the server has it now
     if ($("claude").hidden !== !st.terminal) $("claude").hidden = !st.terminal;
-    if (first && st.terminal && L.open) setTerm(true);
+    $("setpw").hidden = st.auth !== "legacy";
+    $("noclaude").hidden = !(st.terminal && claudeMissing());
+    if (first && st.terminal && L.open && !claudeMissing()) setTerm(true);
     if (first && st.terminal) applyTermTheme();  // Claude Code's theme in the current colours
     if (!st.terminal && L.open && $("app").classList.contains("open")) $("app").classList.remove("open");
     if (st.version !== S.version) {

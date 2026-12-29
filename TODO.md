@@ -9,8 +9,9 @@ bound to 127.0.0.1; opening it later means TLS (e.g. a reverse proxy) and the bi
 
 1. ~~**Viewer login (closes the `/api/send` gap).**~~ Done 2026-12-16: every `/api/*` and `/term/` request needs a
    session (HttpOnly SameSite=Strict cookie, 30 days, renewed while used) from a one-time link (`inkmate viewer link`,
-   10 minutes; printed at start while nobody is signed in); `viewer logout-all`. Later, for remote use: a password or
-   passkey in front, TLS, `INKMATE_COOKIE_SECURE=1`.
+   10 minutes; printed at start while nobody is signed in); `viewer logout-all`. Since 2026-12-29 password + TOTP and a
+   first-run wizard instead of links (docs/login-tls-plan.md, steps 0-4). Claude token in the viewer and the
+   proxy/Caddy modes: steps 5-7. Open: the staged exposure (step 8, mine); later passkeys.
 2. ~~**Agent API for drafts from other agents (local now, remote later).**~~ Done 2026-12-16 (docs/agent-api.md,
    example skill docs/skills/inkmate-draft/). As planned:
    - `POST /agent/v1/drafts`: a **new mail only** (agent drafts are mostly new mails; replies stay with the Claude

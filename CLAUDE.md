@@ -103,9 +103,14 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
 - `check drafts/<file>.eml`: approval summary (sending account, recipients, attachments with sizes and short
   SHA-256, encoded size, draft SHA-256, problems).
 - `send drafts/<file>.eml`: sends one draft, moves it to `sent/`. My own command; **Claude never runs it (see top).**
-- `viewer link|logout-all|status`: viewer sign-in. Every viewer request (`/api/*`, `/term/`) needs a session (cookie,
-  30 days, renewed while used) that starts from a one-time link (`inkmate viewer link`, 10 minutes; printed at start
-  while nobody is signed in). My command: Claude never runs `viewer link` (it prints a secret).
+- `viewer password|totp|auth|setup|status|logout-all`: viewer sign-in ([viewerauth.py](viewerauth.py), design in
+  [docs/login-tls-plan.md](docs/login-tls-plan.md)). Every viewer request (`/api/*`, `/term/`) needs a session (cookie,
+  30 days, renewed while used) that starts from **password + TOTP** (or a recovery code) on the sign-in page; no
+  password-only state, no sign-in links. A fresh install (no password, account or mail) is set up by a wizard on
+  `localhost:8026`, open 10 minutes after a start. An install from before passwords keeps its sessions and offers
+  "Set password". The viewer saves the Claude token (write-only); remote use: own proxy or our Caddy (profile
+  `proxy`), see [docs/STACK.md](docs/STACK.md). My commands: Claude never runs `viewer password`, `viewer totp`, `viewer auth`, `viewer setup` or
+  `docker compose run claude set-token` (they print or change secrets). Tests need `pip install -r requirements.txt`.
 - `agent add NAME [--accounts a,b]|list|revoke NAME`: tokens for the **agent API** (`POST /agent/v1/drafts`, see
   [docs/agent-api.md](docs/agent-api.md)): other agents ask for a **new mail** as a draft (no replies); it shows in Drafts
   marked "from agent NAME" and is sent only by my Approve & send. A token can only create drafts and read, change
@@ -128,8 +133,9 @@ Full reference of every command and option: [docs/inkmate.md](docs/inkmate.md).
   [docs/STACK.md](docs/STACK.md) and [README.md](README.md).
 
 ## Rules for Claude
-- Never print, read or look up tokens or passwords (files in the secrets volume, env vars), viewer sign-in links or
-  session cookies or agent tokens; never run `inkmate viewer link` or `inkmate agent add`.
+- Never print, read or look up tokens or passwords (files in the secrets volume, env vars), TOTP secrets, recovery
+  codes, session cookies or agent tokens; never run `inkmate agent add` or the `viewer` commands above, never open the
+  setup wizard, submit the sign-in page or save a Claude token on a live stack (test stacks only).
 - **Design principle: remote-ready.** Inkmate may later be reached from other machines: features work over HTTP (no
   shared files, no localhost assumptions), every call is authenticated (also on localhost), large data is paged.
 - **Write drafts with `inkmate draft`, never hand-written MIME.** It sets To, Subject, `In-Reply-To`, `References`,

@@ -1,6 +1,6 @@
 // Browser test of Claude steering the viewer (inkmate ui / propose) with headless Chrome over the DevTools protocol
 // (node >= 22, google-chrome). It opens the Claude terminal pane only to check its colours.
-//   BASE=http://localhost:8061 LOGIN=$BASE/login?code=... CLAUDE='inkmate' node tests/browser_claude.mjs
+//   BASE=http://localhost:8061 COOKIE=$(tests/setup_and_login.py ...) CLAUDE='inkmate' node tests/browser_claude.mjs
 // CLAUDE: the command that runs inkmate where Claude runs (e.g. `docker compose exec -T -u 10001 claude inkmate`).
 // Needs an account whose INBOX holds at least 4 mails, at least one of them unread. The test moves ONE of them to
 // the Trash (through an approved proposal) and writes the draft drafts/browser-claude.eml.
@@ -55,7 +55,9 @@ try {
   await connect();
   await send("Page.enable"); await send("Runtime.enable");
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
-  await send("Page.navigate", { url: process.env.LOGIN || BASE + "/" });
+  const [cookie, ...value] = (process.env.COOKIE || "").split("=");
+  if (cookie) await send("Network.setCookie", { name: cookie, value: value.join("="), url: BASE, httpOnly: true, sameSite: "Strict" });
+  await send("Page.navigate", { url: BASE + "/" });
   await until(`document.querySelectorAll("#folders a").length > 0`, "page loaded");
   await ev(`document.body.classList.add("still")`);
   const st = await get("/api/state");

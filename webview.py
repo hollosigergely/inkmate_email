@@ -5,6 +5,8 @@
   127.0.0.1) and accepts only the allowed Host headers (DNS-rebinding protection).
 - Runs `inkmate.py sync` every --interval seconds (that sync is read-only on the server), and keeps one read-only
   IMAP IDLE connection per account to its INBOX (push): a new mail there is synced within seconds.
+- Every request needs a session: password + TOTP (viewerauth.py). A fresh install is set up by a wizard on a second,
+  time-limited port that compose publishes on the host's loopback only.
 - The ONLY way to send from here is the "Approve & send" button: POST /api/send with the SHA-256
   of the draft the browser was shown; the server re-hashes the draft and sends only if identical.
 - Opening a mail marks it read, here and on the mail server. A mail Claude asks the viewer to show stays unread.
@@ -21,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import inkmate
+import viewerauth
 
 ROOT, CODE = inkmate.ROOT, inkmate.CODE
 DRAFTS = "Drafts"
@@ -575,7 +578,7 @@ def state():
     for p in sorted((ROOT / "ui" / "selections").glob("*.json")) if (ROOT / "ui" / "selections").is_dir() else []:
         h.update(f"ui/{p.name}/{p.stat().st_mtime_ns}\n".encode())
     h.update(json.dumps([(x["id"], x["status"]) for x in sels]).encode())
-    return {"version": h.hexdigest(), "accounts": accounts_out, "drafts": drafts, "starred": starred, "agent_drafts": agent_drafts,
+    return {"version": h.hexdigest(), "auth": viewerauth.state(), "claude_token": viewerauth.claude_token_status(), "accounts": accounts_out, "drafts": drafts, "starred": starred, "agent_drafts": agent_drafts,
             "default_account": inkmate.settings().get("default_account"),
             "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
@@ -687,17 +690,85 @@ PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'u
             "img-src 'self' data:; frame-src 'self'; frame-ancestors 'none'; connect-src 'self'")
 
 
-def signin_page(msg):
-    """What a browser without a session sees: how to get a sign-in link. No mail data."""
-    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Inkmate: sign in</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg">
-<style>body{{font:15px/1.55 system-ui,sans-serif;max-width:620px;margin:12vh auto;padding:0 20px;color:#1d2733}}
-code{{background:#eef2f6;padding:2px 6px;border-radius:5px}}h1{{font-size:20px}}.m{{color:#5a6b7d}}</style></head><body>
-<h1>Inkmate: not signed in</h1><p>{escape(msg)}</p>
-<p>Get a sign-in link: in the Inkmate folder run</p><p><code>docker compose exec mail inkmate viewer link</code></p>
-<p class="m">Open the printed link in this browser. It works once, within 10 minutes; after that you stay signed in
-for 30 days, renewed while you use the viewer. A link is also printed at start while nobody is signed in
-(<code>docker compose logs mail</code>).</p></body></html>"""
+# ---------- pages for a browser without a session (no scripts, no mail data) ----------
+
+def signin_page(error=""):
+    return viewerauth.page("sign in", (error and f'<p class="e">{escape(error)}</p>') + (
+        '<form method="post" action="/login">'
+        '<label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password" autofocus>'
+        '<label for="c">Code from your authenticator app</label>'
+        '<input id="c" type="text" name="code" inputmode="numeric" autocomplete="one-time-code">'
+        '<details><summary class="m">Use a recovery code instead</summary><label for="r">Recovery code</label>'
+        '<input id="r" type="text" name="recovery" autocomplete="off"></details>'
+        '<button class="go">Sign in</button></form>'))
+
+
+def closed_page(st, setup_open):
+    """Why nobody can sign in: fresh install (wizard open or closed) or no password set."""
+    if st == "fresh" and setup_open:
+        return viewerauth.page("setup pending", "<p>Open the setup address on the machine Inkmate runs on:</p>"
+                               f"<p><code>{escape(viewerauth.setup_url())}</code></p>")
+    if st == "fresh":
+        return viewerauth.page("setup window closed", "<p>Reopen it on the host:</p>"
+                               "<p><code>docker compose exec mail inkmate viewer setup</code></p>")
+    return viewerauth.page("no password set", "<p>Set one on the host, then sign in here:</p>"
+                           "<p><code>docker compose exec mail inkmate viewer password</code></p>")
+
+
+class SetupGate:
+    """The setup listener: runs only while the install is fresh and inside the window, which starts with the server
+    and again with `inkmate viewer setup`."""
+
+    def __init__(self, host, limiter):
+        self.host, self.limiter = host, limiter
+        self.started, self.srv, self.complained = time.time(), None, False
+
+    @property
+    def open(self):
+        return self.srv is not None
+
+    def until(self):
+        try:
+            asked = (viewerauth.auth_dir() / "setup-open").stat().st_mtime
+        except FileNotFoundError:
+            asked = 0
+        return max(self.started, asked) + viewerauth.setup_window()
+
+    def tick(self):
+        until = self.until()
+        want = time.time() < until and viewerauth.state() == "fresh"
+        mark = viewerauth.auth_dir() / "setup-until"  # for `inkmate viewer status`
+        if want and not self.srv:
+            port = viewerauth.setup_port()
+            try:
+                srv = ThreadingHTTPServer((self.host, port), SetupHandler)
+            except OSError as e:
+                if not self.complained:
+                    print(f"cannot open the setup port {port}: {e}", flush=True)
+                    self.complained = True
+                return
+            srv.daemon_threads = True
+            srv.hosts = viewerauth.setup_hosts(port)
+            srv.wizard = viewerauth.Wizard("/", ("fresh",), self.limiter)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.srv = srv
+            mark.write_text(str(int(until)))
+            print(f"First-run setup: open {viewerauth.setup_url()} on this machine (open until "
+                  f"{time.strftime('%H:%M', time.localtime(until))}).", flush=True)
+        elif not want and self.srv:
+            self.srv.shutdown()
+            self.srv.server_close()
+            self.srv = None
+            mark.unlink(missing_ok=True)
+            print(time.strftime("%H:%M:%S"), "setup port closed", flush=True)
+
+    def loop(self):
+        while True:
+            time.sleep(1)
+            try:
+                self.tick()
+            except (Exception, SystemExit) as e:
+                print("setup port:", e, flush=True)
 
 
 def ttyd_target():
@@ -759,47 +830,12 @@ def write_claude_theme(d):
     return True
 
 
-class Handler(BaseHTTPRequestHandler):
+class PageHandler(BaseHTTPRequestHandler):
+    """What both listeners share."""
     server_version = "mailview"
 
     def log_message(self, *a):
         pass
-
-    # ----- sign-in (a session cookie; see inkmate "viewer sign-in") -----
-    def cookie_name(self):
-        # per published port: two stacks on one machine (e.g. a test stack) do not sign each other out
-        port = self.headers.get("Host", "").rpartition(":")[2]
-        return "inkmate_" + (port if port.isdigit() else "80")
-
-    def session_ok(self):
-        """True if the request carries a valid session. A renewed session gets its cookie again (with the reply)."""
-        sid = None
-        for part in self.headers.get("Cookie", "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == self.cookie_name():
-                sid = v
-        r = inkmate.session_check(sid)
-        if r:
-            self._cookie = sid
-        return r is not None
-
-    def set_cookie_header(self, sid, max_age=inkmate.SESSION_TTL):
-        secure = "; Secure" if os.environ.get("INKMATE_COOKIE_SECURE") == "1" else ""  # behind TLS (remote use, later)
-        return f"{self.cookie_name()}={sid}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
-
-    def login(self, q):
-        sid = inkmate.login_code_use(q.get("code"))
-        if not sid:
-            return self.reply(403, signin_page("This sign-in link was already used or has expired."), "text/html",
-                              {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"})
-        print(time.strftime("%H:%M:%S"), "viewer: signed in (new session)", flush=True)
-        self.send_response(303)
-        self.send_header("Location", "/")  # also takes the code out of the address bar and history
-        self.send_header("Set-Cookie", self.set_cookie_header(sid))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
     def reply(self, code, body, ctype="application/json", headers=None):
         if isinstance(body, (dict, list)):
@@ -807,19 +843,34 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(body, str):
             body = body.encode()
             ctype += "; charset=utf-8" if "charset" not in ctype else ""
+        headers = {"Referrer-Policy": "no-referrer", **(headers or {})}
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
         if getattr(self, "_cookie", None):  # the session was renewed: the browser gets 30 more days
             self.send_header("Set-Cookie", self.set_cookie_header(self._cookie))
             self._cookie = None
-        for k, v in (headers or {}).items():
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def page(self, code, html, headers=None):
+        # same-origin, not no-referrer: with that a browser sends "Origin: null" with a form, and it would be refused
+        return self.reply(code, html, "text/html", {"Content-Security-Policy": viewerauth.PAGE_CSP,
+                                                    "Referrer-Policy": "same-origin", **(headers or {})})
+
+    def redirect(self, cookie=None):
+        self._cookie = None
+        self.send_response(303)
+        self.send_header("Location", "/")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def local(self):
         # Only the allowed Host headers: blocks DNS-rebinding pages from reading the mail.
@@ -833,9 +884,158 @@ class Handler(BaseHTTPRequestHandler):
 
     def body_bytes(self, limit):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > limit:
+        if n < 0 or n > limit:
             raise OverflowError
         return self.rfile.read(n)
+
+    def form(self):
+        """The fields of a submitted form, or None after an error reply. Needs the page's Origin."""
+        if (self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded"
+                or not self.origin_ok(required=True)):
+            self.reply(403, {"error": "forbidden"})
+            return None
+        try:
+            data = self.body_bytes(4000).decode()
+            return {k: v[0] for k, v in parse_qs(data, max_num_fields=10).items()}
+        except (OverflowError, ValueError):
+            self.reply(400, {"error": "bad request"})
+            return None
+
+    def client_ip(self):
+        return viewerauth.client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"),
+                                    getattr(self.server, "proxy", None))
+
+
+class SetupHandler(PageHandler):
+    """The setup listener (published on the host's loopback only): the wizard of a fresh install, nothing else."""
+    timeout = 60
+
+    def local(self):
+        ok = viewerauth.setup_peer_ok(self.client_address[0])
+        if not ok:
+            print(f"setup port: refused {self.client_address[0]} (not this machine; see INKMATE_SETUP_PEERS)", flush=True)
+        return ok and super().local()
+
+    def do_GET(self):
+        if not self.local():
+            return self.reply(403, "forbidden", "text/plain")
+        if self.path == "/favicon.svg":
+            return self.reply(200, (CODE / "web" / "favicon.svg").read_bytes(), STATIC["/favicon.svg"])
+        if self.path != "/" or viewerauth.state() != "fresh":
+            return self.reply(404, "not found", "text/plain")
+        return self.page(200, self.server.wizard.start())
+
+    def do_POST(self):
+        if not self.local():
+            return self.reply(403, "forbidden", "text/plain")
+        if self.path != "/" or viewerauth.state() != "fresh":
+            return self.reply(404, "not found", "text/plain")
+        d = self.form()
+        if d is None:
+            return
+        code, html = self.server.wizard.post(d, self.client_ip())
+        if code == 303:  # no redirect: the form's CSP (form-action 'self') would block one to the viewer's port
+            url = escape(viewerauth.public_url())
+            return self.page(200, viewerauth.page("ready", f'<p>Password and authenticator are set.</p>'
+                             f'<p><a href="{url}/">Sign in at {url}</a></p>'))
+        return self.page(code, html)
+
+
+class Handler(PageHandler):
+    # ----- sign-in (a session cookie; viewerauth.py) -----
+    def cookie_name(self):
+        name = os.environ.get("INKMATE_COOKIE_NAME")
+        if name:
+            return name
+        # per published port: two stacks on one machine (e.g. a test stack) do not sign each other out
+        port = self.headers.get("Host", "").rpartition(":")[2]
+        return "inkmate_" + (port if port.isdigit() else "80")
+
+    def session_id(self):
+        sid = None
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == self.cookie_name():
+                sid = v
+        return sid
+
+    def session_ok(self):
+        """True if the request carries a valid session. A renewed session gets its cookie again (with the reply)."""
+        sid = self.session_id()
+        r = viewerauth.session_check(sid)
+        if r:
+            self._cookie = sid
+        return r is not None
+
+    def set_cookie_header(self, sid, max_age=viewerauth.SESSION_TTL):
+        secure = "; Secure" if os.environ.get("INKMATE_COOKIE_SECURE") == "1" else ""  # behind TLS (remote use)
+        return f"{self.cookie_name()}={sid}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
+
+    def signed_out(self, st=None, code=200):
+        """What a browser without a session sees."""
+        st = st or viewerauth.state()
+        if st == "normal":
+            return self.page(code, signin_page())
+        gate = self.server.gate
+        return self.page(code, closed_page(st, gate is not None and gate.open))
+
+    def login(self):
+        """POST /login: password and code (or recovery code) in one request; one answer for every wrong part."""
+        d = self.form()
+        if d is None:
+            return
+        if viewerauth.state() != "normal":
+            return self.signed_out(code=403)
+        ip, limiter = self.client_ip(), self.server.limiter
+        with limiter.guard:
+            wait = limiter.wait(ip)
+            if not wait:
+                ok = viewerauth.verify_login(d.get("password", ""), d.get("recovery", "").strip() or d.get("code", ""))
+                limiter.record(ip, ok)
+        if wait:
+            return self.page(429, signin_page(f"Too many failed attempts. Try again in {wait} seconds."),
+                             {"Retry-After": str(wait)})
+        if not ok:
+            return self.page(403, signin_page("Wrong password or code."))
+        sid = viewerauth.session_new(viewerauth.device_label(self.headers.get("User-Agent")), ip)
+        print(time.strftime("%H:%M:%S"), f"viewer: signed in from {ip} (new session)", flush=True)
+        return self.redirect(self.set_cookie_header(sid))
+
+    def logout(self):
+        if not self.origin_ok(required=True):
+            return self.reply(403, {"error": "forbidden"})
+        viewerauth.session_end(self.session_id())
+        return self.redirect(self.set_cookie_header("", 0))
+
+    def revoke_sessions(self):
+        """Sign out one session of the Sessions dialog, or all of them."""
+        d = self.json_body()
+        if d is None:
+            return
+        if d.get("all") is True:
+            viewerauth.sessions_clear()
+        elif not viewerauth.session_revoke(d.get("id")):
+            return self.reply(404, {"error": "no such session"})
+        return self.reply(200, {"ok": True})
+
+    def set_claude_token(self):
+        """Save the token from `claude setup-token` for the claude container. Never returned or logged."""
+        d = self.json_body()
+        if d is None:
+            return
+        viewerauth.save_claude_token(d.get("token"))
+        print(time.strftime("%H:%M:%S"), "viewer: Claude token saved", flush=True)
+        return self.reply(200, viewerauth.claude_token_status())
+
+    def set_password(self):
+        """"Set password and TOTP" of an install from before passwords (state Legacy): the wizard's steps."""
+        d = self.form()
+        if d is None:
+            return
+        if viewerauth.state() != "legacy":
+            return self.reply(409, {"error": "a password is set already"})
+        code, html = self.server.wizard.post(d, self.client_ip())
+        return self.redirect() if code == 303 else self.page(code, html)
 
     # ----- terminal proxy (ttyd in the claude container) -----
     def proxy_term(self):
@@ -884,6 +1084,10 @@ class Handler(BaseHTTPRequestHandler):
     # ----- agent API (drafts from other agents; a bearer token, never the browser session) -----
     def agent_api(self, u):
         self.close_connection = True  # a refused request may leave its body unread
+        # (a proxy says whom it forwards for; a proxy on this machine shares its address with local agents)
+        if (self.headers.get("X-Forwarded-For")
+                and viewerauth.from_proxy(self.client_address[0], getattr(self.server, "proxy", None))):
+            return self.reply(404, {"error": "not found"})  # this machine only, also if a proxy forwards /agent/
         if not self.origin_ok():  # agents send no Origin; a web page that tries gets nothing
             return self.reply(403, {"error": "forbidden"})
         agent = inkmate.agent_auth(self.headers.get("Authorization"))
@@ -935,10 +1139,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.agent_api(u)
         if not self.origin_ok():
             return self.reply(403, {"error": "forbidden"})
+        if u.path == "/login":
+            return self.login()
         if not self.session_ok():
             return self.reply(401, {"error": "not signed in", "signin": True})
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
+            if u.path == "/logout":
+                return self.logout()
+            if u.path == "/api/claude-token":
+                return self.set_claude_token()
+            if u.path == "/api/sessions/revoke":
+                return self.revoke_sessions()
+            if u.path == "/api/auth/password":
+                return self.set_password()
             if u.path == "/api/sync":
                 SYNC.request()
                 return self.reply(200, {"ok": True})
@@ -1219,13 +1433,12 @@ class Handler(BaseHTTPRequestHandler):
                               {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         if u.path == "/healthz":  # Docker's health check: no sign-in, no data
             return self.reply(200, "ok", "text/plain")
-        if u.path == "/login":
-            return self.login(q)
         if not (u.path == "/api/cid" and cid_signed(q)) and not self.session_ok():  # signed inline image: see CID_KEY
-            if u.path == "/":
-                return self.reply(200, signin_page("This browser is not signed in to the viewer."), "text/html",
-                                  {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"})
+            if u.path in ("/", "/login"):
+                return self.signed_out()
             return self.reply(401, {"error": "not signed in", "signin": True})
+        if u.path == "/login":
+            return self.redirect()
         if u.path.startswith("/term"):
             return self.proxy_term()
         a, f, k = q.get("a", ""), q.get("f", ""), q.get("k", "")
@@ -1235,6 +1448,14 @@ class Handler(BaseHTTPRequestHandler):
                                   {"Content-Security-Policy": PAGE_CSP})
             if u.path == "/api/state":
                 return self.reply(200, state())
+            if u.path == "/api/sessions":
+                return self.reply(200, {"sessions": viewerauth.sessions_list(self.session_id())})
+            if u.path == "/api/claude-token":
+                return self.reply(200, viewerauth.claude_token_status() or {"set": False, "connected": False})
+            if u.path == "/setup-password":
+                if viewerauth.state() != "legacy":
+                    return self.redirect()
+                return self.page(200, self.server.wizard.start())
             if u.path == "/api/term-theme":
                 return self.reply(200, json.loads(claude_theme_file().read_text()))
             if u.path == "/api/ui":
@@ -1300,6 +1521,14 @@ def main(port=8025, interval=600, host="127.0.0.1", push=True):
     SEEN.wake.set()  # marks queued before a restart
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    try:
+        srv.proxy = viewerauth.trusted_proxy()
+    except ValueError as e:
+        sys.exit(f"INKMATE_TRUSTED_PROXY: {e}")
+    viewerauth.cleanup()
+    srv.limiter = viewerauth.Limiter()
+    srv.wizard = viewerauth.Wizard("/api/auth/password", ("legacy",), srv.limiter)
+    srv.gate = SetupGate(host, srv.limiter)
     extra = os.environ.get("INKMATE_ALLOWED_HOSTS", "")  # e.g. localhost:8025 when published by docker
     srv.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", *[h for h in extra.split(",") if h]}
     threading.Thread(target=warm_indexes, daemon=True).start()
@@ -1308,10 +1537,14 @@ def main(port=8025, interval=600, host="127.0.0.1", push=True):
         threading.Thread(target=PushWatch(SYNC).loop, daemon=True).start()
     print(f"Mail viewer on {host}:{port}  allowed hosts {sorted(srv.hosts)}  "
           f"(full sync every {interval}s{', new mail by push' if push else ''}; Ctrl+C stops)", flush=True)
-    if not inkmate.sessions_valid():  # nobody signed in yet: a sign-in link in the log (decided 2026-12-16)
-        print(f"Nobody is signed in to the viewer. Sign-in link (works once, within {inkmate.LOGIN_CODE_TTL // 60} "
-              f"minutes; later: docker compose exec mail inkmate viewer link):\n  "
-              f"{inkmate.viewer_url()}/login?code={inkmate.login_code_new()}", flush=True)
+    st = viewerauth.state()
+    if st == "legacy":
+        print("No viewer password yet: signed-in browsers keep working; set a password and TOTP in the viewer, or with: "
+              "docker compose exec mail inkmate viewer password", flush=True)
+    elif st == "locked":
+        print("No viewer password and nobody signed in: docker compose exec mail inkmate viewer password", flush=True)
+    srv.gate.tick()
+    threading.Thread(target=srv.gate.loop, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -8,6 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 P=${TEST_PROJECT:-inkmate-test}; PORT=${TEST_PORT:-8045}; export VIEWER_PORT=$PORT TEST_PREFIX=$P
+export SETUP_PORT=${TEST_SETUP_PORT:-$((PORT + 100))}   # the first-run wizard
 [ "$P" != inkmate ] || { echo "refusing to run on the real project"; exit 2; }
 case "$P" in inkmate-*) ;; *) echo "test project names must start with inkmate-"; exit 2;; esac
 DC="docker compose -p $P -f docker-compose.yml -f docker-compose.test.yml"
@@ -17,7 +18,7 @@ ok()   { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; fails=$((fails + 1)); }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else fail "$d"; fi; }
 api()  { curl -fsS -H "Origin: $BASE" -H "Cookie: $CK" "$BASE$1"; }
-cleanup() { if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: stack left running at $BASE (stop: VIEWER_PORT=$PORT $DC down -v)"; else echo "== teardown"; $DC down -v >/dev/null 2>&1 || true; fi; }
+cleanup() { if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: stack left running at $BASE (stop: VIEWER_PORT=$PORT SETUP_PORT=$SETUP_PORT $DC down -v)"; else echo "== teardown"; $DC down -v >/dev/null 2>&1 || true; fi; }
 trap cleanup EXIT
 
 echo "== up (build + start, project $P, port $PORT)"
@@ -26,17 +27,34 @@ ok "stack healthy"
 echo "== viewer sign-in (every viewer request needs a session)"
 check "without a session: /api/state is 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/api/state')\" = 401 ]"
 check "without a session: /term/ is 401" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/term/')\" = 401 ]"
-signin() {  # a one-time link from the mail container -> the session cookie's value
-  local code; code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)
-  curl -s -o /dev/null -D - "$BASE/login?code=$code" | tr -d '\r' | sed -n "s/^[Ss]et-[Cc]ookie: \(inkmate_$PORT=[^;]*\).*/\1/p"
-}
-CK=$(signin)
-[ -n "$CK" ] && ok "signed in with a one-time link" || { fail "sign-in failed"; exit 1; }
+check "the claude container cannot reach the setup wizard" sh -c "! $DC exec -T -u 10001 claude python3 -c \"import socket; socket.create_connection(('mail', 8026), 5)\""
+code=$($DC exec -T mail python3 -c "
+import urllib.request,urllib.error
+try: urllib.request.urlopen(urllib.request.Request('http://mail:8026/', headers={'Host':'localhost:$SETUP_PORT'}), timeout=5); print(200)
+except urllib.error.HTTPError as e: print(e.code)")
+[ "$code" = 403 ] && ok "the setup wizard refuses a caller that is not this machine" || fail "wizard from the container network: $code"
+CK=$(python3 tests/setup_and_login.py "$BASE" "http://localhost:$SETUP_PORT")
+[ -n "$CK" ] && ok "set up through the wizard, signed in with password + TOTP" || { fail "sign-in failed"; exit 1; }
+check "the setup port is closed after the setup" sh -c "sleep 3; ! curl -fs -m 5 'http://localhost:$SETUP_PORT/'"
 check "with the session: /api/state is 200" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Cookie: $CK' '$BASE/api/state')\" = 200 ]"
 for i in $(seq 1 30); do  # the claude container starts after mail is healthy
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $CK" "$BASE/term/")" = 200 ] && break; sleep 2
 done
 [ "$i" -lt 30 ] && ok "with the session: /term/ (Claude terminal) is 200" || fail "with the session: /term/ is not 200"
+echo "== Claude token: saved in the viewer, picked up by the waiting terminal (a fake token)"
+FAKE=sk-ant-oat01-e2e-fake-token-0000000000000000000000
+tok() { curl -s -H "Origin: $BASE" -H "Cookie: $CK" "$@" "$BASE/api/claude-token"; }
+check "no token yet" sh -c "[ '$(tok)' = '{\"set\": false, \"connected\": false}' ]"
+OUT=$(mktemp)
+sleep 60 | $DC exec -T -u 10001 -e HOME=/home/claude -e INKMATE_CLAUDE_BIN=env claude inkmate-claude-start >"$OUT" 2>&1 &
+WAITER=$!
+sleep 6
+check "the terminal waits for a token" grep -q "not connected" "$OUT"
+tok -X POST -H 'Content-Type: application/json' -d "{\"token\":\"$FAKE\"}" >/dev/null
+for i in $(seq 1 15); do grep -q "CLAUDE_CODE_OAUTH_TOKEN=$FAKE" "$OUT" && break; sleep 2; done
+check "Claude starts by itself with the saved token" grep -q "CLAUDE_CODE_OAUTH_TOKEN=$FAKE" "$OUT"
+check "the token is never sent back" sh -c "! curl -s -H 'Cookie: $CK' '$BASE/api/claude-token' '$BASE/api/state' | grep -q '$FAKE'"
+kill "$WAITER" 2>/dev/null; rm -f "$OUT"
 echo "== add the fake account from the command line (into the test stack's own volume), sign in, seed"
 printf 'secret\n' | $DC exec -T mail inkmate account add imap --non-interactive --address test@example.test --id test \
   --display-name "Teszt Elek" --imap-host greenmail --imap-port 3143 --imap-security none \
@@ -233,14 +251,12 @@ if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v googl
   $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'
   $CL inkmate draft --reply "test INBOX #$N_THREAD" --text "Claude v1" --html "<p>Claude v1</p>" --name e2e-browser >/dev/null
   mkdir -p "${TMPDIR:-/tmp}/e2e-shots"
-  LOGIN="$BASE/login?code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)" \
-  BASE=$BASE DRAFT=e2e-browser.eml SHOTS="${TMPDIR:-/tmp}/e2e-shots" \
+  COOKIE=$CK BASE=$BASE DRAFT=e2e-browser.eml SHOTS="${TMPDIR:-/tmp}/e2e-shots" \
     CLAUDE_CMD="$DC exec -T -u 10001 claude inkmate draft --update drafts/e2e-browser.eml --text {TEXT} >/dev/null" \
     node tests/browser_draft.mjs </dev/null | sed 's/^/  /'
   [ "${PIPESTATUS[0]}" = 0 ] && ok "browser test passed" || fail "browser test failed"
   echo "== Claude steers the viewer and proposes, you approve (headless Chrome; moves one test mail to the Trash)"
-  LOGIN="$BASE/login?code=$($DC exec -T mail inkmate viewer link | grep -o 'code=[A-Za-z0-9_-]*' | cut -d= -f2)" \
-  BASE=$BASE SHOTS="${TMPDIR:-/tmp}/e2e-shots" CLAUDE="$DC exec -T -u 10001 claude inkmate" \
+  COOKIE=$CK BASE=$BASE SHOTS="${TMPDIR:-/tmp}/e2e-shots" CLAUDE="$DC exec -T -u 10001 claude inkmate" \
     node tests/browser_claude.mjs </dev/null | sed 's/^/  /'
   [ "${PIPESTATUS[0]}" = 0 ] && ok "Claude/viewer browser test passed" || fail "Claude/viewer browser test failed"
 fi
