@@ -17,6 +17,10 @@ export FW_ALLOW_CMD="PYTHONDONTWRITEBYTECODE=1 python3 /app/inkmate.py firewall-
 AU="setpriv --reuid=$HOST_UID --regid=$HOST_GID --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
 # first start: top-level volume dirs -> uid 10001 (root has only CHOWN), then create the subfolders AS uid 10001
 chown "$HOST_UID:$HOST_GID" /data-ro /data-rw /secrets /claude-secrets
+# claude can write data-rw: a link it left in place of one of these names goes, so nothing below follows it
+for p in signatures drafts attachments files ui .ttyd .claude-theme .claude-theme/inkmate.json; do
+  [ ! -L "/data-rw/$p" ] || $AU rm -f "/data-rw/$p"
+done
 $AU mkdir -p /data-ro/maildir /data-ro/sent /data-ro/state /data-ro/config/accounts /data-rw/signatures /data-rw/drafts /data-rw/attachments /data-rw/files /data-rw/ui /data-rw/.ttyd /data-rw/.claude-theme
 # files/ used to live in data-ro (read-only for claude): move old uploads once into data-rw/files (never overwrites)
 if [ -d /data-ro/files ]; then

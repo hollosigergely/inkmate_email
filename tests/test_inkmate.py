@@ -548,6 +548,91 @@ class T(unittest.TestCase):
         inkmate.draft_delete("src1.eml", sha())
         self.assertFalse((R / "drafts" / "src1.files").exists())  # the copy goes with the draft
 
+    def test_links_in_shared_folders_are_never_followed(self):
+        """Claude's container can write drafts/, attachments/, files/, ui/, signatures/: a link it plants there (a file,
+        a folder, a temporary name) must not make the mail side read or write anything else."""
+        vault = Path(tempfile.mkdtemp(prefix="inkmate-vault-"))
+        secret, victim = vault / "secret", vault / "victim.json"
+        secret.write_text("PLANTED-SECRET"); victim.write_text("original")
+        self.draft("--reply", "alpha INBOX #1", "--text", "hello", "--name", "lnk1")
+        eml, side = R / "drafts/lnk1.eml", R / "drafts/lnk1.args.json"
+        copy = R / "drafts/lnk1.files/source.eml"
+        self.addCleanup(lambda: [p.unlink(missing_ok=True) for p in (eml, side, R / "drafts/lnk1.preview.html")])
+        sha = lambda: hashlib.sha256(eml.read_bytes()).hexdigest()
+        edit = lambda: inkmate.draft_edit("lnk1.eml", sha(), "x@example.org", "", "s", "hello again", [], [])
+
+        # the draft's copy of the original: a rebuild takes the real mail and replaces the link
+        copy.unlink(); copy.symlink_to(secret)
+        edit()
+        self.assertNotIn(b"PLANTED-SECRET", eml.read_bytes())
+        self.assertFalse(copy.is_symlink())
+        self.assertEqual(secret.read_text(), "PLANTED-SECRET")
+        # the draft itself, its sidecar, an attachment
+        for target in (eml, side):
+            kept, base = target.read_bytes(), sha()
+            target.unlink(); target.symlink_to(secret)
+            with self.assertRaises((OSError, ValueError)):
+                inkmate.draft_edit("lnk1.eml", base, "", "", "s", "t", [], [])
+            target.unlink(); target.write_bytes(kept)
+        (R / "drafts/evil.eml").symlink_to(secret)
+        self.assertNotIn("evil.eml", [k for k, _, _ in webview.files_of("", "Drafts")])
+        (R / "drafts/evil.eml").unlink()
+        (R / "files/leak.txt").symlink_to(secret)
+        with self.assertRaises(ValueError):
+            inkmate.draft_edit("lnk1.eml", sha(), "x@example.org", "", "s", "t", ["files/leak.txt"], [])
+        self.assertNotIn(b"PLANTED-SECRET", eml.read_bytes())
+        (R / "files/leak.txt").unlink()
+
+        # writing: a link at the target is replaced, a link at a guessed temporary name is left alone
+        out = R / "drafts/out.txt"
+        out.symlink_to(victim)
+        (R / f"drafts/.out.txt.{os.getpid()}.tmp").symlink_to(victim)
+        inkmate.write_atomic(out, b"new")
+        self.assertEqual((out.read_bytes(), out.is_symlink(), victim.read_text()), (b"new", False, "original"))
+        out.unlink(); (R / f"drafts/.out.txt.{os.getpid()}.tmp").unlink()
+
+        # a whole folder swapped for a link
+        for area in ("drafts", "files", "attachments", "ui"):
+            real, aside = R / area, R / f"{area}.aside"
+            existed = real.is_dir()
+            if existed:
+                real.rename(aside)
+            # as in the containers: the image's link ROOT/area -> the volume is trusted, what stands in the volume is not
+            volume = R / "volume"; volume.mkdir(exist_ok=True)
+            (volume / area).symlink_to(vault); real.symlink_to(Path("volume") / area)
+            try:
+                for act in (lambda: inkmate.read_file(real / "secret"),
+                            lambda: inkmate.write_atomic(real / "victim.json", b"x"),
+                            lambda: inkmate.write_atomic(real / "new/deeper", b"x")):
+                    with self.assertRaises(OSError, msg=area):
+                        act()
+                self.assertEqual(inkmate.list_dir(real), [])
+                with self.assertRaises(OSError):
+                    inkmate.remove_file(real / "victim.json")
+                inkmate.remove_tree(real / "victim.json")
+                if area == "files":
+                    with self.assertRaises(SystemExit):
+                        inkmate.allowed_attachment("files/secret")
+            finally:
+                real.unlink(); (volume / area).unlink(); volume.rmdir()
+                if existed:
+                    aside.rename(real)
+        self.assertEqual(sorted(p.name for p in vault.iterdir()), ["secret", "victim.json"])
+        self.assertEqual(victim.read_text(), "original")
+
+        # the files the claude container writes outside the data folder: terminal credential and token
+        shared = vault.parent / (vault.name + "-shared")
+        (shared / ".ttyd").mkdir(parents=True)
+        (shared / ".ttyd/cred").symlink_to(secret)
+        with env(INKMATE_TTYD="claude:7681", INKMATE_TTYD_CRED=str(shared / ".ttyd/cred"),
+                 INKMATE_CLAUDE_SECRETS_DIR=str(shared)):
+            self.assertEqual(webview.ttyd_target()[2], "")
+            (shared / "oauth-token").symlink_to(victim)
+            (shared / f".oauth-token.{os.getpid()}.tmp").symlink_to(victim)
+            self.assertFalse(viewerauth.claude_token_status()["set"])
+            viewerauth.save_claude_token("t" * 40)
+            self.assertEqual((victim.read_text(), (shared / "oauth-token").read_text()), ("original", "t" * 40))
+
     def test_client_ip_and_limiter(self):
         import ipaddress
         net = ipaddress.ip_network("172.20.0.0/16")

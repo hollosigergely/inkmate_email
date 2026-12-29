@@ -15,7 +15,7 @@
   ticked mails) carries a proposal out.
 - /term/ proxies the Claude terminal (ttyd in the other container) and adds its credential.
 """
-import email, email.utils, fcntl, hashlib, hmac, json, os, re, secrets, select, socket, subprocess, sys, threading, time, unicodedata
+import email, email.utils, fcntl, hashlib, hmac, json, os, re, secrets, select, socket, stat, subprocess, sys, threading, time, unicodedata
 from email import policy
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,7 +59,7 @@ def acct_of(a):
 def files_of(a, folder):
     """[(key, path, flags)] of one folder, straight from disk. Keys match mailbox.Maildir's."""
     if folder == DRAFTS:
-        return [(p.name, p, "S") for p in sorted((ROOT / "drafts").glob("*.eml"))]
+        return [(p.name, p, "S") for p in inkmate.list_files(ROOT / "drafts", ".eml")]
     acct = acct_of(a)
     if folder not in acct.local_folders:
         raise KeyError(folder)
@@ -82,7 +82,7 @@ def find(a, folder, key):
 
 
 def parse(path):
-    return email.message_from_bytes(path.read_bytes(), policy=policy.default)
+    return email.message_from_bytes(inkmate.read_file(path), policy=policy.default)
 
 
 def hdr(m, name):
@@ -101,14 +101,16 @@ def content(part):
 
 def draft_summary(key, path):
     """A draft's list entry (drafts change, so they are cached by mtime, not in the folder index)."""
-    st = path.stat()
+    st = inkmate.file_stat(path)
+    if st is None:
+        raise FileNotFoundError(path)
     ck = (str(path), st.st_mtime_ns)
     with _lock:
         if ck in _cache:
             return _cache[ck]
     s = inkmate.summarize(path)
     try:
-        agent = json.loads(path.with_suffix(".args.json").read_text()).get("agent")
+        agent = json.loads(inkmate.read_text(path.with_suffix(".args.json"))).get("agent")
     except (OSError, ValueError):
         agent = None
     s.update(key=key, unread=False, ts=s["ts"] or st.st_mtime, agent=agent,
@@ -269,7 +271,7 @@ def message(a, folder, key):
            "attachments": atts, "html": is_html, "starred": "F" in flags,
            "remote_images": bool(is_html and REMOTE.search(content(b)))}
     if folder == DRAFTS:
-        data = path.read_bytes()
+        data = inkmate.read_file(path)
         out["check"] = inkmate.check_data(data, path.name)
         out["edit"] = inkmate.draft_view(path)
     return out
@@ -570,17 +572,19 @@ def state():
     drafts = len(dr)
     agent_drafts = [{"key": k, "agent": a} for k, p, _ in dr if (a := draft_summary(k, p).get("agent"))]
     for k, p, fl in dr:
-        h.update(f"drafts/{p.name}/{p.stat().st_mtime_ns}\n".encode())
-    files = sorted((ROOT / "files").glob("*")) if (ROOT / "files").is_dir() else []
-    for p in files:
-        h.update(f"files/{p.name}/{p.stat().st_size}\n".encode())
+        h.update(f"drafts/{p.name}/{getattr(inkmate.file_stat(p), 'st_mtime_ns', 0)}\n".encode())
+    files = [(n, st.st_size, stat.S_ISREG(st.st_mode)) for n, st in sorted(inkmate.list_dir(ROOT / "files"))
+             if not n.startswith(".")]
+    for n, size, _ in files:
+        h.update(f"files/{n}/{size}\n".encode())
     sels = inkmate.ui_selections()  # Claude's selections and proposals (and the user's decisions on them)
-    for p in sorted((ROOT / "ui" / "selections").glob("*.json")) if (ROOT / "ui" / "selections").is_dir() else []:
-        h.update(f"ui/{p.name}/{p.stat().st_mtime_ns}\n".encode())
+    for n, st in sorted(inkmate.list_dir(ROOT / "ui" / "selections")):
+        if n.endswith(".json"):
+            h.update(f"ui/{n}/{st.st_mtime_ns}\n".encode())
     h.update(json.dumps([(x["id"], x["status"]) for x in sels]).encode())
     return {"version": h.hexdigest(), "auth": viewerauth.state(), "claude_token": viewerauth.claude_token_status(), "accounts": accounts_out, "drafts": drafts, "starred": starred, "agent_drafts": agent_drafts,
             "default_account": inkmate.settings().get("default_account"),
-            "files": [{"name": p.name, "size": p.stat().st_size} for p in files if p.is_file()],
+            "files": [{"name": n, "size": size} for n, size, regular in files if regular],
             "sync": SYNC.st, "now": time.time(), "terminal": bool(os.environ.get("INKMATE_TTYD")),
             "max_upload": MAX_UPLOAD, "claude": sels}
 
@@ -623,7 +627,7 @@ def ui_wait(since, wait):
     """The latest request of Claude's to the viewer (or None), as soon as it differs from `since` (the id the browser
     already has), waiting up to `wait` seconds for one (long poll: a request reaches the viewer within ~0.3 s)."""
     path = ROOT / "ui" / "request.json"
-    mtime = lambda: path.stat().st_mtime_ns if path.exists() else None
+    mtime = lambda: getattr(inkmate.file_stat(path), "st_mtime_ns", None)
     end, seen = time.monotonic() + max(0.0, min(wait, 25.0)), mtime()
     r = inkmate.ui_request()
     while not (r and r["id"] != since) and time.monotonic() < end:
@@ -778,8 +782,11 @@ def ttyd_target():
     host, _, port = t.rpartition(":")
     cred = ""
     cf = os.environ.get("INKMATE_TTYD_CRED")
-    if cf and Path(cf).exists():
-        cred = Path(cf).read_text().strip()
+    if cf:
+        try:  # written by the claude container: a link there would send it a secret of ours
+            cred = inkmate.read_text(cf).strip()
+        except (OSError, UnicodeError):
+            pass
     return host, int(port), cred
 
 
@@ -822,9 +829,9 @@ def write_claude_theme(d):
     text = json.dumps(claude_theme(d), indent=2) + "\n"
     p = claude_theme_file()
     try:
-        if p.read_text() == text:
+        if inkmate.read_text(p) == text:
             return False
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     inkmate.write_atomic(p, text.encode())
     return True
@@ -1251,10 +1258,9 @@ class Handler(PageHandler):
         name = inkmate.safe_name(q.get("name"), "upload")
         data = self.body_bytes(MAX_UPLOAD)
         d = ROOT / "files"
-        d.mkdir(exist_ok=True)
-        name = inkmate.unique({p.name for p in d.iterdir()}, name)
-        (d / name).write_bytes(data)
-        (d / name).chmod(0o664)  # group-writable: keeps a host folder's ACL (docker-compose.files.yml) writable for you
+        inkmate.make_dirs(d)
+        name = inkmate.unique({n for n, _ in inkmate.list_dir(d)}, name)
+        inkmate.write_atomic(d / name, data, mode=0o664)  # group-writable: keeps a host folder's ACL (docker-compose.files.yml) writable for you
         self.reply(200, {"name": name, "size": len(data)})
 
     def attach_to_draft(self, q):
@@ -1292,7 +1298,7 @@ class Handler(PageHandler):
             except ValueError as e:
                 return self.reply(400, {"error": str(e)})
             path = inkmate.draft_file(d["draft"])
-            out = {"ok": True, "sha256": sha, "check": inkmate.check_data(path.read_bytes(), path.name),
+            out = {"ok": True, "sha256": sha, "check": inkmate.check_data(inkmate.read_file(path), path.name),
                    "edit": inkmate.draft_view(path)}
         self.reply(200, out)
 
@@ -1457,7 +1463,7 @@ class Handler(PageHandler):
                     return self.redirect()
                 return self.page(200, self.server.wizard.start())
             if u.path == "/api/term-theme":
-                return self.reply(200, json.loads(claude_theme_file().read_text()))
+                return self.reply(200, json.loads(inkmate.read_text(claude_theme_file())))
             if u.path == "/api/ui":
                 try:
                     wait = float(q.get("wait", "0"))

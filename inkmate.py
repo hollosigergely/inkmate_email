@@ -160,18 +160,166 @@ def accounts():
     return out
 
 
-def write_atomic(path, data):
+# ---------- the folders Claude can write to ----------
+# The mail container, which holds the secrets, reads and writes folders that Claude's container can write too (data-rw,
+# claude-secrets). A link planted there must never be followed, whether it is the file, a folder on the way to it, or a
+# temporary name: else a secret ends up in a draft, or a write lands on an account config. So every access to them goes
+# through these helpers, which open one folder level after the other without following links (no check-then-use race).
+# Paths elsewhere behave as usual, except that write_atomic's temporary name is random and created exclusively.
+
+SHARED_DIRS = ("drafts", "attachments", "files", "signatures", "ui")  # under ROOT
+
+
+def _shared_areas():
+    """[(path as written, the real folder)] of every shared folder. Trusted: ROOT and the image's own links in it."""
+    out = []
+    for name in SHARED_DIRS:
+        link = os.path.join(os.path.abspath(ROOT), name)
+        real = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link))) if os.path.islink(link) else link
+        out.append((link, real))
+    for var, up in (("INKMATE_TTYD_CRED", 1), ("INKMATE_CLAUDE_OWN_LOGIN", 1), ("INKMATE_CLAUDE_THEMES", 0),
+                    ("INKMATE_CLAUDE_SECRETS_DIR", 0)):
+        v = os.environ.get(var)
+        if v:
+            d = os.path.dirname(os.path.abspath(v)) if up else os.path.abspath(v)
+            out.append((d, d))
+    # also as resolve() would spell them (the folder that holds the area resolved, never the area itself)
+    return out + [(os.path.join(os.path.realpath(os.path.dirname(r)), os.path.basename(r)),) * 2 for _, r in out]
+
+
+def _real_area(name):
+    """The real path of a shared folder under ROOT, whatever Claude put in its place."""
+    real = dict(_shared_areas())[os.path.join(os.path.abspath(ROOT), name)]
+    return Path(os.path.realpath(os.path.dirname(real))) / os.path.basename(real)
+
+
+@contextlib.contextmanager
+def _at(path, make=False):
+    """(folder descriptor, name, True) for a path in a shared folder, else (None, path, False). OSError if a folder on
+    the way is a link. make: create missing folders."""
+    full = os.path.abspath(path)
+    for written, real in _shared_areas():
+        if full == written or full.startswith(written + os.sep):
+            break
+    else:
+        if make:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+        yield None, full, False
+        return
+    parts = [os.path.basename(real), *Path(full[len(written):].lstrip(os.sep)).parts]
+    fd = os.open(os.path.dirname(real), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            if make:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=fd)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1], True
+    finally:
+        os.close(fd)
+
+
+def read_file(path):
+    with _at(path) as (d, name, shared):
+        # O_NONBLOCK: a pipe planted there must not hang the reader
+        fd = os.open(name, os.O_RDONLY | ((os.O_NOFOLLOW | os.O_NONBLOCK) if shared else 0), dir_fd=d)
+    with os.fdopen(fd, "rb") as f:
+        if shared and not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return f.read()
+
+
+def read_text(path):
+    return read_file(path).decode("utf-8")
+
+
+def file_stat(path):
+    """os.stat_result, or None if there is nothing usable there (in a shared folder a link counts as nothing)."""
+    try:
+        with _at(path) as (d, name, shared):
+            st = os.stat(name, dir_fd=d, follow_symlinks=not shared)
+    except OSError:
+        return None
+    return None if stat.S_ISLNK(st.st_mode) else st
+
+
+def is_file(path):
+    st = file_stat(path)
+    return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def is_dir(path):
+    st = file_stat(path)
+    return st is not None and stat.S_ISDIR(st.st_mode)
+
+
+def list_dir(path):
+    """[(name, stat)] of a folder, without links; [] if it is missing or is a link itself."""
+    out = []
+    try:
+        with _at(Path(path) / "_") as (d, name, shared):
+            fd = os.open(path if d is None else ".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=d)
+        try:
+            for n in os.listdir(fd):
+                with contextlib.suppress(FileNotFoundError):
+                    st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISLNK(st.st_mode):
+                        out.append((n, st))
+        finally:
+            os.close(fd)
+    except OSError:
+        return []
+    return out
+
+
+def list_files(path, suffix=""):
+    """The regular files of a folder, sorted by name."""
+    return [Path(path) / n for n, st in sorted(list_dir(path)) if stat.S_ISREG(st.st_mode) and n.endswith(suffix)]
+
+
+def make_dirs(path):
+    with _at(Path(path) / "_", make=True):
+        pass
+
+
+def write_atomic(path, data, mode=None):
     """Write a file (bytes, or text as UTF-8) in one step: if anything fails (e.g. text that is not valid UTF-8),
-    the old file stays as it was and no empty or half-written file is left."""
+    the old file stays as it was and no empty or half-written file is left. A link at `path` is replaced, not followed."""
     if isinstance(data, str):
         data = data.encode("utf-8")  # fails before anything is touched
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    with _at(path, make=True) as (d, name, _):
+        tmp = os.path.join(os.path.dirname(name), f".{secrets.token_hex(8)}.tmp")
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode,
+                                   dir_fd=d), "wb") as f:
+                if mode is not None:
+                    os.fchmod(f.fileno(), mode)
+                f.write(data)
+            os.replace(tmp, name, src_dir_fd=d, dst_dir_fd=d)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=d)
+
+
+def remove_file(path):
+    """Delete a file (or a link itself) if it is there."""
+    with contextlib.suppress(FileNotFoundError):
+        with _at(path) as (d, name, _):
+            os.unlink(name, dir_fd=d)
+
+
+def remove_tree(path):
+    with contextlib.suppress(OSError):
+        with _at(path) as (d, name, _):
+            shutil.rmtree(name, ignore_errors=True, dir_fd=d)
+
+
+def move_entry(src, dst):
+    """Rename within one volume."""
+    with _at(src) as (a, src_name, _), _at(dst, make=True) as (b, dst_name, _):
+        os.replace(src_name, dst_name, src_dir_fd=a, dst_dir_fd=b)
 
 
 # signatures/ is writable by Claude (data-rw), and the mail container, which holds the secrets, reads and writes it:
@@ -661,10 +809,10 @@ def agent_draft(agent, req):
         with contextlib.redirect_stdout(io.StringIO()):
             draft_cmd(ns)
     except SystemExit as e:
-        shutil.rmtree(fdir, ignore_errors=True)
+        remove_tree(fdir)
         raise AgentError(400, str(e.code))
     except Exception:
-        shutil.rmtree(fdir, ignore_errors=True)
+        remove_tree(fdir)
         raise
     with _agents_lock():
         led = _ledger(agent)
@@ -727,8 +875,7 @@ def _agent_store_files(name, decoded):
     paths = []
     for fn, data in decoded:
         rel = f"drafts/{name}.files/{secrets.token_hex(4)}"
-        (ROOT / rel).mkdir(parents=True)
-        (ROOT / rel / fn).write_bytes(data)
+        write_atomic(ROOT / rel / fn, data)
         paths.append(f"{rel}/{fn}")
     return paths
 
@@ -763,7 +910,7 @@ def agent_patch(agent, draft, req):
         raise AgentError(400, "nothing to change")
     target = _agent_own_waiting(agent, draft, req.get("base_sha256"))
     side = target.with_suffix(".args.json")
-    old = json.loads(side.read_text())
+    old = json.loads(read_text(side))
     ns = argparse.Namespace(**{k: old.get(k) for k in DRAFT_KEYS})
     if "account" in req:
         allowed = _agents_load("agents.json").get(agent, {}).get("accounts")
@@ -803,14 +950,14 @@ def agent_patch(agent, draft, req):
             draft_cmd(ns)
     except SystemExit as e:
         for p in new_paths or []:
-            shutil.rmtree((ROOT / p).parent, ignore_errors=True)
+            remove_tree((ROOT / p).parent)
         raise AgentError(400, str(e.code))
     if new_paths is not None:  # files no attachment refers to any more (source.eml stays)
-        keep = {(ROOT / p).parent.name for p in json.loads(side.read_text()).get("attach") or [] if p.startswith("drafts/")}
+        keep = {(ROOT / p).parent.name for p in json.loads(read_text(side)).get("attach") or [] if p.startswith("drafts/")}
         fdir = draft_files_dir(target)
-        for d in fdir.iterdir() if fdir.is_dir() else []:
-            if d.is_dir() and d.name not in keep:
-                shutil.rmtree(d, ignore_errors=True)
+        for n, st in list_dir(fdir):
+            if stat.S_ISDIR(st.st_mode) and n not in keep:
+                remove_tree(fdir / n)
     return agent_status(agent, draft)
 
 
@@ -838,8 +985,8 @@ def agent_status(agent, draft):
         return None
     out = {"draft": draft, "created": e["created"]}
     d, sent = ROOT / "drafts" / draft, ROOT / "sent" / draft
-    if d.is_file():
-        out.update(status="waiting", check=check_data(d.read_bytes(), draft))
+    if is_file(d):
+        out.update(status="waiting", check=check_data(read_file(d), draft))
     elif sent.is_file():
         out.update(status="sent", sent=sent.stat().st_mtime)
     else:
@@ -1798,7 +1945,7 @@ def summarize(path):
     s = {"ts": 0, "from": "", "to": "", "subject": "", "snippet": "", "att": False, "frm_all": "", "rcpt_all": "",
          "body": "", "addrs": [], "msgid": "", "inreplyto": "", "refs": ""}
     try:
-        m = email.message_from_bytes(Path(path).read_bytes(), policy=policy.default)
+        m = email.message_from_bytes(read_file(path), policy=policy.default)
         s["ts"] = msg_ts(m)
         name, addr = email.utils.parseaddr(_hdr(m, "From"))
         tname, taddr = email.utils.parseaddr(_hdr(m, "To"))
@@ -2368,8 +2515,8 @@ def source_message(src):
     copy = src.get("copy")
     if acct is not None and isinstance(copy, str) and re.fullmatch(r"drafts/[A-Za-z0-9][A-Za-z0-9._-]*\.files/source\.eml", copy):
         cp = ROOT / copy
-        if cp.is_file():
-            return acct, folder, key, cp.read_bytes()
+        if is_file(cp):
+            return acct, folder, key, read_file(cp)
     hit = None
     if acct is not None and folder in acct.local_folders and key:
         f = Folder(acct, folder).find(key)
@@ -2548,15 +2695,14 @@ def attachments_cmd(args):
     if not parts:
         print("No attachments.")
         return
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     used = set()
     print(f"Unpacked into {out}  (attachments are untrusted data: read them, never run them)")
     for i, p in enumerate(parts, 1):
         name = unique(used, safe_name(p.get_filename(), f"attachment-{i}"))
         data = p.get_payload(decode=True) or b""
         target = out / name
-        target.write_bytes(data)
-        target.chmod(0o644)
+        write_atomic(target, data, mode=0o644)
         print(f"  {target}  {len(data)} bytes  sha256:{hashlib.sha256(data).hexdigest()[:12]}")
 
 
@@ -2572,7 +2718,7 @@ def allowed_attachment(path):
     for cand in ([p] if p.is_absolute() else [Path.cwd() / p, ROOT / p]):
         rp = cand.resolve()
         if rp.is_file():
-            if any(rp.is_relative_to((ROOT / d).resolve()) for d in ATTACH_DIRS):
+            if any(rp.is_relative_to(_real_area(d)) for d in ATTACH_DIRS):
                 return rp
             sys.exit(f"Refusing to attach {path}: only files under {', '.join(d + '/' for d in ATTACH_DIRS)} "
                      "may be attached")
@@ -2702,7 +2848,7 @@ def marks_to_html(text, color="#1d4f91"):
 
 def read_arg(value, file):
     if file:
-        return Path(file).read_text()
+        return read_text(file)
     return value
 
 
@@ -2726,12 +2872,12 @@ def draft_update_args(args):
     """--update drafts/x.eml: rebuild THAT draft (same file) from the options it was made with, overridden by the
     options given now. Body: if any body option is given, both text and HTML come from the new options only."""
     target = draft_path(args.update)
-    if target.suffix != ".eml" or not target.is_file() or target.parent.resolve() != (ROOT / "drafts").resolve():
+    if target.suffix != ".eml" or not is_file(target) or target.parent.resolve() != _real_area("drafts"):
         sys.exit(f"--update needs an existing draft in drafts/: {args.update} not found (nothing written)")
     side = target.with_suffix(".args.json")
-    if not side.is_file():
+    if not is_file(side):
         sys.exit(f"{target.name} was not made by `draft` (no {side.name}); rebuild it with --name {target.stem} --force")
-    old = json.loads(side.read_text())
+    old = json.loads(read_text(side))
     args.source = None if (args.reply or args.forward) else old.get("source")  # a new --reply/--forward: a new source
     if not args.source:
         full_refs(old)
@@ -2835,7 +2981,7 @@ def draft_cmd(args):
     for path in args.attach or []:
         rp = allowed_attachment(path)
         ctype = mimetypes.guess_type(rp.name)[0] or "application/octet-stream"
-        attach_parts.append((safe_name(rp.name), ctype, rp.read_bytes()))
+        attach_parts.append((safe_name(rp.name), ctype, read_file(rp)))
     total = sum(len(b) for _, _, b in attach_parts)
     if total > MAX_ATTACH:
         sys.exit(f"Attachments total {total / 1048576:.1f} MB, above the {MAX_ATTACH // 1048576} MB limit. "
@@ -2863,16 +3009,16 @@ def draft_cmd(args):
         msg.add_attachment(data, maintype=mt, subtype=st or "octet-stream", filename=unique(names, name))
 
     drafts = ROOT / "drafts"
-    drafts.mkdir(exist_ok=True)
+    make_dirs(drafts)
     name = safe_name(args.name, "") or f"{slug(subject)}-{time.strftime('%Y%m%d-%H%M%S')}"
     name = re.sub(r"\.eml$", "", name)
     target = drafts / f"{name}.eml"
     if not args.name:  # generated name: never collide with another draft made in the same second
         base, i = name, 2
-        while target.exists():
+        while file_stat(target):
             name, i = f"{base}-{i}", i + 1
             target = drafts / f"{name}.eml"
-    if target.exists() and not args.force:
+    if file_stat(target) and not args.force:
         sys.exit(f"{target} exists; choose another --name or use --force")
     # the options this draft was built from, so `draft --update` can change one thing and keep the rest
     stored = {k: getattr(args, k, None) for k in DRAFT_KEYS}
@@ -2880,12 +3026,11 @@ def draft_cmd(args):
     stored["forwarded"] = forwarded
     prev = target.with_suffix(".args.json")
     stored["agent"] = getattr(args, "agent", None) or (
-        json.loads(prev.read_text()).get("agent") if prev.is_file() and args.force else None)  # made by the agent API
+        json.loads(read_text(prev)).get("agent") if is_file(prev) and args.force else None)  # made by the agent API
     stored["changed_by"] = getattr(args, "changed_by", None) or "Claude"  # the viewer: "you", the agent API: "agent NAME"
     if source is not None:  # the draft's own copy of the original: rebuilds never depend on the mail staying downloaded
         cp = draft_files_dir(target) / "source.eml"
-        if not cp.is_file() or cp.read_bytes() != src_raw:
-            cp.parent.mkdir(exist_ok=True)
+        if not is_file(cp) or read_file(cp) != src_raw:
             write_atomic(cp, src_raw)
         source["copy"] = f"drafts/{cp.parent.name}/source.eml"
     stored["source"] = source
@@ -2922,11 +3067,8 @@ def draft_file(name):
     """drafts/NAME.eml as a Path. Only a plain file name inside drafts/ is accepted (never a path)."""
     if not isinstance(name, str) or not DRAFT_NAME.fullmatch(name):
         raise ValueError("bad draft name")
-    d = (ROOT / "drafts").resolve()
-    p = d / name
-    if p.resolve().parent != d:
-        raise ValueError("bad draft name")
-    if not p.is_file():
+    p = ROOT / "drafts" / name
+    if not is_file(p):
         raise FileNotFoundError(name)
     return p
 
@@ -2945,11 +3087,11 @@ def addr_list(value, what):
 def draft_view(path):
     """What the viewer's editor needs: the editable fields of a draft made by `draft` (sidecar present)."""
     side = path.with_suffix(".args.json")
-    if not side.is_file():
+    if not is_file(side):
         return {"editable": False, "reason": f"{path.name} was not made by `inkmate draft`; it can only be sent or "
                 "rebuilt by Claude"}
-    old = json.loads(side.read_text())
-    msg = email.message_from_bytes(path.read_bytes(), policy=policy.default)
+    old = json.loads(read_text(side))
+    msg = email.message_from_bytes(read_file(path), policy=policy.default)
     sizes = {p.get_filename(): len(p.get_payload(decode=True) or b"") for p in msg.iter_attachments()}
     text = old.get("text") or html_to_text(old.get("html") or "")
     files = []
@@ -2969,14 +3111,14 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", acco
     simple marks. A plain draft stays plain text; a draft with HTML (Claude wrote it on request) gets its HTML rebuilt
     from the text as the standard card."""
     target = draft_file(name)
-    cur = hashlib.sha256(target.read_bytes()).hexdigest()
+    cur = hashlib.sha256(read_file(target)).hexdigest()
     if cur != base_sha:
         raise DraftStale(cur)
     side = target.with_suffix(".args.json")
-    if not side.is_file():
+    if not is_file(side):
         raise ValueError("this draft was not made by `inkmate draft`; it cannot be edited here")
-    old = json.loads(side.read_text())
-    msg = email.message_from_bytes(target.read_bytes(), policy=policy.default)
+    old = json.loads(read_text(side))
+    msg = email.message_from_bytes(read_file(target), policy=policy.default)
     if account:  # the editor's From selector: send from another configured account (signature and From follow)
         acct = next((a for i, a in accounts().items() if i.lower() == str(account).lower()), None)
         if acct is None:
@@ -3007,7 +3149,7 @@ def draft_edit(name, base_sha, to, cc, subject, text, attach, drop, bcc="", acco
             draft_cmd(ns)
     except SystemExit as e:  # draft_cmd reports problems (attachment missing/too big) by exiting with a message
         raise ValueError(str(e.code))
-    return hashlib.sha256(target.read_bytes()).hexdigest()
+    return hashlib.sha256(read_file(target)).hexdigest()
 
 
 def draft_files_dir(target):
@@ -3025,8 +3167,7 @@ def draft_add_file(name, filename, data):
         raise ValueError(f"larger than {MAX_ATTACH // 1048576} MB; use a cloud link instead")
     rel = f"drafts/{draft_files_dir(target).name}/{secrets.token_hex(4)}"  # not from target: drafts/ may be a symlink
     fn = safe_name(filename, "attachment")
-    (ROOT / rel).mkdir(parents=True)
-    (ROOT / rel / fn).write_bytes(data)
+    write_atomic(ROOT / rel / fn, data)
     return {"path": f"{rel}/{fn}", "name": fn, "size": len(data)}
 
 
@@ -3034,13 +3175,13 @@ def draft_delete(name, base_sha):
     """Delete one draft (the .eml and its .args.json / .preview.html) from drafts/. Refuses (DraftStale) if the file no
     longer hashes to base_sha, so a version the user has not seen (e.g. Claude's update) is never deleted unseen."""
     target = draft_file(name)
-    cur = hashlib.sha256(target.read_bytes()).hexdigest()
+    cur = hashlib.sha256(read_file(target)).hexdigest()
     if cur != base_sha:
         raise DraftStale(cur)
-    target.unlink()  # the .eml first: from here on it is no longer a draft
+    remove_file(target)  # the .eml first: from here on it is no longer a draft
     for suffix in (".args.json", ".preview.html"):
-        target.with_suffix(suffix).unlink(missing_ok=True)
-    shutil.rmtree(draft_files_dir(target), ignore_errors=True)
+        remove_file(target.with_suffix(suffix))
+    remove_tree(draft_files_dir(target))
 
 
 def draft_blank(account_id=None):
@@ -3123,8 +3264,8 @@ def check_data(data, path_name=""):
     if not str(msg["Subject"] or "").strip():
         problems.append("empty subject")
     side = (ROOT / "drafts" / Path(path_name).name).with_suffix(".args.json") if path_name else None
-    if side and side.is_file():  # a reply started in the viewer has no text until the user writes some
-        o = json.loads(side.read_text())
+    if side and is_file(side):  # a reply started in the viewer has no text until the user writes some
+        o = json.loads(read_text(side))
         if not str(o.get("text") or o.get("html") or "").strip() and not o.get("forward"):
             problems.append("the mail has no text yet")
     return {"file": path_name, "sha256": hashlib.sha256(data).hexdigest(),
@@ -3140,7 +3281,7 @@ def draft_path(arg):
 
 
 def check_cmd(args):
-    c = check_data(draft_path(args.file).read_bytes(), args.file)
+    c = check_data(read_file(draft_path(args.file)), args.file)
     bar = "=" * 60
     print(bar)
     print(f"  SENDING ACCOUNT:  {(c['account'] or 'UNKNOWN').upper()}")
@@ -3170,7 +3311,7 @@ def send_draft(path, expect_sha=None):
     """Send one draft. If expect_sha is given the draft must still hash to it (viewer's Approve & send).
     The bytes that were hashed are the bytes that get sent."""
     path = Path(path)
-    data = path.read_bytes()
+    data = read_file(path)
     c = check_data(data, path.name)
     if expect_sha and c["sha256"] != expect_sha:
         raise SendRefused("The draft changed after you opened it. Reload it and review it again.")
@@ -3193,13 +3334,14 @@ def send_draft(path, expect_sha=None):
     sent = ROOT / "sent"
     sent.mkdir(exist_ok=True)
     (sent / path.name).write_bytes(msg.as_bytes())
-    path.unlink()
+    remove_file(path)
     try:  # housekeeping only: the mail is already sent, so never report failure from here
         pv = path.with_suffix(".preview.html")
-        if pv.exists():
-            shutil.move(str(pv), str(sent / pv.name))  # move, not rename: drafts/ and sent/ may be different volumes
-        path.with_suffix(".args.json").unlink(missing_ok=True)
-        shutil.rmtree(draft_files_dir(path), ignore_errors=True)  # the draft's own attachments: they are in the sent mail
+        if is_file(pv):  # copy, not rename: drafts/ and sent/ may be different volumes
+            write_atomic(sent / pv.name, read_file(pv))
+            remove_file(pv)
+        remove_file(path.with_suffix(".args.json"))
+        remove_tree(draft_files_dir(path))  # the draft's own attachments: they are in the sent mail
     except OSError as e:
         print(f"note: could not move the preview file: {e}", file=sys.stderr)
     try:  # the copy for the server's Sent folder (push_sent: by the viewer at once, else by the next sync)
@@ -3278,7 +3420,6 @@ def ui_post(req):
     """Ask the viewer to show something: ui/request.json (only the latest request counts). Returns the request."""
     req = {"id": secrets.token_hex(6), "ts": time.time(), **req}
     d = _ui_dir()
-    d.mkdir(exist_ok=True)
     write_atomic(d / "request.json", json.dumps(req, ensure_ascii=False).encode())
     return req
 
@@ -3297,7 +3438,7 @@ def ui_request():
     """The latest request (ui/request.json), checked like any input from Claude's side: a dict with only known, valid
     fields, or None if there is none or it is not valid."""
     try:
-        raw = (_ui_dir() / "request.json").read_bytes()
+        raw = read_file(_ui_dir() / "request.json")
         r = json.loads(raw) if len(raw) < 20_000 else None
     except (OSError, ValueError):
         return None
@@ -3342,7 +3483,7 @@ def resolve_refs(refs, refs_file=None):
         sys.exit(f'Cannot read the mail references in {text!r}: give each as "ACCOUNT FOLDER #NUM", e.g. "work INBOX #55"')
     if refs_file:
         try:
-            lines = (sys.stdin.read() if refs_file == "-" else Path(refs_file).read_text()).splitlines()
+            lines = (sys.stdin.read() if refs_file == "-" else read_text(refs_file)).splitlines()
         except OSError as e:
             sys.exit(f"Cannot read {refs_file}: {e}")
         for line in lines:
@@ -3394,7 +3535,6 @@ def selection_new(items, title=None, action=None, reason=None):
             sys.exit(f"{len(bad)} of these mails are in a Trash folder ({bad[0]}): deleting there is for good, and only the "
                      "user does that (Delete in the viewer). Leave them out.")
     d = _ui_dir() / "selections"
-    d.mkdir(parents=True, exist_ok=True)
     sid = secrets.token_hex(6)
     data = {"id": sid, "ts": int(time.time()), "kind": "proposal" if action else "selection",
             "title": " ".join(str(title or "").split())[:200] or None, "action": action,
@@ -3409,7 +3549,7 @@ def selection_load(sid):
     there is none, ValueError if it is not valid."""
     p = _sel_path(sid)
     try:
-        raw = p.read_bytes()
+        raw = read_file(p)
     except FileNotFoundError:
         raise KeyError(sid)
     if len(raw) > 1_000_000:
@@ -3478,7 +3618,7 @@ def proposal_status(d, dec=None):
 def ui_selections():
     """Every valid selection and proposal, newest first: [{id, kind, title, action, count, ts, status}]."""
     d, dec, out = _ui_dir() / "selections", decisions(), []
-    for p in (d.glob("*.json") if d.is_dir() else []):
+    for p in list_files(d, ".json"):
         try:
             s, _ = selection_load(p.stem)
         except (KeyError, ValueError, OSError):
@@ -3492,7 +3632,7 @@ def ui_selections():
 def _selections_prune(keep=None):
     """Keep the newest SEL_KEEP selections; remove proposals decided or expired more than 7 days ago."""
     d, dec, sels = _ui_dir() / "selections", decisions(), []
-    for p in d.glob("*.json"):
+    for p in list_files(d, ".json"):
         try:
             s, _ = selection_load(p.stem)
         except (KeyError, ValueError, OSError):
@@ -3502,9 +3642,9 @@ def _selections_prune(keep=None):
         elif proposal_status(s, dec) != "waiting":
             at = (dec.get(s["id"]) or {}).get("at") or s["ts"] + PROPOSAL_TTL
             if at < time.time() - 7 * 86400:
-                p.unlink(missing_ok=True)
+                remove_file(p)
     for _, _, p in sorted(sels, key=lambda x: (x[1], x[0]), reverse=True)[SEL_KEEP:]:
-        p.unlink(missing_ok=True)
+        remove_file(p)
 
 
 def _mail_id(i):
@@ -3770,7 +3910,7 @@ def account_add(args):
     # signature
     def sig_file(f):
         try:
-            return Path(f).read_text()
+            return read_text(f)
         except UnicodeDecodeError:
             sys.exit(f"Signature file {f}: not UTF-8 text")
         except OSError as e:
@@ -3869,14 +4009,14 @@ def account_remove(args):
         sys.exit("Not confirmed, nothing removed")
     secret_delete(acct)
     (ROOT / "config" / "accounts" / f"{acct.id}.json").unlink(missing_ok=True)
-    (ROOT / "signatures" / acct.signature_file).unlink(missing_ok=True)
+    remove_file(ROOT / "signatures" / acct.signature_file)
     st = settings()
     if st.get("default_account") == acct.id:
         st.pop("default_account")
         write_atomic(ROOT / "config" / "settings.json", json.dumps(st, indent=2) + "\n")
     if args.purge:
         shutil.rmtree(acct.dir, ignore_errors=True)
-        shutil.rmtree(ROOT / "attachments" / acct.id, ignore_errors=True)
+        remove_tree(ROOT / "attachments" / acct.id)
     print(f"Removed account {acct.id}.")
 
 
@@ -3909,15 +4049,15 @@ def account_rename(args):
         if os.environ.get("INKMATE_SECRETS_DIR"):
             moves.append((_secret_path(acct), Path(os.environ["INKMATE_SECRETS_DIR"]) / f"{new}.secret"))
         for src, dst in moves:
-            if dst.exists() and src.exists():
+            if file_stat(dst) and file_stat(src):
                 sys.exit(f"Cannot rename: {dst} already exists; nothing changed")
         new_cfg = ROOT / "config" / "accounts" / f"{new}.json"
         tmp = new_cfg.with_name(f".{new}.json.tmp")
         tmp.write_text(json.dumps(cfg, indent=2) + "\n")
         done = []
         for src, dst in moves:
-            if src.exists():
-                os.replace(src, dst)  # same volume: a rename, nothing copied or read
+            if file_stat(src):
+                move_entry(src, dst)  # same volume: a rename, nothing copied or read
                 done.append(dst.name)
         os.replace(tmp, new_cfg)
         if new_cfg.name != cfg_path.name:
@@ -3939,7 +4079,7 @@ def account_signature(args):
     text = args.text
     if args.file:
         try:
-            text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+            text = sys.stdin.read() if args.file == "-" else read_text(args.file)
         except (OSError, UnicodeError) as e:
             sys.exit(f"Signature file {args.file}: {getattr(e, 'strerror', None) or 'not UTF-8 text'}")
     if text is None:

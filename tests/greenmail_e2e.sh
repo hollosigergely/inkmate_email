@@ -246,6 +246,26 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Coo
 check "Claude Code sees it in ~/.claude/themes (light, the accent)" sh -c "$CL_HOME cat /home/claude/.claude/themes/inkmate.json | grep -q '\"base\": \"light\"' && $CL_HOME cat /home/claude/.claude/themes/inkmate.json | grep -q '#0f7a5a'"
 check "tmux status bar in the terminal's colours" sh -c "$CL_HOME tmux -L e2e-conf start-server \\; show -gv status-style \\; kill-server | grep -q brightblack"
 
+echo "== links planted by the claude container are never followed by the mail container"
+claude_sh() { $DC exec -T -u 10001 claude sh -c "cd /app/data && $1"; }
+claude_sh 'inkmate draft --reply "test INBOX #1" --text v1 --name e2e-link --no-show >/dev/null'
+claude_sh 'ln -sf /secrets/viewer/auth.json drafts/e2e-link.files/source.eml'
+claude_sh 'ln -sf /secrets/viewer/auth.json files/leak.txt'
+edit_link() {  # the viewer autosaves the draft: the mail container rebuilds it
+  local sha; sha=$(claude_sh 'sha256sum drafts/e2e-link.eml' | cut -d' ' -f1)
+  curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" -H "Cookie: $CK" -H 'Content-Type: application/json' \
+    -d "{\"draft\":\"e2e-link.eml\",\"base\":\"$sha\",\"to\":\"anna@example.test\",\"subject\":\"s\",\"text\":\"v2\",\"attach\":$1,\"drop\":[]}" "$BASE/api/draft/edit"
+}
+[ "$(edit_link '[]')" = 200 ] && ok "a linked source copy: the draft is rebuilt from the real mail" || fail "rebuild with a linked source copy"
+[ "$(edit_link '["files/leak.txt"]')" = 400 ] && ok "a linked attachment is refused" || fail "a linked attachment was accepted"
+check "no secret in the draft" sh -c "! $DC exec -T -u 10001 claude grep -q argon2 /app/data/drafts/e2e-link.eml /app/data/drafts/e2e-link.args.json"
+claude_sh 'ln -sf /secrets/viewer/auth.json /data-rw/.ttyd/cred.new && cp /data-rw/.ttyd/cred /tmp/cred && mv -T /data-rw/.ttyd/cred.new /data-rw/.ttyd/cred'
+check "a linked terminal credential is not read (ttyd refuses the empty one)" sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Cookie: $CK' '$BASE/term/')\" = 401 ]"
+claude_sh 'rm /data-rw/.ttyd/cred && umask 077 && cp /tmp/cred /data-rw/.ttyd/cred'
+claude_sh 'cd /data-rw && mv drafts drafts.aside && ln -s /secrets drafts'   # the folder itself, in the volume
+check "a swapped drafts/ folder: the viewer lists nothing from it" sh -c "curl -fsS -H 'Cookie: $CK' '$BASE/api/list?a=&f=Drafts' | grep -qx '\[\]'"
+claude_sh 'cd /data-rw && rm drafts && mv drafts.aside drafts && rm -rf drafts/e2e-link.* files/leak.txt'
+
 if [ "${NO_BROWSER:-0}" != 1 ] && command -v node >/dev/null && command -v google-chrome >/dev/null; then
   echo "== draft editor in headless Chrome (autosave, conflicts with Claude's updates)"
   $CL sh -c 'echo hello > /app/data/files/note.txt; echo world > /app/data/files/other.txt'

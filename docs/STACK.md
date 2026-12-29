@@ -246,6 +246,10 @@ Inkmate runs only as this stack (there is no host mode any more): every command 
   add`; only its SHA-256 is kept, in `/secrets/agents/`). A token can only create new-mail drafts and read, change or
   withdraw its own waiting drafts (only from the version it last saw: your edits are never overwritten unseen); it is not accepted on `/api/*` or `/term/`, and the browser session is not accepted on `/agent/`.
   A leaked token can at most fill Drafts (30 an hour), which you still approve or delete; `inkmate agent revoke NAME`.
+- Folders Claude can write to (`drafts/`, `attachments/`, `files/`, `signatures/`, `ui/`, the terminal credential, the
+  Claude token): the mail container, which holds the secrets, never follows a symbolic link there, whether it is a file,
+  a folder or a temporary name (helpers at the top of `inkmate.py`; use them for any new access). So links you put into
+  your own `files/` folder are not listed in the viewer.
 - Secrets in a Docker volume are readable by anyone with Docker access on this machine (already root-equivalent).
 
 ## Testing

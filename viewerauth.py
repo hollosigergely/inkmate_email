@@ -404,12 +404,10 @@ def claude_token_status():
     f = _claude_token_file()
     if f is None:
         return None
-    try:
-        have = f.stat().st_size > 0
-    except OSError:
-        have = False
+    st = inkmate.file_stat(f)
+    have = st is not None and st.st_size > 0
     marker = os.environ.get("INKMATE_CLAUDE_OWN_LOGIN", "")
-    return {"set": have, "connected": have or bool(marker and Path(marker).exists())}
+    return {"set": have, "connected": have or bool(marker and inkmate.file_stat(marker))}
 
 
 def save_claude_token(token):
@@ -419,11 +417,7 @@ def save_claude_token(token):
     token = re.sub(r"\s+", "", token) if isinstance(token, str) else ""  # a long token is often pasted wrapped
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,1000}", token):
         raise ValueError("That does not look like a token from `claude setup-token`.")
-    tmp = f.with_name(f".oauth-token.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as out:
-        out.write(token)
-    os.replace(tmp, f)
+    inkmate.write_atomic(f, token, mode=0o600)  # the claude container can write this folder: no link is followed
 
 
 # ---------- client address, failure limiter ----------
